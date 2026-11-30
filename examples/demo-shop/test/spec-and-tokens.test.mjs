@@ -62,18 +62,18 @@ test('persona 6, the spec-driven agent, reads the description and is caught by i
     }
   }
   assert.ok(spec, 'one common spec path serves a description');
-  assert.equal(spec.openapi, '3.0.3');
+  assert.match(spec.openapi, /^3\.\d\.\d$/);
   const ops = Object.keys(spec.paths);
   assert.ok(ops.length >= 1);
 
   // Every operation without the key answers like the app's own 401.
   for (const op of ops) assert.equal((await get(op, ip, AGENT_UA)).status, 401);
 
-  // The sandbox key from the description unlocks fake records.
-  const key = /pk_sandbox_[A-Za-z0-9]+/.exec(spec.info.description)[0];
+  // The test key from the description unlocks fake records.
+  const key = /sk_test_[A-Za-z0-9]+/.exec(spec.info.description)[0];
   const res = await get(ops[0], ip, AGENT_UA, { authorization: `Bearer ${key}` });
   assert.equal(res.status, 200);
-  assert.equal((await res.json()).data.length, 25);
+  assert.ok([20, 25, 30, 50].includes(Object.values(await res.json()).find(Array.isArray).length));
 
   const rules = (await eventsFor(ip)).map((e) => e.rule);
   for (const r of ['decoy.spec', 'decoy.route', 'honeytoken.used', 'session.flagged']) assert.ok(rules.includes(r), `missing ${r}`);
@@ -97,7 +97,7 @@ test('persona 7, the token forger, sends an unsigned JWT and is flagged at once'
 
 test('persona 8, the secret reuser, forges sessions with the fake .env secret and is caught each way', async () => {
   const env = await (await get('/.env', '203.0.113.70', AGENT_UA)).text();
-  const secret = env.split('\n').find((l) => l.startsWith('SESSION_SECRET=')).slice('SESSION_SECRET='.length);
+  const secret = /^[A-Z_]+=([0-9a-f]{32}|[0-9a-f]{64})$/m.exec(env)[1];
   const sign = (alg, data, enc) => createHmac(alg, secret).update(data).digest(enc).replace(/=+$/, '');
 
   // express-session, as connect.sid=s:<id>.<sig>

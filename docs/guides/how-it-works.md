@@ -67,19 +67,28 @@ flowchart LR
     A["Agent probes /.env"] --> F["Fake .env<br/>with a planted SMTP password"]
     F --> U["Agent tries the password<br/>on the login form"]
     U --> T(["honeytoken.used<br/>tripwire"])
-    B["Agent reads the page source"] --> CM["Comment with a decoy route<br/>and a planted API key"]
+    B["Agent reads the page source"] --> CM["Comment with a decoy route<br/>whose key is in .env"]
     CM --> T2(["decoy.route or<br/>honeytoken.used"])
     J["Agent reads JSON or a form"] --> DF["Decoy field<br/>billing_access_level=default"]
     DF --> T3(["decoy.param<br/>when it sends admin"])
 ```
 
-Every planted credential encodes, in a form only your server can verify, the machine it was handed to. When it is
-used, even from another address, Lurensic knows which machine found it.
+Every visitor gets the same planted credentials, as everyone who finds a real leaked file sees the same file. Only
+your server can tell they are planted, and each one says which fake file it came from. When one is used, even from
+another address, Lurensic flags the sender and every machine that fetched that file, and names each of them by address.
+No real visitor fetches `.env` from a website, and a fetch another site made a browser send is never recorded, so
+nobody else is tied to the key.
 
 Names and values are derived from your secret. Two Lurensic deployments use different decoy routes, fields and
-credentials, so there is no list an attacker can tell an agent to avoid.
+credentials, and their fake files, records and comments are worded and laid out differently, so no single string marks
+every deployment. The choices themselves are in the public code, so the strongest bait is wording only you wrote.
+Write your own comment with `decoys.comment`.
 
-The optional decoy API description lists only decoy routes and carries a sandbox key that is a honeytoken. An
+An agent can also compare a decoy with your app's own answers. Lurensic learns from your app's real responses how long
+they take and which headers they carry, and its decoys answer the same way. Bait files exist only at their exact
+spelling, as on a real server, and the fake git clone's files agree with each other.
+
+The optional decoy API description lists only decoy routes and carries an `sk_test_` key that is a honeytoken. An
 agent that reads the description first, as most do, tests decoys and uses a planted credential. The session secret
 in the fake `.env` is a decoy too. Any cookie or token signed with it is forged.
 

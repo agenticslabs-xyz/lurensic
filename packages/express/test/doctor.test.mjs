@@ -74,10 +74,13 @@ test('a real leaked .env and a bad secret are failures with a fix', async () => 
   app.get('/', (_req, res) => res.send('ok'));
   const { url, close } = await serve(app);
   try {
-    const checks = byId(await runDoctor({ url, env: { LURENSIC_SECRET: 'short', NODE_ENV: 'production' } }));
+    const checks = byId(await runDoctor({ url, env: { LURENSIC_SECRET: 'ab'.repeat(32), NODE_ENV: 'production' } }));
     assert.equal(checks.protect.status, 'fail');
     assert.match(checks.protect.fix, /rotate every secret/);
-    assert.equal(checks.secret.status, 'fail');
+    // Without a usable secret the doctor cannot tell a fake file from a real one.
+    const short = byId(await runDoctor({ url, env: { LURENSIC_SECRET: 'short', NODE_ENV: 'production' } }));
+    assert.equal(short.secret.status, 'fail');
+    assert.equal(short.protect.status, 'warn');
     const missing = byId(await runDoctor({ env: { NODE_ENV: 'production' } }));
     assert.equal(missing.secret.status, 'fail');
     assert.match(missing.secret.fix, /npx @agenticslabs\/lurensic secret/);

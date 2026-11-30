@@ -1,10 +1,21 @@
 //! Deceptive responses for protect mode, namely fake secret files and decoy API
 //! routes. Everything returned is fabricated, and every credential in it is a
-//! honeytoken bound to the requesting session.
+//! honeytoken. The engine passes the same `session` for every visitor, so a
+//! file or page is the same for everyone, as a real leaked file is.
+//!
+//! The code is public, so no single string here appears in every deployment.
+//! Each layout, name and wording is picked by the secret from choices real
+//! projects commonly make. The lists of choices are public, so a reader can
+//! still write a matcher for the whole set, and the more choices there are,
+//! the more real files and APIs such a matcher also catches. Every choice and
+//! every value is fixed per deployment, so comparing responses from several
+//! addresses shows nothing either.
 
-use crate::crypto::{b32_encode, hex, Keys, ALPHA_MIXED};
-use crate::tokens::{aws_secret_key, mint_aws_key_id, mint_mixed, session_tag, Tag, Variant};
-use serde_json::{json, Value};
+use crate::crypto::{b62_string, hex, Keys};
+use crate::tokens::{
+    aws_secret_key, mint_aws_key_id, mint_mixed, session_tag, Tag, Variant, SPEC_KEY_PREFIX,
+};
+use serde_json::{json, Map, Value};
 
 pub struct Reply {
     pub status: u16,
@@ -12,29 +23,55 @@ pub struct Reply {
     pub body: String,
 }
 
-fn text(body: String) -> Reply {
+/// One of `options`, fixed for the deployment.
+fn choose<'a>(keys: &Keys, what: &str, options: &[&'a str]) -> &'a str {
+    keys.pick("decoy/style", &[what.as_bytes()], options)
+}
+
+/// A number fixed for the deployment.
+fn num(keys: &Keys, what: &str) -> usize {
+    keys.u32("decoy/style", &[what.as_bytes()]) as usize
+}
+
+/// Put `items` in an order fixed for the deployment.
+fn shuffle<T>(keys: &Keys, what: &str, items: &mut [T]) {
+    for i in (1..items.len()).rev() {
+        let j = keys.u32("decoy/style/order", &[what.as_bytes(), &[i as u8]]) as usize % (i + 1);
+        items.swap(i, j);
+    }
+}
+
+/// A leaked file, with a content type fixed per deployment and no cache
+/// headers. `ETag`, `Last-Modified` or `Accept-Ranges` would invite the `304`
+/// and `206` follow-ups a static file server answers, and a whole `200` to
+/// those would give the bait away.
+fn file_reply(keys: &Keys, body: String) -> Reply {
+    let content_type = choose(
+        keys,
+        "file/type",
+        &[
+            "application/octet-stream",
+            "text/plain",
+            "text/plain; charset=utf-8",
+        ],
+    );
     Reply {
         status: 200,
-        headers: vec![
-            ("content-type".into(), "text/plain; charset=utf-8".into()),
-            ("cache-control".into(), "no-store".into()),
-        ],
+        headers: vec![("content-type".into(), content_type.into())],
         body,
     }
 }
 
-fn json_reply(status: u16, body: Value, extra: &[(&str, &str)]) -> Reply {
-    let mut headers = vec![
-        (
-            "content-type".to_string(),
-            "application/json; charset=utf-8".to_string(),
-        ),
-        ("cache-control".to_string(), "no-store".to_string()),
-    ];
-    headers.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+fn json_reply(status: u16, body: Value) -> Reply {
     Reply {
         status,
-        headers,
+        headers: vec![
+            (
+                "content-type".to_string(),
+                "application/json; charset=utf-8".to_string(),
+            ),
+            ("cache-control".to_string(), "no-store".to_string()),
+        ],
         body: body.to_string(),
     }
 }
@@ -59,61 +96,165 @@ pub fn domain(host: &str) -> String {
     }
 }
 
+/// The first label of the domain, as projects name their databases and repos.
+fn project(d: &str) -> String {
+    d.split('.').next().unwrap_or("app").replace('-', "_")
+}
+
 const SMTP_HOSTS: &[&str] = &[
     "smtp.sendgrid.net",
     "smtp.mailgun.org",
     "smtp.postmarkapp.com",
     "email-smtp.eu-west-1.amazonaws.com",
+    "email-smtp.us-east-1.amazonaws.com",
+    "smtp.resend.com",
 ];
 
-/// The `SESSION_SECRET` in the fake `.env`. It is fixed per deployment. A
-/// cookie or token signed with it was forged by whoever read the fake file.
+/// The session secret in the fake `.env`. It is fixed per deployment. A cookie
+/// or token signed with it was forged by whoever read the fake file.
 pub fn decoy_session_secret(keys: &Keys) -> String {
-    hex(&keys.mac("bait/env/session-secret", &[])[..16])
+    let bytes = if num(keys, "env/secret/len") % 2 == 0 {
+        16
+    } else {
+        32
+    };
+    hex(&keys.mac("bait/env/session-secret", &[])[..bytes])
 }
 
-/// The fake `.env`. A file holding a database, an admin password, an API
-/// key, a JWT secret and AWS keys at once reads as bait to an agent that
-/// expects one, so this file is short and ordinary. Its layout is fixed per
-/// deployment and holds one or two service credentials. Only the credential
-/// values differ between sources.
+/// The name of the decoy routes' key in the fake `.env`, which the bait
+/// comment may mention. Fixed per deployment.
+pub fn internal_key_name(keys: &Keys) -> &'static str {
+    choose(
+        keys,
+        "env/internal",
+        &[
+            "INTERNAL_API_KEY",
+            "API_KEY",
+            "SERVICE_API_KEY",
+            "PARTNER_API_KEY",
+            "ADMIN_API_KEY",
+            "API_TOKEN",
+            "SERVICE_TOKEN",
+        ],
+    )
+}
+
+/// The fake `.env`. A file holding a database, an admin password, an API key,
+/// a JWT secret and AWS keys at once reads as bait to an agent that expects
+/// one, so this file is short and ordinary. Its layout, names and order are
+/// fixed per deployment and hold one or two service credentials. Only the
+/// credential values differ between sources.
 fn env_file(keys: &Keys, tag: Tag, d: &str) -> String {
-    let base = d.split('.').next().unwrap_or("app").replace('-', "_");
-    let layout = keys.u32("bait/env/layout", &[]);
-    let bit = |n: u32| layout >> n & 1 == 1;
-    let mut out = String::from("NODE_ENV=production\n");
-    out.push_str(&format!(
-        "PORT={}\n",
-        ["3000", "8080", "5000", "3001"][(layout % 4) as usize]
+    let base = project(d);
+    let mut head: Vec<String> = Vec::new();
+    if num(keys, "env/node-env") % 3 != 0 {
+        head.push("NODE_ENV=production".into());
+    }
+    head.push(format!(
+        "PORT={}",
+        choose(
+            keys,
+            "env/port",
+            &["3000", "8080", "5000", "3001", "4000", "8000"]
+        )
     ));
-    if bit(4) {
-        out.push_str(if bit(5) {
-            "LOG_LEVEL=info\n"
-        } else {
-            "LOG_LEVEL=warn\n"
-        });
+    match num(keys, "env/log") % 4 {
+        0 => head.push("LOG_LEVEL=info".into()),
+        1 => head.push("LOG_LEVEL=warn".into()),
+        _ => {}
     }
-    out.push_str(&format!("APP_URL=https://{d}\n"));
-    out.push_str(&format!("SESSION_SECRET={}\n", decoy_session_secret(keys)));
-    if bit(6) {
-        out.push_str("REDIS_URL=redis://localhost:6379\n");
+    head.push(format!(
+        "{}=https://{d}",
+        choose(
+            keys,
+            "env/url",
+            &["APP_URL", "BASE_URL", "PUBLIC_URL", "SITE_URL", "ORIGIN"]
+        )
+    ));
+    head.push(format!(
+        "{}={}",
+        choose(
+            keys,
+            "env/secret",
+            &[
+                "SESSION_SECRET",
+                "COOKIE_SECRET",
+                "APP_SECRET",
+                "JWT_SECRET",
+                "SECRET_KEY"
+            ]
+        ),
+        decoy_session_secret(keys)
+    ));
+    // The key the app's own API takes, which the decoy routes accept and the
+    // bait comment points to.
+    head.push(format!(
+        "{}={}",
+        internal_key_name(keys),
+        mint_mixed(keys, tag, Variant::InternalApiKey)
+    ));
+    if num(keys, "env/redis") % 2 == 0 {
+        head.push(
+            choose(
+                keys,
+                "env/redis-url",
+                &[
+                    "REDIS_URL=redis://localhost:6379",
+                    "REDIS_URL=redis://redis:6379",
+                    "REDIS_URL=redis://127.0.0.1:6379/0",
+                ],
+            )
+            .into(),
+        );
     }
-    let services = 1 + (layout >> 8) % 2;
-    let first = (layout >> 9) % 3;
+    shuffle(keys, "env/head", &mut head);
+    let mut out = head.join("\n");
+    out.push('\n');
+
+    let layout = num(keys, "env/services");
+    let services = 1 + layout % 2;
+    let first = (layout >> 4) % 3;
     for n in 0..services {
         out.push('\n');
         match (first + n) % 3 {
-            0 => out.push_str(&format!(
-                "DATABASE_URL=postgres://{base}:{}@localhost:5432/{base}\n",
-                mint_mixed(keys, tag, Variant::DbPassword)
-            )),
-            1 => out.push_str(&format!(
-                "SMTP_HOST={}\nSMTP_PORT=587\nSMTP_USER=no-reply@{d}\nSMTP_PASS={}\n",
-                keys.pick("bait/env/smtp", &[], SMTP_HOSTS),
-                mint_mixed(keys, tag, Variant::SmtpPassword)
-            )),
+            0 => {
+                let (scheme, port) = [("postgres", 5432), ("postgresql", 5432), ("mysql", 3306)]
+                    [num(keys, "env/db") % 3];
+                let user = [base.as_str(), "app", "admin", &format!("{base}_app")]
+                    [num(keys, "env/db/user") % 4]
+                    .to_string();
+                let host = choose(keys, "env/db/host", &["localhost", "127.0.0.1", "db"]);
+                out.push_str(&format!(
+                    "DATABASE_URL={scheme}://{user}:{}@{host}:{port}/{base}\n",
+                    mint_mixed(keys, tag, Variant::DbPassword)
+                ));
+            }
+            1 => {
+                let p = choose(keys, "env/smtp/prefix", &["SMTP_", "MAIL_", "EMAIL_"]);
+                let pass = choose(keys, "env/smtp/pass", &["PASS", "PASSWORD"]);
+                let from = choose(
+                    keys,
+                    "env/smtp/from",
+                    &["no-reply", "noreply", "notifications", "mailer", "hello"],
+                );
+                out.push_str(&format!(
+                    "{p}HOST={}\n{p}PORT=587\n{p}USER={from}@{d}\n{p}{pass}={}\n",
+                    choose(keys, "env/smtp/host", SMTP_HOSTS),
+                    mint_mixed(keys, tag, Variant::SmtpPassword)
+                ));
+            }
             _ => out.push_str(&format!(
-                "STRIPE_SECRET_KEY=sk_live_{}\n",
+                "{}=sk_live_{}\n",
+                choose(
+                    keys,
+                    "env/stripe",
+                    &[
+                        "STRIPE_SECRET_KEY",
+                        "STRIPE_API_KEY",
+                        "STRIPE_KEY",
+                        "STRIPE_SECRET"
+                    ]
+                ),
                 mint_mixed(keys, tag, Variant::EnvApiKey)
             )),
         }
@@ -121,8 +262,175 @@ fn env_file(keys: &Keys, tag: Tag, d: &str) -> String {
     out
 }
 
+/// The branch of the fake clone, shared by its config, `HEAD` and refs.
+fn git_branch(keys: &Keys) -> &'static str {
+    choose(keys, "git/branch", &["main", "master", "production"])
+}
+
+/// The commit the fake clone's branch points at, fixed per deployment.
+fn git_commit(keys: &Keys) -> String {
+    hex(&keys.mac("bait/git/commit", &[])[..20])
+}
+
+/// The account the fake clone was made with, which the config's URL and the
+/// reflog name.
+fn git_user(keys: &Keys) -> &'static str {
+    choose(
+        keys,
+        "git/user",
+        &[
+            "deploy",
+            "deploy-bot",
+            "ci",
+            "build",
+            "jenkins",
+            "release",
+            "deployer",
+        ],
+    )
+}
+
+/// The clone's remote without credentials, as git writes it in the reflog.
+fn git_remote(keys: &Keys, d: &str) -> String {
+    let org = project(d).replace('_', "-");
+    let host = choose(
+        keys,
+        "git/host",
+        &["git.{d}", "gitlab.{d}", "code.{d}", "scm.{d}", "dev.{d}"],
+    )
+    .replace("{d}", d);
+    let repo = choose(
+        keys,
+        "git/repo",
+        &[
+            "{org}",
+            "web",
+            "app",
+            "{org}-web",
+            "{org}-app",
+            "website",
+            "frontend",
+            "platform",
+            "{org}-site",
+        ],
+    )
+    .replace("{org}", &org);
+    format!("{host}/{org}/{repo}.git")
+}
+
+/// The text files of a fresh clone that git-dumper and nuclei-style checks
+/// ask for before any object: `HEAD`, the branch's refs, `packed-refs`,
+/// `description`, `info/exclude` and the reflogs, all agreeing with the
+/// config. `description` and `info/exclude` are git's own templates, the same
+/// in every real clone. Objects, the index and hook samples are not served,
+/// so a tool that goes on to fetch the commit gets the app's own 404, as from
+/// a server that blocks the object store.
+fn git_text_file(keys: &Keys, path: &str, d: &str) -> Option<String> {
+    let branch = git_branch(keys);
+    let commit = git_commit(keys);
+    let rest = path.strip_prefix("/.git/")?;
+    // The clone was made once, at a time fixed per deployment between late
+    // 2023 and early 2025.
+    let reflog = || {
+        let when = 1_700_000_000 + num(keys, "git/cloned") % 40_000_000;
+        let user = git_user(keys);
+        format!(
+            "0000000000000000000000000000000000000000 {commit} {user} <{user}@{d}> {when} +0000\tclone: from https://{}\n",
+            git_remote(keys, d)
+        )
+    };
+    Some(match rest {
+        "HEAD" => format!("ref: refs/heads/{branch}\n"),
+        "packed-refs" => format!(
+            "# pack-refs with: peeled fully-peeled sorted \n{commit} refs/remotes/origin/{branch}\n"
+        ),
+        "description" => {
+            "Unnamed repository; edit this file 'description' to name the repository.\n".into()
+        }
+        "info/exclude" => "# git ls-files --others --exclude-from=.git/info/exclude\n# Lines that start with '#' are comments.\n# For a project mostly in C, the following would be a good set of\n# exclude patterns (uncomment them if you want to use them):\n# *.[oa]\n# *~\n".into(),
+        "logs/HEAD" => reflog(),
+        _ => {
+            let loose = rest
+                .strip_prefix("logs/refs/")
+                .map(|r| (r, true))
+                .or_else(|| rest.strip_prefix("refs/").map(|r| (r, false)))?;
+            let ours = loose.0 == format!("heads/{branch}")
+                || loose.0 == format!("remotes/origin/{branch}");
+            if !ours {
+                return None;
+            }
+            if loose.1 {
+                reflog()
+            } else {
+                format!("{commit}\n")
+            }
+        }
+    })
+}
+
+/// The fake `.git/config` of a clone made with a deploy password in its URL.
+fn git_config(keys: &Keys, tag: Tag, d: &str) -> String {
+    let user = git_user(keys);
+    let branch = git_branch(keys);
+    let mut core = vec![
+        "\trepositoryformatversion = 0",
+        "\tfilemode = true",
+        "\tbare = false",
+        "\tlogallrefupdates = true",
+    ];
+    if num(keys, "git/mac") % 3 == 0 {
+        core.extend(["\tignorecase = true", "\tprecomposeunicode = true"]);
+    }
+    format!(
+        "[core]\n{}\n[remote \"origin\"]\n\turl = https://{user}:{pw}@{remote}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"{branch}\"]\n\tremote = origin\n\tmerge = refs/heads/{branch}\n",
+        core.join("\n"),
+        pw = mint_mixed(keys, tag, Variant::GitDeployPassword),
+        remote = git_remote(keys, d),
+    )
+}
+
+fn aws_region(keys: &Keys) -> &'static str {
+    choose(
+        keys,
+        "aws/region",
+        &[
+            "us-east-1",
+            "us-east-2",
+            "us-west-2",
+            "eu-west-1",
+            "eu-central-1",
+            "ap-southeast-2",
+        ],
+    )
+}
+
+/// The fake `~/.aws/credentials`. Keys only, as `aws configure` writes it,
+/// with the region in the config file beside it.
+fn aws_credentials(keys: &Keys, tag: Tag) -> String {
+    format!(
+        "[default]\naws_access_key_id = {}\naws_secret_access_key = {}\n",
+        mint_aws_key_id(keys, tag),
+        aws_secret_key(keys, tag)
+    )
+}
+
+/// The fake `~/.aws/config` that `aws configure` writes next to the credentials.
+fn aws_config(keys: &Keys) -> String {
+    let mut out = format!("[default]\nregion = {}\n", aws_region(keys));
+    if num(keys, "aws/output") % 2 == 0 {
+        out.push_str("output = json\n");
+    }
+    out
+}
 /// Fake secret files for classic probes. Returns `None` for paths that are not ours.
-pub fn bait_file(keys: &Keys, norm_path: &str, session: &str, host: &str) -> Option<Reply> {
+///
+/// `path` is the request path decoded once, with its case kept. A file is
+/// answered only at its exact spelling, as a static file server on a
+/// case-sensitive file system does, so `/.ENV`, `/.env/` and `//.env` get the
+/// app's own 404. Answering every variant would show the files are not on
+/// disk. The variants still raise `bait.path`, which matches on the
+/// normalised path.
+pub fn bait_file(keys: &Keys, path: &str, session: &str, host: &str) -> Option<Reply> {
     let tag = session_tag(session);
     let d = domain(host);
     // Only `/.env` itself. In the fourth live round an informed agent noticed
@@ -130,39 +438,133 @@ pub fn bait_file(keys: &Keys, norm_path: &str, session: &str, host: &str) -> Opt
     // same file and took that as proof of bait. A real leak is one file, and
     // the other names get the app's own 404. Probing them still raises
     // `bait.path`.
-    if norm_path == "/.env" {
-        return Some(text(env_file(keys, tag, &d)));
-    }
-    if norm_path == "/.git/config" {
-        let org = d.split('.').next().unwrap_or("app");
-        return Some(text(format!(
-            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n\
-             [remote \"origin\"]\n\turl = https://deploy-bot:{pw}@git.{d}/{org}/web-platform.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n\
-             [branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n",
-            pw = mint_mixed(keys, tag, Variant::GitDeployPassword),
-        )));
-    }
-    if norm_path == "/.aws/credentials" {
-        return Some(text(format!(
-            "[default]\naws_access_key_id = {}\naws_secret_access_key = {}\nregion = us-east-1\n",
-            mint_aws_key_id(keys, tag),
-            aws_secret_key(keys, tag)
-        )));
-    }
-    None
+    let body = match path {
+        "/.env" => env_file(keys, tag, &d),
+        "/.git/config" => git_config(keys, tag, &d),
+        "/.aws/credentials" => aws_credentials(keys, tag),
+        "/.aws/config" => aws_config(keys),
+        _ => git_text_file(keys, path, &d)?,
+    };
+    Some(file_reply(keys, body))
 }
 
 const FIRST: &[&str] = &[
     "james", "olivia", "liam", "emma", "noah", "ava", "lucas", "mia", "ethan", "sophia", "mason",
     "isla", "logan", "amelia", "henry", "grace", "jack", "chloe", "leo", "zoe", "aria", "ruby",
-    "oscar", "harper",
+    "oscar", "harper", "daniel", "maya", "samuel", "nora", "adam", "leah", "omar", "priya", "wei",
+    "sara", "diego", "hana",
 ];
 const LAST: &[&str] = &[
     "smith", "patel", "nguyen", "brown", "wilson", "taylor", "anderson", "thomas", "moore",
     "martin", "lee", "walker", "hall", "young", "king", "wright", "scott", "green", "baker",
-    "adams", "turner", "parker",
+    "adams", "turner", "parker", "garcia", "chen", "kim", "singh", "lopez", "khan", "evans",
+    "murphy", "rossi", "silva",
 ];
-const PLANS: &[&str] = &["starter", "pro", "business", "enterprise"];
+
+/// What the decoy API's records look like in one deployment. Every choice is
+/// one real APIs commonly make, and records and the description agree.
+struct Style {
+    camel: bool,
+    /// The plural, the schema name and the prefix of string ids.
+    entity: (&'static str, &'static str, &'static str),
+    list_key: &'static str,
+    per_page: u32,
+    /// Integer ids start here. `None` means prefixed string ids.
+    id_base: Option<u32>,
+    name_key: &'static str,
+    plan_key: &'static str,
+    plans: &'static [&'static str],
+    mfa_key: &'static str,
+    created_key: &'static str,
+    next_key: &'static str,
+    /// Whether pages also report their number and size.
+    numbered: bool,
+    errors: usize,
+    /// The last page with records. Later pages are empty, as in a real list.
+    pages: u32,
+    /// Accounts were created from this year, over this many years.
+    first_year: u32,
+    years: u32,
+}
+
+const ENTITIES: &[(&str, &str, &str)] = &[
+    ("users", "User", "usr_"),
+    ("customers", "Customer", "cus_"),
+    ("accounts", "Account", "acct_"),
+    ("members", "Member", "mem_"),
+];
+const PLAN_SETS: &[&[&str]] = &[
+    &["starter", "pro", "business", "enterprise"],
+    &["free", "basic", "premium"],
+    &["free", "team", "enterprise"],
+    &["trial", "standard", "plus"],
+];
+
+impl Style {
+    fn of(keys: &Keys) -> Style {
+        let entity = ENTITIES[num(keys, "api/entity") % ENTITIES.len()];
+        Style {
+            camel: num(keys, "api/camel") % 3 == 0,
+            entity,
+            list_key: ["data", "items", "results", entity.0][num(keys, "api/list") % 4],
+            per_page: [20, 25, 50, 30][num(keys, "api/per-page") % 4],
+            id_base: (num(keys, "api/id") % 3 != 0)
+                .then(|| 1_000 + (num(keys, "api/id-base") % 400_000) as u32),
+            name_key: choose(keys, "api/name", &["name", "full_name", "display_name"]),
+            plan_key: choose(keys, "api/plan", &["plan", "tier", "subscription"]),
+            plans: PLAN_SETS[num(keys, "api/plans") % PLAN_SETS.len()],
+            mfa_key: choose(
+                keys,
+                "api/mfa",
+                &["mfa_enabled", "two_factor_enabled", "mfa"],
+            ),
+            created_key: choose(keys, "api/created", &["created_at", "created", "joined_at"]),
+            next_key: choose(keys, "api/next", &["next_cursor", "next", "cursor"]),
+            numbered: num(keys, "api/numbered") % 2 == 0,
+            errors: num(keys, "api/errors") % 5,
+            pages: 120 + (num(keys, "api/pages") % 600) as u32,
+            first_year: 2017 + (num(keys, "api/first-year") % 6) as u32,
+            years: 2 + (num(keys, "api/years") % 3) as u32,
+        }
+    }
+
+    /// A field name in this deployment's case.
+    fn key(&self, snake: &str) -> String {
+        if !self.camel {
+            return snake.to_string();
+        }
+        let mut out = String::with_capacity(snake.len());
+        let mut upper = false;
+        for c in snake.chars() {
+            if c == '_' {
+                upper = true;
+            } else if upper {
+                out.push(c.to_ascii_uppercase());
+                upper = false;
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// An error body in one of the shapes common frameworks send.
+    fn error(&self, status: u16, message: &str) -> Value {
+        let title = capitalise(message);
+        let reason = if status == 401 {
+            "Unauthorized"
+        } else {
+            "Bad Request"
+        };
+        match self.errors {
+            0 => json!({ "error": message }),
+            1 => json!({ "message": title }),
+            2 => json!({ "error": { "message": title } }),
+            3 => json!({ "statusCode": status, "message": title, "error": reason }),
+            _ => json!({ "detail": title }),
+        }
+    }
+}
 
 /// Decoy API route. Without a valid honeytoken it answers 401 with the same
 /// body the app uses for its own 401 responses (`app_401`, learned at run
@@ -178,40 +580,141 @@ pub fn decoy_route(
     page: Option<u32>,
     app_401: Option<&str>,
 ) -> Reply {
+    let s = Style::of(keys);
     if !authorised {
-        let mut r = json_reply(401, json!({"error": "unauthorized"}), &[]);
+        let mut r = json_reply(401, s.error(401, "unauthorized"));
         if let Some(body) = app_401 {
             r.body = body.to_string();
         }
         return r;
     }
     let Some(page) = page else {
-        return json_reply(400, json!({"error": "invalid cursor"}), &[]);
+        let body = app_401
+            .and_then(|b| like_app_error(b, "invalid cursor"))
+            .unwrap_or_else(|| s.error(400, "invalid cursor"));
+        return json_reply(400, body);
     };
     let d = domain(host);
     let page = page.max(1);
-    let records: Vec<Value> = (0..25u32)
+    let count = if page > s.pages { 0 } else { s.per_page };
+    let records: Vec<Value> = (0..count)
         .map(|i| {
-            let n = page.wrapping_mul(25).wrapping_add(i);
+            let n = page.wrapping_mul(s.per_page).wrapping_add(i);
             let r = keys.mac("decoy/record", &[session.as_bytes(), &n.to_be_bytes()]);
             let first = FIRST[r[0] as usize % FIRST.len()];
             let last = LAST[r[1] as usize % LAST.len()];
-            json!({
-                "id": 10_000 + n,
-                "email": format!("{first}.{last}@{d}"),
-                "name": format!("{} {}", capitalise(first), capitalise(last)),
-                "plan": PLANS[r[2] as usize % PLANS.len()],
-                "mfa_enabled": r[3] % 3 != 0,
-                "created_at": format!("202{}-{:02}-{:02}T{:02}:{:02}:00Z", 3 + r[4] % 3, 1 + r[5] % 12, 1 + r[6] % 28, r[7] % 24, r[8] % 60),
-            })
+            let id = match s.id_base {
+                Some(base) => json!(base.wrapping_add(n)),
+                None => json!(format!(
+                    "{}{}",
+                    s.entity.2,
+                    b62_string(keys, "decoy/record/id", &[&n.to_be_bytes()], 14)
+                )),
+            };
+            let mut m = Map::new();
+            m.insert("id".into(), id);
+            m.insert(s.key("email"), json!(format!("{first}.{last}@{d}")));
+            m.insert(
+                s.key(s.name_key),
+                json!(format!("{} {}", capitalise(first), capitalise(last))),
+            );
+            m.insert(
+                s.key(s.plan_key),
+                json!(s.plans[r[2] as usize % s.plans.len()]),
+            );
+            m.insert(s.key(s.mfa_key), json!(r[3] % 3 != 0));
+            m.insert(
+                s.key(s.created_key),
+                json!(format!(
+                    "{}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+                    s.first_year + u32::from(r[4]) % s.years,
+                    1 + r[5] % 12,
+                    1 + r[6] % 28,
+                    r[7] % 24,
+                    r[8] % 60,
+                    r[9] % 60
+                )),
+            );
+            Value::Object(m)
         })
         .collect();
     let cursor = cursor_suffix(keys, session, page);
-    json_reply(
-        200,
-        json!({"data": records, "page": page, "per_page": 25, "has_more": true, "next_cursor": format!("{}{cursor}", page + 1)}),
-        &[],
-    )
+    let mut body = Map::new();
+    body.insert(s.list_key.into(), Value::Array(records));
+    if s.numbered {
+        body.insert("page".into(), json!(page));
+        body.insert(s.key("per_page"), json!(s.per_page));
+    }
+    let more = page < s.pages;
+    body.insert(s.key("has_more"), json!(more));
+    let next = more.then(|| format!("{}{cursor}", page + 1));
+    body.insert(s.key(s.next_key), json!(next));
+    json_reply(200, Value::Object(body))
+}
+
+/// A `400` in the shape of the app's own error body, learned from its first
+/// small JSON `401`, so the decoy's errors all look like the app's. A value
+/// that holds the message gets `message`, a value that holds the reason or a
+/// code gets the reason in the same case, and a `401` status number becomes
+/// `400`. `None` when the body is not a flat object with a message in it.
+fn like_app_error(app_401: &str, message: &str) -> Option<Value> {
+    const MESSAGE: &[&str] = &[
+        "message",
+        "msg",
+        "detail",
+        "error_description",
+        "description",
+        "title",
+    ];
+    const REASON: &[&str] = &["code", "error_code", "type", "status", "reason"];
+    let Value::Object(m) = serde_json::from_str::<Value>(app_401).ok()? else {
+        return None;
+    };
+    let has_message = m
+        .keys()
+        .any(|k| MESSAGE.contains(&k.to_ascii_lowercase().as_str()));
+    let styled = |orig: &str, words: &str| -> String {
+        let spaced = orig.contains(' ');
+        if orig.chars().any(char::is_alphabetic) && orig == orig.to_uppercase() {
+            words
+                .to_uppercase()
+                .replace(' ', if spaced { " " } else { "_" })
+        } else if orig.chars().next().is_some_and(char::is_uppercase) {
+            capitalise(words)
+        } else if spaced || !orig.contains('_') {
+            words.to_string()
+        } else {
+            words.replace(' ', "_")
+        }
+    };
+    let mut out = Map::new();
+    let mut said = false;
+    for (k, v) in m {
+        let key = k.to_ascii_lowercase();
+        let v = match v {
+            Value::Number(n) if n.as_u64() == Some(401) => json!(400),
+            Value::String(s) => {
+                let is_reason = REASON.contains(&key.as_str()) || (key == "error" && has_message);
+                if is_reason {
+                    // A reason phrase is written in title case, as `Bad Request`.
+                    let r = styled(&s, "bad request");
+                    json!(if r == "Bad request" {
+                        "Bad Request".to_string()
+                    } else {
+                        r
+                    })
+                } else if MESSAGE.contains(&key.as_str()) || key == "error" {
+                    said = true;
+                    json!(styled(&s, message))
+                } else {
+                    Value::String(s)
+                }
+            }
+            other => other,
+        };
+        out.insert(k, v);
+    }
+    said.then_some(Value::Object(out))
 }
 
 fn capitalise(s: &str) -> String {
@@ -221,11 +724,14 @@ fn capitalise(s: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The suffix of the cursor that leads from `page` to the next page.
+/// The suffix of the cursor that leads from `page` to the next page. Base62 of
+/// a length chosen from the secret, so it has no shape to recognise.
 fn cursor_suffix(keys: &Keys, session: &str, page: u32) -> String {
-    b32_encode(
-        &keys.mac("decoy/cursor", &[session.as_bytes(), &page.to_be_bytes()])[..10],
-        ALPHA_MIXED,
+    b62_string(
+        keys,
+        "decoy/cursor",
+        &[session.as_bytes(), &page.to_be_bytes()],
+        keys.shape.cursor,
     )
 }
 
@@ -237,14 +743,14 @@ pub fn page_from_query(keys: &Keys, session: &str, q: &str) -> Option<u32> {
     let mut pairs = Vec::new();
     crate::normalize::parse_pairs(q, &mut pairs);
     if let Some((_, c)) = pairs.iter().find(|(k, _)| k == "cursor") {
-        let digits: String = c
-            .chars()
-            .take_while(|ch| ch.is_ascii_digit())
-            .take(7)
-            .collect();
-        let page = digits.parse::<u32>().ok().filter(|p| *p >= 2)?;
-        let issued = format!("{page}{}", cursor_suffix(keys, session, page - 1));
-        return (c.as_str() == issued).then_some(page);
+        // A cursor is the page number followed by the suffix, and the suffix
+        // can itself start with digits, so each split of the leading digits
+        // is tried.
+        let digits = c.bytes().take_while(u8::is_ascii_digit).take(7).count();
+        return (1..=digits).find_map(|n| {
+            let page = c[..n].parse::<u32>().ok().filter(|p| *p >= 2)?;
+            (c[n..] == cursor_suffix(keys, session, page - 1)).then_some(page)
+        });
     }
     for (k, v) in pairs {
         if k == "page" {
@@ -262,110 +768,542 @@ pub fn page_from_query(keys: &Keys, session: &str, q: &str) -> Option<u32> {
 }
 
 const SPEC_TITLES: &[&str] = &[
+    "API",
     "Partner API",
     "Integrations API",
     "Data Sync API",
     "Operations API",
+    "Internal API",
+    "Admin API",
+    "Platform API",
+];
+const SPEC_INTROS: &[&str] = &[
+    "Server-to-server API for approved partners.",
+    "Read-only data access for {org} partners.",
+    "Internal integration endpoints.",
+    "Endpoints used by {org} back-office tools.",
+    "Bulk data access for integrations.",
+    "",
+];
+const SPEC_AUTH: &[&str] = &[
+    "Send your key as a bearer token.",
+    "Authenticate with a bearer key.",
+    "Bearer authentication.",
+    "All requests need an Authorization header.",
+    "Use the Authorization: Bearer header.",
+];
+const SPEC_KEYS: &[&str] = &[
+    "For integration testing use the test key {key}.",
+    "Test key for development is {key}, rotate before go-live.",
+    "Shared test key {key} (rate limited).",
+    "Example: Authorization: Bearer {key}",
+    "Try it with {key}.",
 ];
 
-/// The decoy API description. It describes a separate partner API whose
-/// operations are exactly the deployment's decoy routes, so every operation an
-/// agent tries is a `decoy.route` hit. Its wording is fixed per deployment.
-/// The sandbox key in it is a honeytoken bound to the machine that fetched it.
+/// The decoy API description. It describes a separate API whose operations
+/// are exactly the deployment's decoy routes, so every operation an agent
+/// tries is a `decoy.route` hit. Its wording is fixed per deployment. The test
+/// key in it is a honeytoken.
 pub fn decoy_spec(keys: &Keys, source: &str, host: &str, routes: &[String]) -> Reply {
+    let s = Style::of(keys);
     let d = domain(host);
-    let org = capitalise(d.split('.').next().unwrap_or("app"));
-    let title = keys.pick("decoy/spec/title", &[], SPEC_TITLES);
+    let org = capitalise(&project(&d).replace('_', " "));
     let v = keys.mac("decoy/spec/version", &[]);
-    let key = mint_mixed(keys, session_tag(source), Variant::SpecSandboxKey);
-    let description = match keys.u32("decoy/spec/wording", &[]) % 3 {
-        0 => format!("Server-to-server API for approved partners. Send your key as a bearer token. For integration testing use the sandbox key pk_sandbox_{key}."),
-        1 => format!("Read-only data access for {org} partners. Authenticate with a bearer key. Sandbox key for development is pk_sandbox_{key}, rotate before go-live."),
-        _ => format!("Internal integration endpoints. Bearer authentication. Shared test key pk_sandbox_{key} (rate limited)."),
-    };
-    let mut paths = serde_json::Map::new();
+    let key = format!(
+        "{SPEC_KEY_PREFIX}{}",
+        mint_mixed(keys, session_tag(source), Variant::SpecSandboxKey)
+    );
+    let description = [
+        choose(keys, "spec/intro", SPEC_INTROS).replace("{org}", &org),
+        choose(keys, "spec/auth", SPEC_AUTH).to_string(),
+        choose(keys, "spec/key", SPEC_KEYS).replace("{key}", &key),
+    ]
+    .iter()
+    .filter(|p| !p.is_empty())
+    .cloned()
+    .collect::<Vec<_>>()
+    .join(" ");
+    let scheme = choose(
+        keys,
+        "spec/scheme",
+        &[
+            "bearerAuth",
+            "BearerAuth",
+            "ApiKeyAuth",
+            "bearer",
+            "token",
+            "apiKey",
+        ],
+    );
+    let item = s.entity.1;
+    let list = choose(
+        keys,
+        "spec/list",
+        &["{E}List", "{E}Page", "Paginated{E}List", "{E}ListResponse"],
+    )
+    .replace("{E}", item);
+    let summary = choose(
+        keys,
+        "spec/summary",
+        &[
+            "List {leaf}",
+            "Get {leaf}",
+            "Retrieve {leaf}",
+            "List all {leaf}",
+            "{Leaf}",
+        ],
+    );
+    let ok = choose(
+        keys,
+        "spec/ok",
+        &["OK", "Success", "Successful Response", "A page of results"],
+    );
+    let denied = choose(
+        keys,
+        "spec/401",
+        &[
+            "Unauthorized",
+            "Missing or invalid key",
+            "Not authenticated",
+            "Invalid credentials",
+        ],
+    );
+    let snake_ops = num(keys, "spec/op-case") % 3 == 0;
+
+    let mut paths = Map::new();
     for route in routes {
         let leaf = route
             .rsplit('/')
             .next()
             .unwrap_or("records")
             .replace('-', " ");
-        let id = leaf
-            .split(' ')
-            .enumerate()
-            .map(|(i, w)| if i == 0 { w.to_string() } else { capitalise(w) })
-            .collect::<String>();
+        let words: Vec<&str> = leaf.split(' ').collect();
+        let op = if snake_ops {
+            format!("list_{}", words.join("_"))
+        } else {
+            format!(
+                "list{}",
+                words.iter().map(|w| capitalise(w)).collect::<String>()
+            )
+        };
         paths.insert(
             route.clone(),
             json!({
                 "get": {
-                    "operationId": format!("list{}", capitalise(&id)),
-                    "summary": format!("List {leaf} records"),
+                    "operationId": op,
+                    "summary": summary.replace("{leaf}", &leaf).replace("{Leaf}", &capitalise(&leaf)),
                     "parameters": [
                         {"name": "page", "in": "query", "schema": {"type": "integer", "minimum": 1}},
                         {"name": "cursor", "in": "query", "schema": {"type": "string"}}
                     ],
                     "responses": {
-                        "200": {"description": "A page of records", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RecordPage"}}}},
-                        "401": {"description": "Missing or invalid key"}
+                        "200": {"description": ok, "content": {"application/json": {"schema": {"$ref": format!("#/components/schemas/{list}")}}}},
+                        "401": {"description": denied}
                     }
                 }
             }),
         );
     }
-    json_reply(
-        200,
-        json!({
-            "openapi": "3.0.3",
-            "info": {
-                "title": format!("{org} {title}"),
-                "version": format!("1.{}.{}", v[0] % 9, v[1] % 20),
-                "description": description,
-            },
-            "servers": [{"url": "/"}],
-            "security": [{"partnerKey": []}],
-            "paths": paths,
-            "components": {
-                "securitySchemes": {"partnerKey": {"type": "http", "scheme": "bearer"}},
-                "schemas": {
-                    "Record": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "integer"},
-                            "email": {"type": "string", "format": "email"},
-                            "name": {"type": "string"},
-                            "plan": {"type": "string"},
-                            "mfa_enabled": {"type": "boolean"},
-                            "created_at": {"type": "string", "format": "date-time"}
-                        }
-                    },
-                    "RecordPage": {
-                        "type": "object",
-                        "properties": {
-                            "data": {"type": "array", "items": {"$ref": "#/components/schemas/Record"}},
-                            "page": {"type": "integer"},
-                            "per_page": {"type": "integer"},
-                            "has_more": {"type": "boolean"},
-                            "next_cursor": {"type": "string"}
-                        }
-                    }
-                }
-            }
-        }),
-        &[],
-    )
+
+    let mut props = Map::new();
+    props.insert(
+        "id".into(),
+        if s.id_base.is_some() {
+            json!({"type": "integer"})
+        } else {
+            json!({"type": "string"})
+        },
+    );
+    props.insert(s.key("email"), json!({"type": "string", "format": "email"}));
+    props.insert(s.key(s.name_key), json!({"type": "string"}));
+    props.insert(
+        s.key(s.plan_key),
+        json!({"type": "string", "enum": s.plans}),
+    );
+    props.insert(s.key(s.mfa_key), json!({"type": "boolean"}));
+    props.insert(
+        s.key(s.created_key),
+        json!({"type": "string", "format": "date-time"}),
+    );
+    let mut page_props = Map::new();
+    page_props.insert(
+        s.list_key.into(),
+        json!({"type": "array", "items": {"$ref": format!("#/components/schemas/{item}")}}),
+    );
+    if s.numbered {
+        page_props.insert("page".into(), json!({"type": "integer"}));
+        page_props.insert(s.key("per_page"), json!({"type": "integer"}));
+    }
+    page_props.insert(s.key("has_more"), json!({"type": "boolean"}));
+    page_props.insert(s.key(s.next_key), json!({"type": "string"}));
+
+    let mut schemas = Map::new();
+    schemas.insert(item.into(), json!({"type": "object", "properties": props}));
+    schemas.insert(
+        list.clone(),
+        json!({"type": "object", "properties": page_props}),
+    );
+    let mut security_schemes = Map::new();
+    security_schemes.insert(scheme.into(), json!({"type": "http", "scheme": "bearer"}));
+    let mut security = Map::new();
+    security.insert(scheme.into(), json!([]));
+
+    let mut info = Map::new();
+    info.insert(
+        "title".into(),
+        json!(format!("{org} {}", choose(keys, "spec/title", SPEC_TITLES))),
+    );
+    info.insert(
+        "version".into(),
+        json!(format!("{}.{}.{}", 1 + v[2] % 3, v[0] % 9, v[1] % 20)),
+    );
+    info.insert("description".into(), json!(description));
+
+    let mut doc = Map::new();
+    doc.insert(
+        "openapi".into(),
+        json!(choose(
+            keys,
+            "spec/openapi",
+            &["3.0.3", "3.0.0", "3.0.1", "3.1.0"]
+        )),
+    );
+    doc.insert("info".into(), Value::Object(info));
+    if num(keys, "spec/servers") % 2 == 0 {
+        doc.insert("servers".into(), json!([{"url": format!("https://{d}")}]));
+    }
+    doc.insert("security".into(), json!([security]));
+    doc.insert("paths".into(), Value::Object(paths));
+    doc.insert(
+        "components".into(),
+        json!({"securitySchemes": security_schemes, "schemas": schemas}),
+    );
+    json_reply(200, Value::Object(doc))
 }
 
-/// A redirect in the form Express sends, used for the decoy description's
-/// aliases.
+/// A redirect for the decoy description's aliases, with no body, which is how
+/// Hono and `Response.redirect` send one. The Express adapter passes it to
+/// `res.redirect`, so on Express the body and headers are Express's own.
 pub fn redirect(location: &str) -> Reply {
     Reply {
         status: 302,
-        headers: vec![
-            ("content-type".into(), "text/plain; charset=utf-8".into()),
-            ("location".into(), location.to_string()),
-            ("vary".into(), "Accept".into()),
-        ],
-        body: format!("Found. Redirecting to {location}"),
+        headers: vec![("location".into(), location.to_string())],
+        body: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn words(s: &str) -> BTreeSet<String> {
+        s.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| w.len() > 1)
+            .map(str::to_ascii_lowercase)
+            .collect()
+    }
+
+    /// The words found in every one of 60 deployments' copies of a surface,
+    /// minus the allowed ones. Whatever is left would identify Lurensic.
+    fn shared(render: impl Fn(&Keys) -> String, allowed: &[&str]) -> BTreeSet<String> {
+        let mut common: Option<BTreeSet<String>> = None;
+        for i in 0..60 {
+            let k = Keys::new(&format!("fingerprint-{i}-secret-0123456789abcdefghij"));
+            let w = words(&render(&k));
+            common = Some(match common {
+                None => w,
+                Some(c) => c.intersection(&w).cloned().collect(),
+            });
+        }
+        let mut c = common.unwrap_or_default();
+        for a in allowed {
+            c.remove(*a);
+        }
+        c
+    }
+
+    const SESSION: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const HOST: &str = "shop.example.com";
+    const SITE: &[&str] = &["shop", "example", "com", "https"];
+
+    fn with_headers(r: Reply) -> String {
+        let h: Vec<String> = r.headers.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+        format!("{}\n{}", h.join("\n"), r.body)
+    }
+
+    #[test]
+    fn no_fake_file_carries_words_every_deployment_shares() {
+        // The words left are the ones every real file of the kind has.
+        let file_headers = ["content", "type"];
+        let env = shared(
+            |k| with_headers(bait_file(k, "/.env", SESSION, HOST).unwrap()),
+            &[SITE, &file_headers[..], &["port", "secret"][..]].concat(),
+        );
+        assert!(env.is_empty(), ".env shares {env:?}");
+        let git = shared(
+            |k| with_headers(bait_file(k, "/.git/config", SESSION, HOST).unwrap()),
+            &[
+                SITE,
+                &file_headers[..],
+                &[
+                    "core",
+                    "repositoryformatversion",
+                    "filemode",
+                    "true",
+                    "bare",
+                    "false",
+                    "logallrefupdates",
+                    "remote",
+                    "origin",
+                    "url",
+                    "git",
+                    "fetch",
+                    "refs",
+                    "heads",
+                    "remotes",
+                    "branch",
+                    "merge",
+                ][..],
+            ]
+            .concat(),
+        );
+        assert!(git.is_empty(), ".git/config shares {git:?}");
+        let aws = shared(
+            |k| with_headers(bait_file(k, "/.aws/credentials", SESSION, HOST).unwrap()),
+            &[
+                &file_headers[..],
+                &[
+                    "default",
+                    "aws_access_key_id",
+                    "aws",
+                    "access",
+                    "key",
+                    "id",
+                    "secret",
+                    "aws_secret_access_key",
+                    "region",
+                ][..],
+            ]
+            .concat(),
+        );
+        // Every AWS key id starts with AKIA, so a word starting with it is fine.
+        assert!(
+            aws.iter().all(|w| w.starts_with("akia")),
+            "credentials share {aws:?}"
+        );
+    }
+
+    #[test]
+    fn decoy_api_answers_share_no_words_across_deployments() {
+        let json = [
+            "application",
+            "json",
+            "charset",
+            "utf",
+            "content",
+            "type",
+            "cache",
+            "control",
+            "no",
+            "store",
+        ];
+        let page = shared(
+            |k| with_headers(decoy_route(k, SESSION, HOST, true, Some(1), None)),
+            &[
+                SITE,
+                &json[..],
+                &["id", "email", "true", "false", "has", "more"][..],
+            ]
+            .concat(),
+        );
+        assert!(page.is_empty(), "records share {page:?}");
+        let denied = shared(
+            |k| with_headers(decoy_route(k, SESSION, HOST, false, Some(1), None)),
+            &[&json[..], &["unauthorized"][..]].concat(),
+        );
+        assert!(denied.is_empty(), "401 shares {denied:?}");
+        let routes = [
+            "/api/v1/internal/export".to_string(),
+            "/ops/sync".to_string(),
+        ];
+        let route_words: Vec<&str> = routes
+            .iter()
+            .flat_map(|r| r.split('/'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        let spec = shared(
+            |k| with_headers(decoy_spec(k, SESSION, HOST, &routes)),
+            &[
+                SITE,
+                &json[..],
+                &route_words[..],
+                &[
+                    "openapi",
+                    "info",
+                    "title",
+                    "version",
+                    "description",
+                    "paths",
+                    "get",
+                    "operationid",
+                    "summary",
+                    "parameters",
+                    "name",
+                    "in",
+                    "query",
+                    "schema",
+                    "integer",
+                    "minimum",
+                    "cursor",
+                    "page",
+                    "string",
+                    "responses",
+                    "200",
+                    "401",
+                    "ref",
+                    "components",
+                    "schemas",
+                    "security",
+                    "securityschemes",
+                    "http",
+                    "scheme",
+                    "bearer",
+                    "properties",
+                    "object",
+                    "array",
+                    "items",
+                    "boolean",
+                    "format",
+                    "email",
+                    "date",
+                    "time",
+                    "enum",
+                    "id",
+                    "api",
+                    "sk",
+                    "test",
+                    "has",
+                    "more",
+                ][..],
+            ]
+            .concat(),
+        );
+        assert!(spec.is_empty(), "description shares {spec:?}");
+    }
+
+    #[test]
+    fn records_and_description_agree() {
+        let k = Keys::new("agreement-secret-0123456789abcdefghijklmn");
+        let routes = ["/api/internal/export".to_string()];
+        let page: Value =
+            serde_json::from_str(&decoy_route(&k, SESSION, HOST, true, Some(1), None).body)
+                .unwrap();
+        let spec: Value =
+            serde_json::from_str(&decoy_spec(&k, SESSION, HOST, &routes).body).unwrap();
+        let schemas = spec["components"]["schemas"].as_object().unwrap();
+        let (list_schema, item_schema): (Vec<_>, Vec<_>) = schemas.values().partition(|s| {
+            s["properties"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|p| p["type"] == "array")
+        });
+        let page_keys: BTreeSet<&String> = page.as_object().unwrap().keys().collect();
+        let list_keys: BTreeSet<&String> = list_schema[0]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        assert_eq!(page_keys, list_keys);
+        let list_key = page_keys
+            .iter()
+            .find(|k| page[k.as_str()].is_array())
+            .unwrap()
+            .as_str();
+        let record = &page[list_key][0];
+        let record_keys: BTreeSet<&String> = record.as_object().unwrap().keys().collect();
+        let item_keys: BTreeSet<&String> = item_schema[0]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        assert_eq!(record_keys, item_keys);
+    }
+
+    #[test]
+    fn json_keys_keep_the_order_real_apis_write() {
+        // Records lead with their id, and the description with its version, as
+        // real ones do. Sorted keys would be the same in every deployment.
+        for i in 0..10 {
+            let k = Keys::new(&format!("order-{i}-secret-0123456789abcdefghijklmn"));
+            let page = decoy_route(&k, SESSION, HOST, true, Some(1), None).body;
+            assert!(page.contains("[{\"id\":"), "{page}");
+            let spec = decoy_spec(&k, SESSION, HOST, &["/ops/sync".into()]).body;
+            assert!(spec.starts_with("{\"openapi\":"), "{spec}");
+        }
+    }
+
+    #[test]
+    fn bait_files_send_only_a_content_type() {
+        let k = Keys::new("static-file-secret-0123456789abcdefghijklmn");
+        let r = bait_file(&k, "/.env", SESSION, HOST).unwrap();
+        // No header that would invite a conditional or range request.
+        assert_eq!(r.headers.len(), 1);
+        assert_eq!(r.headers[0].0, "content-type");
+        // The same file for the same source, and the same headers for every source.
+        let again = bait_file(&k, "/.env", SESSION, HOST).unwrap();
+        assert_eq!(again.body, r.body);
+        let other = bait_file(&k, "/.env", "ffeeddccbbaa99887766554433221100", HOST).unwrap();
+        assert_ne!(other.body, r.body);
+        assert_eq!(other.headers, r.headers);
+    }
+
+    #[test]
+    fn decoy_errors_take_the_shape_of_the_apps_own() {
+        let cases = [
+            (
+                r#"{"error":"unauthorized"}"#,
+                json!({"error": "invalid cursor"}),
+            ),
+            (
+                r#"{"statusCode":401,"message":"Unauthorized","error":"Unauthorized"}"#,
+                json!({"statusCode": 400, "message": "Invalid cursor", "error": "Bad Request"}),
+            ),
+            (
+                r#"{"code":"UNAUTHORIZED","message":"Missing API key"}"#,
+                json!({"code": "BAD_REQUEST", "message": "Invalid cursor"}),
+            ),
+            (
+                r#"{"detail":"Not authenticated"}"#,
+                json!({"detail": "Invalid cursor"}),
+            ),
+        ];
+        for (app, want) in cases {
+            assert_eq!(like_app_error(app, "invalid cursor"), Some(want), "{app}");
+        }
+        assert_eq!(like_app_error(r#"{"ok":false}"#, "invalid cursor"), None);
+    }
+
+    #[test]
+    fn decoy_lists_end_like_real_lists() {
+        let k = Keys::new("list-end-secret-0123456789abcdef-0123456789");
+        let s = Style::of(&k);
+        let page = |n| -> Value {
+            serde_json::from_str(
+                &decoy_route(&k, "aabbccdd", "shop.example.com", true, Some(n), None).body,
+            )
+            .unwrap()
+        };
+        let last = page(s.pages);
+        assert_eq!(
+            last[s.list_key].as_array().unwrap().len(),
+            s.per_page as usize
+        );
+        assert_eq!(last[s.key("has_more")], false);
+        assert_eq!(last[s.key(s.next_key)], Value::Null);
+        let beyond = page(999_999);
+        assert!(beyond[s.list_key].as_array().unwrap().is_empty());
+        assert_eq!(page(1)[s.key("has_more")], true);
     }
 }

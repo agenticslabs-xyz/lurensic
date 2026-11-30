@@ -67,9 +67,9 @@ test('in observe mode every response is identical to the app without Lurensic', 
 test('protect mode serves bait and decorates responses without breaking their headers', async () => {
   const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, sinks: [], logger: quiet });
   const app = buildApp(mw);
-  assert.match((await call(app, '/.env')).body, /^NODE_ENV=production$/m);
+  assert.match((await call(app, '/.env')).body, /^PORT=\d+$/m);
   const home = await call(app, '/');
-  assert.match(home.body, /<!-- .*sk_live_[A-Za-z0-9]{24}.* -->/);
+  assert.match(home.body, /<!-- [^>]*\/[a-z][^>]* -->/);
   assert.equal(home.headers['x-inner'], 'kept', 'headers from other middleware survive decoration');
   assert.notEqual(home.headers['content-length'], String(Buffer.byteLength(HTML)), 'the original Content-Length is not carried over');
   const me = await call(app, '/api/me');
@@ -127,7 +127,7 @@ test('on Workers, settings come from the bindings and background work goes to wa
   const req = new Request('http://localhost/.env', { headers: { 'cf-connecting-ip': '198.51.100.12' } });
   Object.defineProperty(req, 'cf', { value: {} });
   const res = await app.request(req, undefined, bindings, executionCtx);
-  assert.match(await res.text(), /^NODE_ENV=production$/m);
+  assert.match(await res.text(), /^PORT=\d+$/m);
   assert.equal(waited, 1);
 });
 // Headers recorded from a real Render service, through a custom domain on

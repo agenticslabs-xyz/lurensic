@@ -12,7 +12,7 @@ const home = await app.request('/', {}, env);
 if (home.status !== 200) problems.push(`home answered ${home.status}`);
 if (!/<!--[\s\S]*-->/.test(await home.text())) problems.push('home page has no bait comment');
 const bait = await (await app.request('/.env', { headers: { 'user-agent': 'python-requests/2.32' } }, env)).text();
-if (!/^NODE_ENV=production$/m.test(bait)) problems.push('/.env bait not served');
+if (!/^PORT=\d+$/m.test(bait)) problems.push('/.env bait not served');
 if (problems.length) {
   console.error(`Hono: ${problems.join('; ')}`);
   process.exit(1);

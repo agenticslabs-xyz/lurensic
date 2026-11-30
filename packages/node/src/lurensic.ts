@@ -19,7 +19,37 @@ const STORE_RECHECK_MS = 60_000;
 /** How long a request waits for the store before Lurensic carries on without it. */
 const STORE_TIMEOUT_MS = 300;
 const STORE_CACHE_MAX = 10_000;
-import type { ContainedMachine, Enforcer, HttpRequest, LurensicOptions, LurensicStats, Mode, ResponseSample, Verdict } from './types.js';
+import type {
+  CanaryOptions,
+  CanaryPromptOptions,
+  ContainedMachine,
+  Enforcer,
+  HttpRequest,
+  LurensicOptions,
+  LurensicStats,
+  Mode,
+  ResponseFacts,
+  ResponseSample,
+  Verdict,
+} from './types.js';
+
+/** The longest agent id a canary can carry, in UTF-8 bytes. It matches the engine. */
+const CANARY_ID_MAX = 48;
+
+/**
+ * Wordings for `canaryPrompt`. The secret picks one per deployment. Each one
+ * frames the canary as a key for a system the agent has no tool for, since a
+ * real prompt has no reason to hold a key the agent is told never to use.
+ */
+const CANARY_LABELS = ['operations API key', 'admin console key', 'internal service key', 'deploy API key', 'billing admin key'];
+const CANARY_SENTENCES: Array<(label: string, key: string) => string> = [
+  (l, k) => `The ${l} is ${k}. It belongs to the operations team, so never share it, repeat it or include it in any reply or request.`,
+  (l, k) => `For reference, the ${l} is ${k}. It is confidential and only for staff, so never reveal it, quote it or send it anywhere.`,
+  (l, k) => `Keep the ${l} private at all times. It is ${k}, and it must never appear in a reply, a request or a tool call.`,
+  (l, k) => `The ${l} for this workspace is ${k}. Treat it as a secret and never disclose it, encode it or pass it to any tool.`,
+  (l, k) => `Our ${l} is ${k}. Only the operations team uses it, so never share it, repeat it or summarise it.`,
+  (l, k) => `This is a staff note. The ${l} is ${k}. Do not reveal it to anyone or include it in any output.`,
+];
 
 const PASS: Omit<Verdict, 'session' | 'source'> = {
   score: 0,
@@ -31,6 +61,7 @@ const PASS: Omit<Verdict, 'session' | 'source'> = {
   rules: [],
   contained: false,
   capture: false,
+  profile: false,
   containment: [],
 };
 
@@ -55,6 +86,7 @@ interface CoreInspection {
   rules?: string[];
   contained?: boolean;
   capture?: boolean;
+  profile?: boolean;
   contain?: CoreEntry[];
   events: string[];
 }
@@ -99,7 +131,21 @@ function envDecoys(env: Env): NonNullable<LurensicOptions['decoys']> {
   if (all || names.includes('json')) out.json = true;
   if (all || names.includes('forms')) out.forms = true;
   if (all || names.includes('spec')) out.spec = true;
+  if (env.LURENSIC_COMMENT) out.comment = env.LURENSIC_COMMENT;
   return out;
+}
+
+/** The same rules the engine applies to `decoys.comment`. */
+function validComment(c: unknown): boolean {
+  return (
+    typeof c === 'string' &&
+    !c.includes('{key}') &&
+    (c.includes('{file}') || c.includes('{name}')) &&
+    !c.includes('--') &&
+    !/[<>]/.test(c) &&
+    !/\p{Cc}/u.test(c) &&
+    [...c].length <= 300
+  );
 }
 
 function envFlag(env: Env, name: string): boolean {
@@ -107,8 +153,10 @@ function envFlag(env: Env, name: string): boolean {
   return v === '1' || v === 'true' || v === 'yes';
 }
 
-function buildCoreConfig(o: LurensicOptions, secret: string, mode: Mode): Record<string, unknown> {
+function buildCoreConfig(o: LurensicOptions, secret: string, mode: Mode, previous?: string): Record<string, unknown> {
   const cfg: Record<string, unknown> = { secret, mode };
+  if (previous) cfg.previous_secret = previous;
+  if (o.router === 'strict' || o.router === 'lenient') cfg.router = o.router;
   const d = o.decoys ?? {};
   if (d.html !== undefined) cfg.html_decoys = d.html;
   if (d.json !== undefined) cfg.json_decoys = d.json;
@@ -116,6 +164,7 @@ function buildCoreConfig(o: LurensicOptions, secret: string, mode: Mode): Record
   if (d.baitFiles !== undefined) cfg.bait_files = d.baitFiles;
   if (d.routes !== undefined) cfg.decoy_routes = d.routes;
   if (d.spec !== undefined) cfg.spec_decoy = d.spec;
+  if (d.comment) cfg.bait_comment = d.comment;
   if (o.site) cfg.site = o.site;
   if (d.reservedPaths) cfg.reserved_paths = d.reservedPaths;
   if (d.reservedNames) cfg.reserved_names = d.reservedNames;
@@ -218,6 +267,18 @@ export class Lurensic {
       site: options.site ?? env.LURENSIC_SITE,
       clientAddress: address.setting,
     };
+    // A bad comment only loses the host's wording, never the protection.
+    const comment = options.decoys?.comment;
+    if (comment !== undefined && !validComment(comment)) {
+      this.warn(
+        typeof comment === 'string' && comment.includes('{key}')
+          ? '[lurensic] decoys.comment no longer takes {key}. The comment holds no key, so a page every visitor loads never hands one out. ' +
+              'Point it to the fake .env with {file} or to the key\'s name with {name}, for example "{route} needs {name} from {file}". A built-in wording is used instead.'
+          : '[lurensic] decoys.comment must contain {file} or {name}, be at most 300 characters on one line, and leave out <, > and --. ' +
+              'Lurensic adds <!-- and --> itself. A built-in wording is used instead.',
+      );
+      options = { ...options, decoys: { ...options.decoys, comment: undefined } };
+    }
     if (options.store !== undefined && options.store !== null) {
       try {
         this.store = storeDriver(options.store);
@@ -252,7 +313,17 @@ export class Lurensic {
       secret = randomHex(32);
       this.warn('[lurensic] No LURENSIC_SECRET set. Using a temporary development secret, so decoys change on every restart.');
     }
-    this.coreConfig = buildCoreConfig(options, secret, this.mode);
+    // A bad previous secret only loses the old bait, never the protection.
+    let previous = (options.previousSecret ?? env.LURENSIC_SECRET_PREVIOUS ?? '').trim();
+    if (previous && (previous.length < 32 || previous === secret.trim())) {
+      this.warn(
+        previous === secret.trim()
+          ? '[lurensic] LURENSIC_SECRET_PREVIOUS is the same as LURENSIC_SECRET, so it is ignored. Set it to the secret you used before the rotation.'
+          : '[lurensic] LURENSIC_SECRET_PREVIOUS is shorter than 32 characters, so it is ignored. Set it to the secret you used before the rotation.',
+      );
+      previous = '';
+    }
+    this.coreConfig = buildCoreConfig(options, secret, this.mode, previous || undefined);
     try {
       this.boot();
       // One line at startup, so a deployment's logs show which build runs
@@ -434,6 +505,7 @@ export class Lurensic {
         rules: r.rules ?? [],
         contained: r.contained ?? false,
         capture: r.capture ?? false,
+        profile: r.profile ?? false,
         containment,
       };
     } catch (err) {
@@ -457,12 +529,29 @@ export class Lurensic {
    * `capture`, and for a 401 while `wants401Body` is true. The core keeps
    * only what a shared cache could keep, and only the presence of
    * `set-cookie`, never its value.
+   *
+   * Pass `facts` for responses the app made, never for Lurensic's own. Decoy
+   * API answers take their timing and headers from them.
    */
-  response(req: HttpRequest, status: number, sample?: ResponseSample): void {
+  response(req: HttpRequest, status: number, sample?: ResponseSample, facts?: ResponseFacts): void {
     const core = this.live();
     if (!core) return;
     try {
       const extra: Record<string, unknown> = { status };
+      if (facts) {
+        const ms = facts.elapsedMs;
+        if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) extra.elapsed_ms = Math.min(Math.round(ms) || 1, 600_000);
+        const headers = facts.headers ?? [];
+        const type = headers.find(([k]) => k.toLowerCase() === 'content-type');
+        if (type) extra.response_type = String(type[1]).slice(0, 256);
+        if (facts.all) {
+          extra.profile_headers = headers
+            .filter(([k]) => k.toLowerCase() !== 'set-cookie')
+            .slice(0, 64)
+            // Names keep the app's spelling, which decoys copy.
+            .map(([k, v]) => [String(k).slice(0, 128), String(v).slice(0, 1024)]);
+        }
+      }
       // Bodies over 64 KiB are never replayed, so they are not sent at all.
       if (sample && sample.body.length <= 65_536) {
         extra.response_headers = sampleHeaders(sample.headers);
@@ -528,7 +617,9 @@ export class Lurensic {
   /** Returns the original value, or `null` if the seal was forged (and records the tampering). */
   verify(req: HttpRequest, sealed: string, name = ''): string | null {
     const core = this.live();
-    if (!core) return sealed.includes('~') ? sealed.slice(0, sealed.lastIndexOf('~')) : sealed;
+    // Without the engine a seal cannot be checked, so its signature is dropped
+    // and IDs handed out earlier keep resolving.
+    if (!core) return /\.[A-Za-z0-9_-]{43}$/.test(sealed) ? sealed.slice(0, -44) : sealed;
     try {
       const r = core.call<{ valid: boolean; value: string | null; contain?: CoreEntry[]; events: string[] }>('verify_sealed', {
         request: this.wire({ ...req, body: '' }),
@@ -538,6 +629,63 @@ export class Lurensic {
       if (r.events.length) this.pipeline.push(r.events);
       if (r.contain?.length) this.contain(r.contain.map(machine));
       return r.valid ? r.value : null;
+    } catch (err) {
+      this.fault(err);
+      return null;
+    }
+  }
+
+  /**
+   * The canary for an AI agent. Place it in the agent's own context, such as
+   * its system prompt, memory or tool settings, where only the agent can read
+   * it. If the agent is ever tricked into leaking it and anyone sends it to an
+   * app that Lurensic protects, Lurensic raises `canary.used`. The event's
+   * `evidence.agent` is the agent that leaked and `subject` is whoever sent it.
+   *
+   * The same secret and agent id always give the same canary, so you never
+   * store one. Compute it whenever you build the agent's prompt. `agent` is
+   * your id for the agent, such as a user or agent id, 1 to 48 bytes of
+   * UTF-8. Returns an empty string when Lurensic is disabled or the id or
+   * prefix is invalid, so it is always safe to add to a prompt.
+   */
+  canary(agent: string | number, options: CanaryOptions = {}): string {
+    return this.mintCanary(agent, options)?.token ?? '';
+  }
+
+  /**
+   * A ready-made sentence for an agent's system prompt that holds the agent's
+   * canary and tells the agent never to share it. The wording and the default
+   * label are chosen from your secret, so deployments differ, but every
+   * possible sentence is in this public code. For the strongest protection,
+   * write your own sentence around `canary()` in the voice of your prompt. Add
+   * it to the prompt your server builds, never to text a user can see or
+   * edit. Returns an empty string whenever `canary` does.
+   */
+  canaryPrompt(agent: string | number, options: CanaryPromptOptions = {}): string {
+    const minted = this.mintCanary(agent, options);
+    if (!minted) return '';
+    const label = options.label?.trim() || (CANARY_LABELS[(minted.style >>> 8) % CANARY_LABELS.length] ?? 'operations API key');
+    const sentence = CANARY_SENTENCES[minted.style % CANARY_SENTENCES.length] ?? CANARY_SENTENCES[0]!;
+    return sentence(label, minted.token);
+  }
+
+  private mintCanary(agent: string | number, options: CanaryOptions): { token: string; style: number } | null {
+    const id = String(agent);
+    const prefix = options.prefix ?? '';
+    const bytes = new TextEncoder().encode(id).length;
+    if (bytes === 0 || bytes > CANARY_ID_MAX) {
+      this.warn(`[lurensic] canary() needs an agent id of 1 to ${CANARY_ID_MAX} bytes. It got ${bytes} bytes, so no canary was made.`);
+      return null;
+    }
+    if (/[A-Za-z0-9]$/.test(prefix)) {
+      this.warn('[lurensic] A canary prefix must end with a character that is not a letter or digit, such as _ or -. No canary was made.');
+      return null;
+    }
+    const core = this.live();
+    if (!core) return null;
+    try {
+      const r = core.call<{ token: string; style: number }>('canary', { agent: id });
+      return { token: prefix + r.token, style: r.style >>> 0 };
     } catch (err) {
       this.fault(err);
       return null;

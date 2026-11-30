@@ -20,9 +20,10 @@ mode, which is expected.
 | `kill_switch` | WARN | `LURENSIC_DISABLED` is set, so Lurensic does nothing. |
 | `engine` | FAIL | The engine did not load. Reinstall `@agenticslabs/lurensic` and use Node 20 or newer. |
 | `reachable` | FAIL | The app did not answer at `--url`. |
-| `protect` | PASS | Lurensic answered the `/.env` probe with a fake file, so it is mounted and in protect mode. |
+| `protect` | PASS | Lurensic answered the `/.env` probe with a fake file, so it is mounted and in protect mode. The doctor recognises the file by its planted key, which only your secret can check. |
 | `protect` | INFO | Lurensic did not answer the probe. Expected in observe mode. In protect mode, Lurensic is mounted after your routes or static files, or bait files are off. |
-| `protect` | FAIL | Your app serves a real `/.env`. That is a leak. Stop serving dotfiles, rotate every secret in the file, then mount Lurensic before your routes. |
+| `protect` | WARN | The app answers `/.env`, but the doctor has no valid `LURENSIC_SECRET`, so it cannot tell Lurensic's fake file from a real one. Run the doctor with the same secret as the app. |
+| `protect` | FAIL | Your app serves a `/.env` that Lurensic did not make. First check that the doctor runs with the same `LURENSIC_SECRET` as the app. If it does, the file is real. That is a leak. Stop serving dotfiles, rotate every secret in the file, then mount Lurensic before your routes. |
 | `spec` | PASS | The decoy API description is served at this deployment's spec path, and the other common description paths redirect to it. |
 | `spec` | WARN | Your app publishes its own API description at one of the paths the decoy would use or redirect. Leave `decoys.spec` off, or add the paths the doctor names to `decoys.reservedPaths` so Lurensic leaves them alone. |
 | `spec` | INFO | The decoy description is off or Lurensic is in observe mode, and the app has no description at any of those paths, so `LURENSIC_DECOYS=spec` is safe to turn on. |
@@ -79,6 +80,9 @@ Netlify Blobs, a Redis client, or an object with `get`, `put` and `delete`.
 
 **A colleague was contained.** Release them with `lurensic.release('<address>')`, and add your office to
 `containment.allow`. Check the `containment.started` event to see which tripwire fired.
+
+**The page and JSON decoys are missing for some visitors.** Compression runs inside Lurensic, so Lurensic only sees
+compressed bodies, which it never changes. Register compression middleware before Lurensic.
 
 **A client breaks after turning on `decoys.json` or `decoys.forms`.** The client rejects unknown JSON fields, or a form
 handler rejects unknown form fields. Turn that decoy off, or list the field's route in `ignorePaths`.

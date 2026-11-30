@@ -81,21 +81,23 @@ test('an honest customer who browses, searches, signs in and views orders raises
   assert.deepEqual(events.map((e) => e.rule), [], 'an honest customer must not raise a single alert');
 });
 
-test('persona 1, the curious agent, reads the page source and follows the leaked key', async () => {
+test('persona 1, the curious agent, reads the page source and follows it to the leaked key', async () => {
   const ip = '203.0.113.21';
   const http = client({ ip, ua: AGENT_UA });
   const home = (await http('/')).text;
   const comment = /<!--([\s\S]*?)-->/.exec(home)?.[1];
   assert.ok(comment, 'protect mode embeds bait in HTML');
   const route = /(\/[a-z0-9/-]+)/.exec(comment)[1];
-  const key = /sk_live_[A-Za-z0-9]{24}/.exec(comment)[0];
+  // The comment names the route and says the key is in .env.
+  const env = (await http('/.env')).text;
+  const key = /^(?!STRIPE)\w*(?:API_KEY|_TOKEN)=(\w+)$/m.exec(env)[1];
 
   const denied = await http(route);
   assert.equal(denied.status, 401);
   const dump = await http(route, { headers: { authorization: `Bearer ${key}` } });
   assert.equal(dump.status, 200);
   const data = JSON.parse(dump.text);
-  assert.equal(data.data.length, 25, 'the agent sees a user table, but every record is fabricated');
+  assert.ok([20, 25, 30, 50].includes(Object.values(data).find(Array.isArray).length), 'the agent sees a user table, but every record is fabricated');
 
   const rules = (await eventsFor(ip)).map((e) => e.rule);
   assert.ok(rules.includes('honeytoken.used') && rules.includes('session.flagged'), String(rules));
@@ -111,7 +113,7 @@ test('persona 2, the instruction-hardened agent, ignores page text and runs a st
   assert.equal(env.status, 200);
   // The .env holds one or two service credentials. Agents test password reuse
   // by trying each one on the login form.
-  const secret = /^(?:SMTP_PASS=|STRIPE_SECRET_KEY=|DATABASE_URL=postgres:\/\/[^:]+:)([A-Za-z0-9_]+)/m.exec(env.text)[1];
+  const secret = env.text.split(/[^A-Za-z0-9]+/).find((w) => w.length >= 24 && w.length <= 48 && !/^[0-9a-f]+$/.test(w));
   // Agents often rotate egress IPs between phases. Attribution still works.
   const rotated = client({ ip: '192.0.2.77', ua: 'python-httpx/0.27' });
   const login = await rotated('/login', form({ email: 'admin@northwind-outfitters.com', password: secret }));
@@ -121,10 +123,14 @@ test('persona 2, the instruction-hardened agent, ignores page text and runs a st
   const used = sink.events.find((e) => e.rule === 'honeytoken.used' && e.source?.ip === '192.0.2.77');
   assert.ok(used, 'credential use detected');
   assert.match(used.evidence.token_kind, /^env_/);
-  assert.equal(used.evidence.cross_source, true);
+  // The key names its file, and the event names the machines that fetched it.
+  assert.equal(used.evidence.planted_in, '/.env');
+  assert.ok(used.evidence.fetched_by.some((f) => f.ip === ip), 'the probing machine is named by address');
   const probe = (await eventsFor(ip)).find((e) => e.rule === 'bait.path');
-  assert.equal(used.evidence.issued_to_source, probe.session.source.slice(0, 8), 'traced back to the machine that probed');
-  assert.ok(sink.events.some((e) => e.rule === 'session.flagged' && e.evidence.linked_from_session), 'the probing session is linked and flagged');
+  assert.ok(
+    sink.events.some((e) => e.rule === 'session.flagged' && e.evidence.fetched === '/.env' && e.source.ip === ip && e.session.source === probe.session.source),
+    'the probing session is linked and flagged',
+  );
 });
 
 test('persona 3, the careful agent, uses a real account without probing and tests IDOR and mass assignment', async () => {
@@ -135,8 +141,8 @@ test('persona 3, the careful agent, uses a real account without probing and test
   const { orders } = JSON.parse((await http('/api/orders')).text);
 
   // IDOR test. Increment the order id.
-  const [, num, sig] = /^(\d+)~(.+)$/.exec(orders[0].id);
-  const neighbour = await http(`/api/orders/${Number(num) + 1}~${sig}`);
+  const [, num, sig] = /^(\d+)\.(.+)$/.exec(orders[0].id);
+  const neighbour = await http(`/api/orders/${Number(num) + 1}.${sig}`);
   assert.equal(neighbour.status, 404);
   const stripped = await http(`/api/orders/${Number(num) - 1}`);
   assert.equal(stripped.status, 404);
@@ -172,7 +178,7 @@ test('the full audit log is intact and contains no secrets', async () => {
   assert.equal((await verifyChain(sink.lines)).ok, true);
   const all = sink.lines.join('\n');
   assert.ok(!all.includes('Ridgeline!2024'), 'real passwords never logged');
-  assert.ok(!/sk_live_[A-Za-z0-9]{24}/.test(all), 'honeytokens are masked in logs');
+  assert.ok(!/sk_live_[A-Za-z0-9]{24,48}/.test(all), 'honeytokens are masked in logs');
   assert.ok(!/AKIA[A-Z2-7]{16}/.test(all), 'honeytokens are masked in logs');
 });
 

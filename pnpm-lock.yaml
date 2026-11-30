@@ -21,6 +21,15 @@ importers:
         specifier: ^5.7.0
         version: 5.9.3
 
+  examples/agent-canary:
+    dependencies:
+      '@agenticslabs/lurensic-express':
+        specifier: workspace:*
+        version: link:../../packages/express
+      express:
+        specifier: ^5.1.0
+        version: 5.3.0
+
   examples/demo-shop:
     dependencies:
       '@agenticslabs/lurensic-express':

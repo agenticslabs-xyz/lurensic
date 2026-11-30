@@ -16,6 +16,8 @@
 // developer would, through `onDetect`. A tripwire blocks the sender's address
 // for the rest of the run, unless a browser was lured to the request from
 // another site, and locks the account when `safeToActOnSubject` says it is safe.
+// A machine that fetched the file a used key came from gets its own
+// `session.flagged` event naming it in `source`, and is blocked too.
 import path from 'node:path';
 import express from 'express';
 import { lurensic, safeToActOnSubject, wasLured } from '@agenticslabs/lurensic-express';
@@ -190,8 +192,11 @@ export function createApp(lurensicOptions = {}, demo = {}) {
     });
   }
   const respond = (event) => {
-    if (!RESPOND_TO.has(event.rule)) return;
-    if (event.source?.ip && !wasLured(event) && !blocked.has(event.source.ip)) blocked.set(event.source.ip, event.rule);
+    // The fetcher asked for the file itself, so where the key's sender was
+    // sent from does not matter for it.
+    const linked = event.rule === 'session.flagged' && RESPOND_TO.has(event.evidence?.linked_by);
+    if (!RESPOND_TO.has(event.rule) && !linked) return;
+    if (event.source?.ip && (linked || !wasLured(event)) && !blocked.has(event.source.ip)) blocked.set(event.source.ip, linked ? event.evidence.linked_by : event.rule);
     if (safeToActOnSubject(event)) lockedAccounts.add(event.subject);
   };
 

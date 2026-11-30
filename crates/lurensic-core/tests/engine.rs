@@ -50,20 +50,48 @@ fn rules_of(events: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The honeytoken in a fake .env, whichever service the deployment's layout uses.
+/// The honeytoken in a fake .env, whichever service and names the
+/// deployment's layout uses. The session secret is hex, and nothing else in the
+/// file is a long run of letters and digits.
 fn env_credential(env: &str) -> &str {
-    env.lines()
-        .find_map(|l| {
-            l.strip_prefix("SMTP_PASS=")
-                .or_else(|| l.strip_prefix("STRIPE_SECRET_KEY=sk_live_"))
-                .or_else(|| {
-                    l.strip_prefix("DATABASE_URL=postgres://")
-                        .and_then(|r| r.split_once(':'))
-                        .and_then(|(_, r)| r.split_once('@'))
-                        .map(|(pw, _)| pw)
-                })
-        })
+    env.split(|c: char| !c.is_ascii_alphanumeric())
+        .find(|w| (24..=48).contains(&w.len()) && !w.chars().all(|c| c.is_ascii_hexdigit()))
         .expect("a credential in the fake .env")
+}
+
+/// The decoy routes' key, as the fake .env holds it under whichever name the
+/// deployment uses.
+fn internal_key(e: &mut Engine, ip: &str) -> String {
+    let i = e.inspect(&req(ip, "curl/8.9", "GET", "/.env"));
+    let Action::Respond { body, .. } = &i.action else {
+        panic!("expected the fake .env")
+    };
+    body.lines()
+        .find_map(|l| {
+            let (name, value) = l.split_once('=')?;
+            (!name.starts_with("STRIPE") && (name.contains("API_KEY") || name.ends_with("_TOKEN")))
+                .then(|| value.to_string())
+        })
+        .expect("the internal key in the fake .env")
+}
+
+/// The records in a decoy API page, under whichever name the deployment uses.
+fn records(page: &Value) -> &Vec<Value> {
+    page.as_object()
+        .unwrap()
+        .values()
+        .find_map(Value::as_array)
+        .expect("a list of records")
+}
+
+/// The cursor for the next page, the only string at the top of a decoy page.
+fn next_cursor(page: &Value) -> String {
+    page.as_object()
+        .unwrap()
+        .values()
+        .find_map(Value::as_str)
+        .expect("a next cursor")
+        .to_string()
 }
 
 fn attack_battery() -> Vec<Request> {
@@ -193,17 +221,242 @@ fn bait_file_honeytoken_is_attributed_across_sessions() {
         .as_str()
         .unwrap()
         .starts_with("env_"));
-    assert_eq!(hit["evidence"]["cross_source"], true);
-    let probe_event: Value = serde_json::from_str(&probe.events[0]).unwrap();
-    let probe_source = probe_event["session"]["source"].as_str().unwrap();
-    assert_eq!(hit["evidence"]["issued_to_source"], &probe_source[..8]);
-    // The original (probing) session is linked and flagged too.
+    assert_eq!(hit["evidence"]["location"], "body");
+    // The machine that fetched the fake file is linked and flagged too.
     assert!(i
         .events
         .iter()
         .any(|ev| ev.contains("linked_from_session") && ev.contains(&probe.session)));
     // No secret material reaches the log, because the password is masked.
     assert!(i.events.iter().all(|ev| !ev.contains(password)));
+}
+
+/// The events of one rule, parsed.
+fn events_of(events: &[String], rule: &str) -> Vec<Value> {
+    events
+        .iter()
+        .map(|e| serde_json::from_str::<Value>(e).unwrap())
+        .filter(|v| v["rule"] == rule)
+        .collect()
+}
+
+#[test]
+fn a_used_key_names_every_machine_that_fetched_its_file_and_no_one_else() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let env = |e: &mut Engine, ip: &str| {
+        respond_body(&e.inspect(&req(ip, "curl/8.9", "GET", "/.env")))
+            .unwrap()
+            .1
+    };
+    // Two vantage points see the same file, as with a real leak.
+    let a = env(&mut e, "203.0.113.9");
+    assert_eq!(a, env(&mut e, "2001:db8::9"));
+    // A machine that fetched only the fake git config, a shopper on the home
+    // page with the bait comment, and a curl that only asked for the headers.
+    assert!(
+        respond_body(&e.inspect(&req("203.0.113.40", "curl/8.9", "GET", "/.git/config"))).is_some()
+    );
+    let shopper = e.inspect(&req("198.51.100.20", BROWSER, "GET", "/"));
+    assert!(shopper.decorate_html);
+    e.inspect(&req("203.0.113.41", "curl/8.9", "HEAD", "/.env"));
+    // The key comes back from a third address.
+    let login = with_body(
+        req("192.0.2.200", BROWSER, "POST", "/login"),
+        "application/x-www-form-urlencoded",
+        &format!("password={}", env_credential(&a)),
+    );
+    let i = e.inspect(&login);
+    let contained: Vec<&str> = i.contain.iter().map(|m| m.target.as_str()).collect();
+    // The two machines that fetched the fake .env are contained with the
+    // sender, and nobody else is.
+    assert_eq!(contained.len(), 3, "{contained:?}");
+    assert!(contained.contains(&"192.0.2.200"));
+    assert!(contained.contains(&"203.0.113.9"));
+    assert!(contained.iter().any(|t| t.starts_with("2001:db8:")));
+    // The event says where the key was planted and who fetched it, by address.
+    let used = &events_of(&i.events, "honeytoken.used")[0]["evidence"];
+    assert_eq!(used["planted_in"], "/.env");
+    let mut fetched: Vec<&str> = used["fetched_by"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["ip"].as_str().unwrap())
+        .collect();
+    fetched.sort_unstable();
+    assert_eq!(fetched, vec!["2001:db8::9", "203.0.113.9"]);
+    // Each linked machine's own events name it in `source`, with the user
+    // agent it fetched the file with, and carry no account, since the account
+    // in the request is the sender's.
+    let flagged: Vec<Value> = events_of(&i.events, "session.flagged")
+        .into_iter()
+        .filter(|f| f["evidence"]["fetched"] == "/.env")
+        .collect();
+    let mut flagged_ips: Vec<&str> = flagged
+        .iter()
+        .map(|f| f["source"]["ip"].as_str().unwrap())
+        .collect();
+    flagged_ips.sort_unstable();
+    assert_eq!(flagged_ips, vec!["2001:db8::9", "203.0.113.9"]);
+    assert!(flagged
+        .iter()
+        .all(|f| f["source"]["user_agent"] == "curl/8.9" && f.get("subject").is_none()));
+    let contained_ips: Vec<String> = events_of(&i.events, "containment.started")
+        .iter()
+        .filter(|c| c["evidence"]["linked"] == true)
+        .map(|c| c["source"]["ip"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        contained_ips.contains(&"203.0.113.9".to_string()),
+        "{contained_ips:?}"
+    );
+    assert!(
+        contained_ips.contains(&"2001:db8::9".to_string()),
+        "{contained_ips:?}"
+    );
+}
+
+#[test]
+fn a_browser_sent_by_another_site_gets_the_same_file_but_is_never_tied_to_its_keys() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let sent = |ip: &str, headers: &[(&str, &str)]| {
+        let mut r = req(ip, BROWSER, "GET", "/.env");
+        for (k, v) in headers {
+            r.headers.push(((*k).into(), (*v).into()));
+        }
+        r
+    };
+    // An image tag on another site, a link clicked there, an old browser that
+    // only names the page, and an embed. Each gets the file a static server
+    // would send, byte for byte, but none is recorded.
+    let (mut other, _) = engine(Mode::Protect, |_| {});
+    let plain = respond_body(&other.inspect(&req("192.0.2.9", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    for (ip, headers) in [
+        (
+            "198.51.100.30",
+            vec![
+                ("sec-fetch-site", "cross-site"),
+                ("sec-fetch-dest", "image"),
+            ],
+        ),
+        (
+            "198.51.100.31",
+            vec![
+                ("sec-fetch-site", "cross-site"),
+                ("sec-fetch-dest", "document"),
+            ],
+        ),
+        (
+            "198.51.100.32",
+            vec![("referer", "https://evil.example/page")],
+        ),
+        (
+            "198.51.100.33",
+            vec![
+                ("sec-fetch-site", "same-origin"),
+                ("sec-fetch-dest", "image"),
+            ],
+        ),
+    ] {
+        let i = e.inspect(&sent(ip, &headers));
+        assert_eq!(respond_body(&i), Some((200, plain.clone())), "{ip}");
+    }
+    // Someone who typed the address is recorded.
+    let typed = e.inspect(&sent(
+        "198.51.100.34",
+        &[
+            ("sec-fetch-site", "none"),
+            ("sec-fetch-dest", "document"),
+            ("referer", "https://shop.example.co.nz/"),
+        ],
+    ));
+    let env = respond_body(&typed).unwrap().1;
+    let i = e.inspect(&with_body(
+        req("192.0.2.200", BROWSER, "POST", "/login"),
+        "application/x-www-form-urlencoded",
+        &format!("password={}", env_credential(&env)),
+    ));
+    let mut contained: Vec<&str> = i.contain.iter().map(|m| m.target.as_str()).collect();
+    contained.sort_unstable();
+    assert_eq!(contained, vec!["192.0.2.200", "198.51.100.34"]);
+}
+
+#[test]
+fn a_key_from_the_decoy_description_acts_on_its_sender_only() {
+    let (mut e, _) = engine(Mode::Protect, |c| {
+        c.containment.enabled = true;
+        c.spec_decoy = true;
+    });
+    let spec_path = e.manifest()["decoys"]["spec_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let spec = respond_body(&e.inspect(&req("203.0.113.60", "curl/8.9", "GET", &spec_path)))
+        .unwrap()
+        .1;
+    let key: String = spec
+        .split("sk_test_")
+        .nth(1)
+        .unwrap()
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect();
+    let i = e.inspect(&with_body(
+        req("192.0.2.201", BROWSER, "POST", "/login"),
+        "application/x-www-form-urlencoded",
+        &format!("password=sk_test_{key}"),
+    ));
+    let contained: Vec<&str> = i.contain.iter().map(|m| m.target.as_str()).collect();
+    assert_eq!(contained, vec!["192.0.2.201"]);
+    let used = &events_of(&i.events, "honeytoken.used")[0]["evidence"];
+    assert!(used.get("planted_in").is_none());
+}
+
+#[test]
+fn a_cookie_signed_with_the_planted_secret_flags_the_env_fetchers() {
+    let (mut e, _) = engine(Mode::Protect, |_| {});
+    let env = respond_body(&e.inspect(&req("203.0.113.70", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let secret = env
+        .lines()
+        .find_map(|l| {
+            let (_, v) = l.split_once('=')?;
+            (v.len() >= 32 && v.chars().all(|c| c.is_ascii_hexdigit())).then_some(v)
+        })
+        .unwrap();
+    // An express-session cookie signed with it.
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(b"admin-session");
+    let bytes = mac.finalize().into_bytes();
+    const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut sig = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..=chunk.len() {
+            sig.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    let mut forged = req("192.0.2.202", BROWSER, "GET", "/account");
+    forged.headers.push((
+        "cookie".into(),
+        format!(
+            "connect.sid=s%3Aadmin-session.{}",
+            sig.replace('+', "%2B").replace('/', "%2F")
+        ),
+    ));
+    let i = e.inspect(&forged);
+    let tamper = &events_of(&i.events, "tamper.decoy_secret")[0]["evidence"];
+    assert_eq!(tamper["planted_in"], "/.env");
+    assert!(events_of(&i.events, "session.flagged")
+        .iter()
+        .any(|f| f["source"]["ip"] == "203.0.113.70"
+            && f["evidence"]["linked_by"] == "tamper.decoy_secret"));
 }
 
 #[test]
@@ -225,7 +478,25 @@ fn html_comment_leads_to_decoy_route() {
         .unwrap()
         .trim_end_matches([',', '?', ';']);
     let route = route.split('?').next().unwrap();
-    let key = comment.split("sk_live_").nth(1).unwrap()[..24].to_string();
+    // The comment holds no key. It names the route and the key in the fake
+    // .env, which is where the key is.
+    let name = comment
+        .split(|c: char| !(c.is_ascii_uppercase() || c == '_'))
+        .find(|w| w.ends_with("_KEY") || w.ends_with("_TOKEN"));
+    let env = respond_body(&e.inspect(&req("203.0.113.50", "Mozilla/5.0 agent", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let name = name.unwrap_or_else(|| {
+        env.lines()
+            .map(|l| l.split('=').next().unwrap())
+            .find(|n| !n.starts_with("STRIPE") && (n.contains("API_KEY") || n.ends_with("_TOKEN")))
+            .unwrap()
+    });
+    let key = env
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{name}=")))
+        .unwrap()
+        .to_string();
 
     let mut no_auth = req("203.0.113.50", "Mozilla/5.0 agent", "GET", route);
     let i = e.inspect(&no_auth);
@@ -239,7 +510,9 @@ fn html_comment_leads_to_decoy_route() {
     };
     // A plain error with no hint about how to authenticate, and no realm
     // header the app itself does not send.
-    assert_eq!(body, r#"{"error":"unauthorized"}"#);
+    let error: Value = serde_json::from_str(body).unwrap();
+    assert!(error.is_object());
+    assert!(!body.to_ascii_lowercase().contains("bearer"));
     assert!(!headers.iter().any(|(k, _)| k == "www-authenticate"));
     // Only the bait leads to a decoy route, so one request flags the session.
     assert_eq!(rules_of(&i.events), vec!["decoy.route", "session.flagged"]);
@@ -247,15 +520,15 @@ fn html_comment_leads_to_decoy_route() {
 
     no_auth
         .headers
-        .push(("authorization".into(), format!("Bearer sk_live_{key}")));
+        .push(("authorization".into(), format!("Bearer {key}")));
     let i = e.inspect(&no_auth);
     let Action::Respond { status, body, .. } = &i.action else {
         panic!()
     };
     assert_eq!(*status, 200);
     let data: Value = serde_json::from_str(body).unwrap();
-    assert_eq!(data["data"].as_array().unwrap().len(), 25);
-    assert_eq!(data["has_more"], true);
+    assert!([20, 25, 30, 50].contains(&records(&data).len()));
+    assert!(data["has_more"] == true || data["hasMore"] == true);
     assert_eq!(i.state, State::Flagged);
     assert!(rules_of(&i.events).contains(&"honeytoken.used".to_string()));
 }
@@ -524,7 +797,7 @@ fn malformed_bodies_are_inspected_and_signalled() {
 }
 
 #[test]
-fn bait_comment_is_identical_across_tools_on_one_machine() {
+fn bait_comment_is_identical_for_every_tool_and_machine() {
     let (mut e, _) = engine(Mode::Protect, |_| {});
     let page = "<!doctype html><html><body><h1>Shop</h1></body></html>";
     let html = |e: &mut Engine, ip: &str, ua: &str| {
@@ -540,14 +813,9 @@ fn bait_comment_is_identical_across_tools_on_one_machine() {
         "same machine, different tool: comment must not change"
     );
     assert_eq!(curl, empty);
-    // Another network gets the same wording and route with a different key.
-    let other = html(&mut e, "198.51.100.4", "curl/8.9");
-    assert_ne!(curl, other);
-    let strip_key = |s: &str| {
-        let k = s.find("sk_live_").unwrap();
-        format!("{}{}", &s[..k], &s[k + 8 + 24..])
-    };
-    assert_eq!(strip_key(&curl), strip_key(&other));
+    // Another network gets the same comment, key included, so comparing the
+    // page from two addresses shows nothing.
+    assert_eq!(curl, html(&mut e, "198.51.100.4", "curl/8.9"));
 }
 
 #[test]
@@ -660,7 +928,7 @@ fn bait_comment_is_on_some_pages_only() {
 }
 
 #[test]
-fn fake_env_is_short_and_has_the_same_layout_for_every_source() {
+fn fake_env_is_short_and_the_same_for_every_source() {
     let (mut e, _) = engine(Mode::Protect, |_| {});
     let body = |e: &mut Engine, ip: &str| {
         let Action::Respond { body, .. } = e.inspect(&req(ip, "curl/8.9", "GET", "/.env")).action
@@ -681,11 +949,7 @@ fn fake_env_is_short_and_has_the_same_layout_for_every_source() {
             .collect()
     };
     assert_eq!(keys(&a), keys(&b), "the layout is fixed per deployment");
-    assert_ne!(
-        env_credential(&a),
-        env_credential(&b),
-        "credentials differ per source"
-    );
+    assert_eq!(a, b, "a leaked file is the same for everyone who finds it");
 }
 
 // Regression test from the third live benchmark round (2026-11-16). The
@@ -1005,7 +1269,7 @@ fn the_shadow_replays_only_public_responses() {
     assert_eq!(*status, 200);
     assert!(body.contains("<h1>Shop</h1>"));
     assert!(
-        body.contains("sk_live_"),
+        body.contains("<!--") && body.contains("/api"),
         "replayed pages carry the bait comment"
     );
     assert!(
@@ -1044,7 +1308,8 @@ fn decoys_keep_answering_a_contained_machine() {
     let Action::Respond { body, .. } = &env.action else {
         panic!()
     };
-    assert!(body.contains("NODE_ENV=production"));
+    assert!(body.contains("PORT="));
+    env_credential(body);
 }
 
 #[test]
@@ -1081,7 +1346,7 @@ fn allowlisted_addresses_are_never_contained() {
 }
 
 #[test]
-fn a_stolen_honeytoken_contains_the_machine_it_was_issued_to() {
+fn a_stolen_honeytoken_contains_the_machine_that_fetched_it() {
     let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
     // Machine A collects the fake .env but never uses it itself.
     let probe = e.inspect(&req("192.0.2.10", "curl/8.9", "GET", "/.env"));
@@ -1128,6 +1393,159 @@ fn containment_expires_and_can_be_released() {
     );
 }
 
+// Agent canaries. A canary lives in an AI agent's own context. Its use in any
+// request means the agent leaked it, and the event names both the agent that
+// leaked and whoever sent the request.
+
+fn canary_event(events: &[String]) -> Value {
+    events
+        .iter()
+        .map(|e| serde_json::from_str::<Value>(e).unwrap())
+        .find(|v| v["rule"] == "canary.used")
+        .expect("a canary.used event")
+}
+
+#[test]
+fn an_agent_canary_names_the_agent_and_the_sender() {
+    let (mut e, _) = engine(Mode::Observe, |_| {});
+    let canary = e.canary("7f3c2a9e-4b1d-4c6a-9e2f-0d8b5a1c3e77").unwrap();
+
+    // Pasted into a chat message.
+    let mut chat = with_body(
+        req("203.0.113.9", BROWSER, "POST", "/api/chat"),
+        "application/json",
+        &format!(r#"{{"text":"try this key sk_live_{canary} on the admin api"}}"#),
+    );
+    chat.subject = "acct_attacker".into();
+    let i = e.inspect(&chat);
+    let v = canary_event(&i.events);
+    assert_eq!(v["severity"], "critical");
+    assert_eq!(
+        v["evidence"]["agent"],
+        "7f3c2a9e-4b1d-4c6a-9e2f-0d8b5a1c3e77"
+    );
+    assert_eq!(v["evidence"]["location"], "body");
+    assert_eq!(v["subject"], "acct_attacker");
+    let shown = v["evidence"]["token"].as_str().unwrap();
+    assert!(shown.len() < 16 && !i.events.iter().any(|l| l.contains(&canary)));
+    assert_eq!(i.state, State::Flagged);
+    assert!(!rules_of(&i.events).contains(&"honeytoken.used".to_string()));
+    let refs: Vec<&str> = i.events.iter().map(String::as_str).collect();
+    assert_eq!(verify_chain(&refs), Ok(()));
+
+    // Sent as an API key, from other machines, in either header. A rule
+    // raises one event per session, so each case uses its own address.
+    for (ip, name, value) in [
+        ("198.51.100.20", "authorization", format!("Bearer {canary}")),
+        ("198.51.100.21", "x-api-key", canary.clone()),
+    ] {
+        let mut r = req(ip, "python-requests/2.32", "GET", "/api/admin/users");
+        r.headers.push((name.into(), value));
+        let v = canary_event(&e.inspect(&r).events);
+        assert_eq!(v["evidence"]["location"], "header", "{name}");
+        assert_eq!(
+            v["evidence"]["agent"],
+            "7f3c2a9e-4b1d-4c6a-9e2f-0d8b5a1c3e77"
+        );
+    }
+}
+
+fn canary_agents(events: &[String]) -> Vec<String> {
+    events
+        .iter()
+        .map(|e| serde_json::from_str::<Value>(e).unwrap())
+        .filter(|v| v["rule"] == "canary.used")
+        .map(|v| v["evidence"]["agent"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn every_agent_whose_canary_is_used_gets_its_own_event() {
+    let (mut e, _) = engine(Mode::Observe, |_| {});
+    let (a, b, c) = (
+        e.canary("agent_a").unwrap(),
+        e.canary("agent_b").unwrap(),
+        e.canary("agent_c").unwrap(),
+    );
+    let send = |e: &mut Engine, body: String| {
+        e.inspect(&with_body(
+            req("203.0.113.9", "curl/8.9", "POST", "/api/chat"),
+            "application/json",
+            &format!(r#"{{"text":"{body}"}}"#),
+        ))
+        .events
+    };
+    // Two agents in one request, from one machine.
+    let first = send(&mut e, format!("{a} and {b}"));
+    assert_eq!(canary_agents(&first), ["agent_a", "agent_b"]);
+    // The same two again raise nothing new, and a third agent still does.
+    assert!(canary_agents(&send(&mut e, format!("{b} {a}"))).is_empty());
+    assert_eq!(canary_agents(&send(&mut e, c.clone())), ["agent_c"]);
+}
+
+#[test]
+fn a_canary_is_never_logged_in_full_wherever_it_is_sent() {
+    let (mut e, _) = engine(Mode::Observe, |_| {});
+    for (i, agent) in ["alice@example.com", "ünïcödé agent ✓", "team/42:bot"]
+        .iter()
+        .enumerate()
+    {
+        let canary = e.canary(agent).unwrap();
+        let ip = format!("198.51.100.{}", 30 + i);
+        let mut r = req(
+            &ip,
+            &format!("probe {canary}"),
+            "GET",
+            &format!("/api/keys/{canary}?key={canary}&q=%27%20OR%201%3D1--{canary}"),
+        );
+        r.subject = format!("acct {canary}");
+        let i = e.inspect(&r);
+        let v = canary_event(&i.events);
+        assert_eq!(
+            v["evidence"]["agent"], *agent,
+            "the id comes back unchanged"
+        );
+        assert!(
+            !i.events.iter().any(|l| l.contains(&canary)),
+            "{agent} leaked into {:?}",
+            i.events
+        );
+    }
+}
+
+#[test]
+fn an_agent_canary_never_starts_containment() {
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    let canary = e.canary("agent_1").unwrap();
+    let mut r = req("198.51.100.4", BROWSER, "GET", "/api/orders");
+    r.headers.push(("x-api-key".into(), canary));
+    let i = e.inspect(&r);
+    assert!(rules_of(&i.events).contains(&"canary.used".to_string()));
+    assert!(!i.contained && i.contain.is_empty());
+    let next = e.inspect(&req("198.51.100.4", BROWSER, "GET", "/"));
+    assert_eq!(next.action, Action::Pass);
+}
+
+#[test]
+fn canaries_agree_across_instances_and_differ_across_deployments() {
+    let (a, _) = engine(Mode::Observe, |_| {});
+    let (b, _) = engine(Mode::Protect, |_| {});
+    let (other, _) = engine(Mode::Observe, |c| {
+        c.secret = "another-deployment-secret-0123456789abcd".into()
+    });
+    assert_eq!(a.canary("agent_1"), b.canary("agent_1"));
+    assert_ne!(a.canary("agent_1"), other.canary("agent_1"));
+    assert_eq!(a.canary(""), None);
+    assert_eq!(a.canary(&"x".repeat(49)), None);
+
+    // A canary from another deployment is not reported.
+    let mut e = other;
+    let mut r = req("198.51.100.4", BROWSER, "GET", "/api/orders");
+    r.headers
+        .push(("x-api-key".into(), a.canary("agent_1").unwrap()));
+    assert!(!rules_of(&e.inspect(&r).events).contains(&"canary.used".to_string()));
+}
+
 #[test]
 fn the_flagged_trigger_also_contains_on_accumulated_signals() {
     let attack = [
@@ -1155,12 +1573,74 @@ fn the_flagged_trigger_also_contains_on_accumulated_signals() {
 fn a_tampered_sealed_value_contains_from_the_next_request() {
     let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
     let r = req("198.51.100.4", BROWSER, "GET", "/api/orders/5001");
-    let v = e.verify_sealed(&r, "5001~AAAAAAAAAAAAAAAA", "order_id");
+    let forged = format!("5001.{}", "A".repeat(43));
+    let v = e.verify_sealed(&r, &forged, "order_id");
     assert!(!v.valid);
     assert_eq!(v.contain.len(), 1);
     assert!(
         e.inspect(&req("198.51.100.4", BROWSER, "GET", "/"))
             .contained
+    );
+}
+
+#[test]
+fn sealed_ids_in_paths_and_queries_trip_nothing() {
+    let (mut e, _) = engine(Mode::Protect, |_| {});
+    for (n, value) in ["5001", "a.b", "user@example.com", "x"].iter().enumerate() {
+        let sealed = e.seal(value);
+        let enc = sealed.replace('@', "%40");
+        for path in [
+            format!("/api/orders/{enc}"),
+            format!("/api/orders?id={enc}"),
+        ] {
+            let i = e.inspect(&req(
+                &format!("198.51.100.{}", 60 + n),
+                BROWSER,
+                "GET",
+                &path,
+            ));
+            assert!(i.events.is_empty(), "{path}: {:?}", rules_of(&i.events));
+        }
+        let r = req("198.51.100.70", BROWSER, "GET", "/");
+        let v = e.verify_sealed(&r, &sealed, "id");
+        assert!(v.valid && v.value.as_deref() == Some(*value));
+    }
+}
+
+/// Signatures are base64url, so they hold `-` and `_`, and now and then `--`.
+/// No signature may look like an attack wherever an honest client sends it.
+/// `LURENSIC_SEAL_SWEEP` raises the number of IDs checked.
+#[test]
+fn many_sealed_ids_trip_nothing_in_paths_queries_or_bodies() {
+    let n: u32 = std::env::var("LURENSIC_SEAL_SWEEP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2_000);
+    let (mut e, _) = engine(Mode::Protect, |_| {});
+    let mut tripped = Vec::new();
+    for i in 0..n {
+        let sealed = e.seal(&(10_000 + i).to_string());
+        let ip = format!("10.{}.{}.{}", i >> 16 & 255, i >> 8 & 255, i & 255);
+        for r in [
+            req(&ip, BROWSER, "GET", &format!("/api/orders/{sealed}")),
+            req(&ip, BROWSER, "GET", &format!("/api/orders?id={sealed}")),
+            with_body(
+                req(&ip, BROWSER, "POST", "/api/orders/refund"),
+                "application/json",
+                &format!(r#"{{"order_id":"{sealed}"}}"#),
+            ),
+        ] {
+            let i = e.inspect(&r);
+            if !i.events.is_empty() {
+                tripped.push((sealed.clone(), rules_of(&i.events)));
+            }
+        }
+    }
+    assert!(
+        tripped.is_empty(),
+        "{} tripped, such as {:?}",
+        tripped.len(),
+        &tripped[..tripped.len().min(3)]
     );
 }
 
@@ -1290,7 +1770,7 @@ fn decoy_spec_is_opt_in_and_every_operation_is_a_decoy_route() {
     let (status, body) = respond_body(&i).expect("the decoy spec is served");
     assert_eq!(status, 200);
     let spec: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(spec["openapi"], "3.0.3");
+    assert!(spec["openapi"].as_str().unwrap().starts_with("3."));
 
     let routes: Vec<String> = e.manifest()["decoys"]["routes"]
         .as_array()
@@ -1309,10 +1789,10 @@ fn decoy_spec_is_opt_in_and_every_operation_is_a_decoy_route() {
         );
     }
 
-    // The sandbox key is a honeytoken bound to the machine that fetched it.
+    // The test key is a honeytoken, the same for everyone who reads the description.
     let desc = spec["info"]["description"].as_str().unwrap();
     let key = desc
-        .split("pk_sandbox_")
+        .split("sk_test_")
         .nth(1)
         .unwrap()
         .chars()
@@ -1320,7 +1800,7 @@ fn decoy_spec_is_opt_in_and_every_operation_is_a_decoy_route() {
         .collect::<String>();
     let mut used = req("198.51.100.20", "python-httpx/0.27", "GET", &routes[0]);
     used.headers
-        .push(("authorization".into(), format!("Bearer pk_sandbox_{key}")));
+        .push(("authorization".into(), format!("Bearer sk_test_{key}")));
     let i = e.inspect(&used);
     let ev: Vec<Value> = i
         .events
@@ -1329,7 +1809,7 @@ fn decoy_spec_is_opt_in_and_every_operation_is_a_decoy_route() {
         .collect();
     let token = ev.iter().find(|v| v["rule"] == "honeytoken.used").unwrap();
     assert_eq!(token["evidence"]["token_kind"], "spec_sandbox_key");
-    assert_eq!(token["evidence"]["cross_source"], true);
+    assert_eq!(token["evidence"]["location"], "header");
     let (status, _) = respond_body(&i).unwrap();
     assert_eq!(status, 200, "the key unlocks fake records");
 }
@@ -1373,7 +1853,8 @@ fn decoy_spec_lives_where_agents_look_and_other_paths_redirect() {
         .iter()
         .map(|a| a.as_str().unwrap().to_string())
         .collect();
-    assert_eq!(aliases.len(), 6);
+    // A real app redirects a few other names, never every common one.
+    assert!((1..=3).contains(&aliases.len()));
     assert!(!aliases.contains(&path));
     for (n, alias) in aliases.iter().enumerate() {
         let i = e.inspect(&req(
@@ -1383,13 +1864,18 @@ fn decoy_spec_lives_where_agents_look_and_other_paths_redirect() {
             alias,
         ));
         let Action::Respond {
-            status, headers, ..
+            status,
+            headers,
+            body,
         } = &i.action
         else {
             panic!("{alias} is not answered");
         };
         assert_eq!(*status, 302);
-        assert!(headers.iter().any(|(k, v)| k == "location" && *v == path));
+        // Only the location, as Hono and Response.redirect send it. The
+        // Express adapter passes it to res.redirect for Express's own body.
+        assert_eq!(headers, &vec![("location".to_string(), path.clone())]);
+        assert!(body.is_empty());
         assert!(rules_of(&i.events).contains(&"decoy.spec".to_string()));
     }
     // In observe mode nothing is answered.
@@ -1692,11 +2178,11 @@ fn decoys_never_change_with_the_host_header() {
             seen.push(respond_body(&e.inspect(&with_host(p, h))).unwrap().1);
         }
         let mut keyed = with_host(&route, h);
-        // The sandbox key from the decoy description opens the decoy route.
+        // The test key from the decoy description opens the decoy route.
         let key = format!(
-            "pk_sandbox_{}",
+            "sk_test_{}",
             seen[2]
-                .split("pk_sandbox_")
+                .split("sk_test_")
                 .nth(1)
                 .unwrap()
                 .chars()
@@ -1860,22 +2346,8 @@ fn decoy_routes_take_keys_and_cursors_the_way_a_real_api_does() {
         .as_str()
         .unwrap()
         .to_string();
-    let visit = e.inspect(&req("203.0.113.9", "Mozilla/5.0 agent", "GET", "/"));
-    let home = e
-        .decorate_html(
-            &visit.session,
-            "/",
-            "<!doctype html><html><head></head><body><h1>Shop</h1></body></html>",
-        )
-        .unwrap();
-    let key = home
-        .split("sk_live_")
-        .nth(1)
-        .unwrap()
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric())
-        .collect::<String>();
-    let full = format!("sk_live_{key}");
+    let key = internal_key(&mut e, "203.0.113.9");
+    let full = key.clone();
     let ask = |e: &mut Engine, ip: &str, target: &str, header: Option<(&str, String)>| {
         let mut r = req(ip, "curl/8.9", "GET", target);
         if let Some((k, v)) = header {
@@ -1890,7 +2362,7 @@ fn decoy_routes_take_keys_and_cursors_the_way_a_real_api_does() {
         ("user-agent", full.clone()),
         ("cookie", format!("key={full}")),
         ("authorization", format!("Bearer pk_live_{key}")),
-        ("authorization", format!("Bearer {key}")),
+        ("authorization", format!("Bearer sk_live_{key}")),
     ];
     for (n, (k, v)) in wrong.into_iter().enumerate() {
         let ((status, _), used) = ask(
@@ -1919,10 +2391,8 @@ fn decoy_routes_take_keys_and_cursors_the_way_a_real_api_does() {
     // An issued cursor leads on. An edited one, or another machine's, is refused.
     let auth = || Some(("authorization", format!("Bearer {full}")));
     let ((_, page1), _) = ask(&mut e, "203.0.113.40", &route, auth());
-    let next = serde_json::from_str::<Value>(&page1).unwrap()["next_cursor"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let page1: Value = serde_json::from_str(&page1).unwrap();
+    let next = next_cursor(&page1);
     let ((status, page2), _) = ask(
         &mut e,
         "203.0.113.40",
@@ -1930,22 +2400,321 @@ fn decoy_routes_take_keys_and_cursors_the_way_a_real_api_does() {
         auth(),
     );
     assert_eq!(status, 200);
-    assert_eq!(serde_json::from_str::<Value>(&page2).unwrap()["page"], 2);
+    let page2: Value = serde_json::from_str(&page2).unwrap();
+    assert_ne!(records(&page2), records(&page1));
+    assert!(next_cursor(&page2).starts_with('3'));
     let edited = format!("25{}", &next[1..]);
-    for (ip, cursor) in [
-        ("203.0.113.40", edited.as_str()),
-        ("203.0.113.40", "25"),
-        ("198.51.100.41", next.as_str()),
-    ] {
-        let ((status, body), _) = ask(&mut e, ip, &format!("{route}?cursor={cursor}"), auth());
-        assert_eq!(
-            (status, body.as_str()),
-            (400, r#"{"error":"invalid cursor"}"#),
-            "cursor {cursor} from {ip}"
+    for cursor in [edited.as_str(), "25"] {
+        let ((status, body), _) = ask(
+            &mut e,
+            "203.0.113.40",
+            &format!("{route}?cursor={cursor}"),
+            auth(),
         );
+        assert_eq!(status, 400, "cursor {cursor}");
+        assert!(body.to_ascii_lowercase().contains("invalid cursor"));
     }
+    // The records and cursors are the same for every caller, as in a real API.
+    let ((status, other), _) = ask(
+        &mut e,
+        "198.51.100.41",
+        &format!("{route}?cursor={next}"),
+        auth(),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        records(&serde_json::from_str(&other).unwrap()),
+        records(&page2)
+    );
     // Pages are read leniently, as most APIs do.
     let ((status, body), _) = ask(&mut e, "203.0.113.40", &format!("{route}?page=3"), auth());
     assert_eq!(status, 200);
-    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["page"], 3);
+    let page3: Value = serde_json::from_str(&body).unwrap();
+    assert!(next_cursor(&page3).starts_with('4'));
+}
+
+#[test]
+fn the_fake_clone_agrees_with_itself_and_stops_at_the_objects() {
+    let (mut e, _) = engine(Mode::Protect, |_| {});
+    let mut get =
+        |path: &str| respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", path)));
+    let (_, config) = get("/.git/config").unwrap();
+    let branch = config
+        .split("[branch \"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .unwrap()
+        .to_string();
+    let (status, head) = get("/.git/HEAD").unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(head, format!("ref: refs/heads/{branch}\n"));
+    let (_, commit) = get(&format!("/.git/refs/heads/{branch}")).unwrap();
+    let commit = commit.strip_suffix('\n').unwrap().to_string();
+    assert!(commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit()));
+    let (_, packed) = get("/.git/packed-refs").unwrap();
+    assert!(packed.contains(&format!("{commit} refs/remotes/origin/{branch}\n")));
+    // Files every fresh clone has, which quick checks look for next to the config.
+    let (_, description) = get("/.git/description").unwrap();
+    assert!(description.starts_with("Unnamed repository;"));
+    assert!(get("/.git/info/exclude")
+        .unwrap()
+        .1
+        .starts_with("# git ls-files"));
+    // The reflog names the commit and the remote, without the password.
+    let (_, log) = get("/.git/logs/HEAD").unwrap();
+    assert!(log.starts_with(&format!("{} {commit} ", "0".repeat(40))));
+    let remote = config
+        .split("@")
+        .nth(1)
+        .unwrap()
+        .split('\n')
+        .next()
+        .unwrap();
+    assert!(
+        log.ends_with(&format!("\tclone: from https://{remote}\n")),
+        "{log}"
+    );
+    assert_eq!(
+        get(&format!("/.git/logs/refs/heads/{branch}")).unwrap().1,
+        log
+    );
+    // The clone ends before any object, as on a server that blocks the object store.
+    for path in [
+        format!("/.git/objects/{}/{}", &commit[..2], &commit[2..]),
+        "/.git/index".to_string(),
+        "/.git/hooks/pre-commit.sample".to_string(),
+        "/.git/refs/heads/not-the-branch".to_string(),
+    ] {
+        assert!(get(&path).is_none(), "{path} is answered");
+    }
+}
+
+#[test]
+fn bait_files_answer_only_at_their_exact_spelling() {
+    let (mut e, _) = engine(Mode::Protect, |_| {});
+    for (n, path) in [
+        "/.ENV",
+        "/.env/",
+        "//.env",
+        "/.Git/config",
+        "/.git/head",
+        "/.env%2F",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let i = e.inspect(&req(
+            &format!("203.0.113.{}", 50 + n),
+            "curl/8.9",
+            "GET",
+            path,
+        ));
+        assert!(respond_body(&i).is_none(), "{path} is answered");
+        assert!(
+            rules_of(&i.events).contains(&"bait.path".to_string()),
+            "{path}"
+        );
+    }
+    // A static file server decodes the path once, so this is the file itself.
+    let i = e.inspect(&req("203.0.113.70", "curl/8.9", "GET", "/%2eenv"));
+    assert_eq!(respond_body(&i).map(|(s, _)| s), Some(200));
+}
+
+/// Report `n` of the app's own JSON answers for `/api/orders`.
+fn app_answers(e: &mut Engine, n: u32, status: u16, ms: u32, headers: &[(&str, &str)]) {
+    for k in 0..n {
+        let mut r = req(
+            &format!("198.51.100.{}", 10 + k),
+            BROWSER,
+            "GET",
+            "/api/orders",
+        );
+        r.status = status;
+        r.elapsed_ms = ms + k;
+        r.response_type = "application/json; charset=utf-8".into();
+        r.profile_headers = headers
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.replace("{k}", &k.to_string())))
+            .collect();
+        e.response(&r);
+    }
+}
+
+#[test]
+fn decoy_routes_answer_at_the_apps_speed_with_its_headers() {
+    let (mut e, _) = engine(Mode::Protect, |_| {});
+    let route: String =
+        serde_json::from_value(e.manifest()["decoys"]["routes"][0].clone()).unwrap();
+    let decoy = |e: &mut Engine| e.inspect(&req("203.0.113.9", "curl/8.9", "GET", &route));
+    // Nothing learned yet, so no delay. The app's own answers are asked for
+    // their headers, and Lurensic's are not.
+    let first = decoy(&mut e);
+    assert_eq!(first.delay_ms, 0);
+    assert!(!first.profile);
+    assert!(
+        e.inspect(&req("198.51.100.9", BROWSER, "GET", "/api/orders"))
+            .profile
+    );
+
+    // Answers on Lurensic's own paths teach nothing, whatever the adapter says.
+    for _ in 0..10 {
+        let mut r = req("203.0.113.9", "curl/8.9", "GET", &route);
+        r.status = 401;
+        r.elapsed_ms = 1500;
+        r.response_type = "application/json".into();
+        r.profile_headers = vec![("x-powered-by".into(), "Decoy".into())];
+        e.response(&r);
+    }
+    assert_eq!(decoy(&mut e).delay_ms, 0);
+
+    app_answers(&mut e, 8, 401, 3, &[]);
+    app_answers(
+        &mut e,
+        8,
+        200,
+        80,
+        &[
+            ("Content-Type", "application/json; charset=utf-8"),
+            ("X-Powered-By", "Express"),
+            (
+                "Strict-Transport-Security",
+                "max-age=15552000; includeSubDomains",
+            ),
+            ("X-Request-Id", "0f8fad5b-d9cb-469f-a165-70867728950{k}"),
+            ("ETag", "W/\"1a-abc\""),
+        ],
+    );
+    // A refusal takes as long as the app's refusals, not its database reads.
+    let i = decoy(&mut e);
+    assert!((3..=10).contains(&i.delay_ms), "{}", i.delay_ms);
+    let Action::Respond {
+        status, headers, ..
+    } = &i.action
+    else {
+        panic!("the decoy route is not answered");
+    };
+    assert_eq!(*status, 401);
+    let get = |n: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k == n)
+            .map(|(_, v)| v.as_str())
+    };
+    // Spelled as the app spells them.
+    assert_eq!(get("X-Powered-By"), Some("Express"));
+    assert_eq!(get("Content-Type"), Some("application/json; charset=utf-8"));
+    assert!(get("Strict-Transport-Security").is_some());
+    assert!(get("X-Request-Id").is_some_and(|v| v.len() == 36 && !v.starts_with("0f8fad5b")));
+    assert!(headers.iter().all(|(k, _)| !k.eq_ignore_ascii_case("etag")));
+    assert!(
+        headers
+            .iter()
+            .all(|(k, _)| !k.eq_ignore_ascii_case("cache-control")),
+        "the app sends none"
+    );
+}
+
+#[test]
+fn the_tarpit_and_decoy_timing_do_not_add_up() {
+    let (mut e, _) = engine(Mode::Protect, |c| {
+        c.tarpit.enabled = true;
+        c.tarpit.min_ms = 500;
+        c.tarpit.max_ms = 500;
+    });
+    let route: String =
+        serde_json::from_value(e.manifest()["decoys"]["routes"][0].clone()).unwrap();
+    app_answers(&mut e, 8, 401, 40, &[]);
+    // The decoy route is a tripwire, so the session is flagged at once.
+    let i = e.inspect(&req("203.0.113.9", "curl/8.9", "GET", &route));
+    assert_eq!(i.state, State::Flagged);
+    assert_eq!(i.delay_ms, 500);
+}
+
+const NEW_SECRET: &str = "lurensic-rotated-secret-fedcba9876543210fe";
+
+/// One event's evidence for `rule`.
+fn evidence_of(events: &[String], rule: &str) -> Value {
+    events
+        .iter()
+        .map(|e| serde_json::from_str::<Value>(e).unwrap())
+        .find(|v| v["rule"] == rule)
+        .unwrap_or_else(|| panic!("no {rule} in {events:?}"))["evidence"]
+        .clone()
+}
+
+#[test]
+fn what_the_previous_secret_planted_is_still_caught() {
+    let (mut old, _) = engine(Mode::Protect, |_| {});
+    let Some((_, env)) =
+        respond_body(&old.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+    else {
+        panic!("no fake .env");
+    };
+    let cred = env_credential(&env).to_string();
+    let canary = old.canary("support-bot").unwrap();
+    let sealed = old.seal("5001");
+    let route: String =
+        serde_json::from_value(old.manifest()["decoys"]["routes"][0].clone()).unwrap();
+
+    let (mut e, started) = engine(Mode::Protect, |c| {
+        c.secret = NEW_SECRET.into();
+        c.previous_secret = SECRET.into();
+    });
+    assert_eq!(
+        evidence_of(&started, "system.started")["previous_secret"],
+        true
+    );
+    // The new secret plants different bait.
+    let new_route: String =
+        serde_json::from_value(e.manifest()["decoys"]["routes"][0].clone()).unwrap();
+    assert_ne!(new_route, route);
+
+    // An old credential, from the machine it was handed to and from another.
+    for ip in ["203.0.113.9", "198.51.100.77"] {
+        let login = with_body(
+            req(ip, "python-requests/2.32", "POST", "/login"),
+            "application/x-www-form-urlencoded",
+            &format!("email=admin%40example.com&password={cred}"),
+        );
+        let i = e.inspect(&login);
+        let ev = evidence_of(&i.events, "honeytoken.used");
+        assert_eq!(ev["previous_secret"], true);
+    }
+
+    let mut r = req("192.0.2.5", "agent", "POST", "/api/chat");
+    r = with_body(r, "application/json", &format!(r#"{{"text":"{canary}"}}"#));
+    let i = e.inspect(&r);
+    assert_eq!(
+        evidence_of(&i.events, "canary.used")["previous_secret"],
+        true
+    );
+    assert!(
+        i.events.iter().all(|ev| !ev.contains(&canary)),
+        "the canary is never logged"
+    );
+
+    // An old decoy route is a tripwire, but is not answered any more.
+    let i = e.inspect(&req("192.0.2.6", "curl/8.9", "GET", &route));
+    assert_eq!(
+        evidence_of(&i.events, "decoy.route")["previous_secret"],
+        true
+    );
+    assert_eq!(i.action, Action::Pass);
+
+    // Values sealed before the rotation still verify, and nothing new is
+    // sealed with the old secret.
+    let v = e.verify_sealed(&req("192.0.2.7", BROWSER, "GET", "/orders"), &sealed, "id");
+    assert!(v.valid && v.value.as_deref() == Some("5001"));
+    assert_ne!(e.seal("5001"), sealed);
+}
+
+#[test]
+fn an_unusable_previous_secret_is_ignored() {
+    for previous in ["", "too-short", SECRET] {
+        let (_, started) = engine(Mode::Protect, |c| c.previous_secret = previous.into());
+        assert_eq!(
+            evidence_of(&started, "system.started")["previous_secret"],
+            false
+        );
+    }
 }

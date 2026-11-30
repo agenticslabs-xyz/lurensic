@@ -31,7 +31,7 @@ const failures = [];
 const check = (ok, what) => (ok ? console.log(`ok   ${what}`) : (failures.push(what), console.log(`FAIL ${what}`)));
 try {
   const env = await fetch(`${base}/.env`);
-  check((await env.text()).includes('NODE_ENV=production'), 'serves the bait .env file');
+  check((await env.text()).includes('PORT='), 'serves the bait .env file');
   const home = await fetch(`${base}/`);
   check(/<!-- .* -->/.test(await home.text()), 'adds the HTML bait comment');
   const field = guarded.lurensic.manifest().decoys.json_field;

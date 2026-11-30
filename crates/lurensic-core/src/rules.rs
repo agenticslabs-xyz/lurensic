@@ -70,6 +70,22 @@ rule!(
     true,
     ["T1552.001", "T1078"]
 );
+// An agent canary lives only in an AI agent's own context, so its use means
+// the agent leaked it. The sender may not be the attacker, for example a user
+// who quotes a reply the agent was tricked into writing, so it flags at once
+// but is not a containment tripwire.
+rule!(
+    CANARY_USED,
+    "canary.used",
+    "Agent canary used",
+    "detection",
+    Critical,
+    High,
+    100,
+    20,
+    true,
+    ["T1552", "T1078"]
+);
 rule!(
     DECOY_PARAM,
     "decoy.param",
@@ -873,6 +889,7 @@ pub fn payload_rules(p: &Param) -> Vec<&'static RuleDef> {
 const BAIT_EXACT: &[&str] = &[
     "/.env",
     "/.aws/credentials",
+    "/.aws/config",
     "/.git/config",
     "/.git/head",
     "/.htpasswd",

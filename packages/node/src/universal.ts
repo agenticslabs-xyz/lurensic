@@ -14,6 +14,8 @@ export { SEVERITY_RANK } from './types.js';
 export { BUILD_ID, PACKAGE_VERSION } from './build-info.js';
 export { CLIENT_ADDRESS_PRESETS, resolveClientAddress, type ClientAddressPreset, type ClientAddressSetting } from './address.js';
 export type {
+  CanaryOptions,
+  CanaryPromptOptions,
   ContainedMachine,
   ContainmentOptions,
   CoreAction,
@@ -24,6 +26,7 @@ export type {
   LurensicOptions,
   LurensicStats,
   Mode,
+  ResponseFacts,
   ResponseSample,
   SessionState,
   Severity,

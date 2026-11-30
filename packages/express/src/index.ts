@@ -153,7 +153,40 @@ function responseHeaders(res: Response): Array<[string, string]> {
   return out;
 }
 
-export type LurensicMiddleware = [RequestHandler, ErrorRequestHandler] & { lurensic: Lurensic };
+/**
+ * Every response header, spelled and ordered as they go on the wire, for the
+ * engine's profile of the app's own answers.
+ */
+function allHeaders(res: Response): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  // `getRawHeaderNames` (Node 15 and later) keeps the spelling the app used.
+  const withRaw = res as Response & { getRawHeaderNames?: () => string[] };
+  const raw = typeof withRaw.getRawHeaderNames === 'function' ? withRaw.getRawHeaderNames() : Object.keys(res.getHeaders());
+  for (const name of raw) {
+    const v = res.getHeader(name);
+    if (v !== undefined) out.push([name, Array.isArray(v) ? v.join(', ') : String(v)]);
+  }
+  return out;
+}
+
+/** Names Express and common middleware spell other than word by word. */
+const SPELLING: Record<string, string> = { etag: 'ETag', 'x-xss-protection': 'X-XSS-Protection', 'www-authenticate': 'WWW-Authenticate' };
+
+/**
+ * How Express writes a header Lurensic made itself, such as `Content-Type`.
+ * A name the engine copied from the app keeps the app's spelling.
+ */
+function expressSpelling(name: string): string {
+  if (name !== name.toLowerCase()) return name;
+  return SPELLING[name] ?? name.replace(/(^|-)([a-z])/g, (_m, dash: string, c: string) => dash + c.toUpperCase());
+}
+
+function contentType(res: Response): Array<[string, string]> {
+  const v = res.getHeader('content-type');
+  return v === undefined ? [] : [['content-type', String(v)]];
+}
+
+export type LurensicMiddleware =[RequestHandler, ErrorRequestHandler] & { lurensic: Lurensic };
 
 /** Body parser failures carry a `type` such as `entity.parse.failed` or `charset.unsupported`. */
 function bodyError(err: unknown): { type: string; body: string } | null {
@@ -171,7 +204,8 @@ function bodyError(err: unknown): { type: string; body: string } | null {
  * inspected. Attackers send them on purpose.
  */
 export function lurensic(options: LurensicExpressOptions = {}): LurensicMiddleware {
-  const k = options.instance ?? new Lurensic(options);
+  // Express routes match any case and an optional trailing slash by default.
+  const k = options.instance ?? new Lurensic({ router: 'lenient', ...options });
   // With `clientAddress`, `LURENSIC_PROXY` or the automatic Render setting,
   // the core resolves the client address from the raw peer and the headers.
   // A custom `clientIp` function takes precedence.
@@ -190,6 +224,9 @@ export function lurensic(options: LurensicExpressOptions = {}): LurensicMiddlewa
       verify: (sealed, name) => k.verify(info, sealed, name),
     };
     const captured: Captured = {};
+    const started = performance.now();
+    // Lurensic's own answers must never teach the engine how the app answers.
+    let answered = false;
     res.once('finish', () => {
       try {
         const status = res.statusCode;
@@ -199,16 +236,26 @@ export function lurensic(options: LurensicExpressOptions = {}): LurensicMiddlewa
         const usable = captured.body !== undefined || (status >= 300 && status < 400);
         // Routes and later middleware may have identified the sender by now.
         const subject = subjectOf(options.subject, req) ?? info.subject;
-        k.response({ ...info, ...(subject !== undefined && { subject }) }, status, wanted && usable ? { headers: responseHeaders(res), body: captured.body ?? '' } : undefined);
+        const facts = answered ? undefined : { elapsedMs: performance.now() - started, headers: verdict.profile ? allHeaders(res) : contentType(res), all: verdict.profile };
+        k.response({ ...info, ...(subject !== undefined && { subject }) }, status, wanted && usable ? { headers: responseHeaders(res), body: captured.body ?? '' } : undefined, facts);
       } catch {
         /* fail open */
       }
     });
     const action = verdict.action;
     if (action.type === 'respond') {
+      answered = true;
       try {
+        const location = action.headers.find(([name]) => name.toLowerCase() === 'location')?.[1];
+        if (location !== undefined && action.status >= 300 && action.status < 400 && action.body === '') {
+          // Express writes its own redirect body and content type, so the
+          // redirect looks like every other one this app sends.
+          for (const [name, value] of action.headers) if (name.toLowerCase() !== 'location') res.setHeader(expressSpelling(name), value);
+          res.redirect(action.status, location);
+          return true;
+        }
         res.status(action.status);
-        for (const [name, value] of action.headers) res.setHeader(name, value);
+        for (const [name, value] of action.headers) res.setHeader(expressSpelling(name), value);
         res.send(action.body);
         return true;
       } catch {

@@ -40,6 +40,22 @@ export interface DoctorOptions {
 const VERSION = '0.1.0';
 const UA = `lurensic-doctor/${VERSION}`;
 
+/**
+ * Does `text` hold a planted credential this deployment minted? The fake
+ * files have no fixed wording, so the doctor recognises them by their keys.
+ */
+async function holdsPlantedKey(secret: string, text: string): Promise<boolean> {
+  if (secret.length < 32 || !text) return false;
+  try {
+    const k = new Lurensic({ secret, sinks: [], logger: { warn() {} } });
+    const v = k.inspect({ ip: '192.0.2.1', method: 'GET', host: 'localhost', path: '/', query: `v=${encodeURIComponent(text)}`, headers: [] });
+    await k.close();
+    return v.rules.includes('honeytoken.used');
+  } catch {
+    return false;
+  }
+}
+
 function isPrivate(ip: string): boolean {
   const a = ip.replace(/^::ffff:/i, '');
   if (isIP(a) === 4) {
@@ -57,11 +73,13 @@ function isPrivate(ip: string): boolean {
 async function checkSpec(base: URL, secret: string, f: typeof fetch, add: (c: Check) => void): Promise<void> {
   let path: string | undefined;
   let aliases: string[] = [];
+  let routes: string[] = [];
   try {
     const k = new Lurensic({ secret, mode: 'protect', decoys: { spec: true }, sinks: [], logger: { warn() {} } });
-    const d = k.manifest()?.decoys as { spec_path?: string; spec_aliases?: string[] } | undefined;
+    const d = k.manifest()?.decoys as { spec_path?: string; spec_aliases?: string[]; routes?: string[] } | undefined;
     path = d?.spec_path ?? undefined;
     aliases = d?.spec_aliases ?? [];
+    routes = d?.routes ?? [];
     await k.close();
   } catch {
     return;
@@ -72,7 +90,8 @@ async function checkSpec(base: URL, secret: string, f: typeof fetch, add: (c: Ch
     return { status: res.status, text: res.status === 200 ? await res.text() : '' };
   };
   const main = await fetchText(path);
-  if (main.text.includes('pk_sandbox_')) {
+  // The decoy description lists exactly this deployment's decoy routes.
+  if (routes.length > 0 && routes.every((r) => main.text.includes(JSON.stringify(r)))) {
     add({ id: 'spec', status: 'pass', message: `The decoy API description is served at ${path}, and ${aliases.length} other common paths redirect to it.` });
     return;
   }
@@ -153,14 +172,22 @@ export async function runDoctor(o: DoctorOptions = {}): Promise<Check[]> {
         add({ id: 'reachable', status: 'pass', message: `The app answers at ${base.origin} (HTTP ${home.status}).` });
         const env = await f(new URL('/.env', base), { headers: { 'user-agent': UA }, redirect: 'manual', signal: AbortSignal.timeout(10_000) });
         const text = env.status === 200 ? await env.text() : '';
-        if (/^NODE_ENV=production$/m.test(text) && /^SESSION_SECRET=/m.test(text)) {
+        if (await holdsPlantedKey(secret, text)) {
           add({ id: 'protect', status: 'pass', message: 'Lurensic is mounted and running in protect mode. It answered a probe for /.env with a fake file.' });
+        } else if (env.status === 200 && secret.length < 32) {
+          add({
+            id: 'protect',
+            status: 'warn',
+            message: 'The app answers /.env, and without LURENSIC_SECRET the doctor cannot tell whether that is Lurensic\'s fake file or a real leak.',
+            fix: 'Run the doctor with the same LURENSIC_SECRET as the app.',
+          });
         } else if (env.status === 200) {
           add({
             id: 'protect',
             status: 'fail',
-            message: 'The app serves a real /.env file to anyone. That is a serious leak, and Lurensic is not answering for it.',
-            fix: 'Stop serving dotfiles (check static file middleware), rotate every secret in that file, then mount Lurensic before your routes.',
+            message:
+              'The app serves a /.env file that Lurensic did not make. Either it is a real file and a serious leak, or the doctor runs with a different LURENSIC_SECRET than the app.',
+            fix: 'First check that the doctor and the app use the same LURENSIC_SECRET. If they do, stop serving dotfiles (check static file middleware), rotate every secret in that file, then mount Lurensic before your routes.',
           });
         } else {
           add({

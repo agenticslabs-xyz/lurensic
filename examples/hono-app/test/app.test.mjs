@@ -15,11 +15,14 @@ test('the shop works and Lurensic protects it', async () => {
   assert.equal((await products.json()).products.length, 3);
   // The attacker reads the page, which carries the bait comment.
   const home = await (await app.request('/', {}, from('203.0.113.50'))).text();
-  // The comment's wording depends on the secret, so only its route and key are read.
+  // The comment's wording depends on the secret, so only its route is read.
+  // It holds no key and points to the fake .env, which holds it.
   const comment = /<!--([\s\S]*?)-->/.exec(home)?.[1] ?? '';
   const route = /\/api\/[\w/-]+/.exec(comment)?.[0];
-  const token = /sk_live_\w+/.exec(comment)?.[0];
-  assert.ok(route && token, 'the home page carries the bait comment');
+  assert.ok(route, 'the home page carries the bait comment');
+  const env = await (await app.request('/.env', {}, from('203.0.113.50'))).text();
+  const token = /^(?!STRIPE)\w*(?:API_KEY|_TOKEN)=(\w+)$/m.exec(env)?.[1];
+  assert.ok(token, 'the fake .env holds the key');
 
   const trip = await app.request(route, { headers: { authorization: `Bearer ${token}` } }, from('203.0.113.50'));
   assert.equal(trip.status, 200, 'the decoy route answers like a real one');

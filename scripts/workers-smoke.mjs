@@ -44,13 +44,14 @@ try {
   const products = await fetch(`${base}/api/products`);
   check(products.status === 200, 'the app answers on Workers');
   const home = await (await fetch(`${base}/`)).text();
-  // The bait route and key change with the secret, so both are read from the comment.
+  // The bait route changes with the secret, so it is read from the comment.
+  // The comment holds no key. It points to the fake .env, which holds it.
   const comment = /<!--([\s\S]*?)-->/.exec(home)?.[1] ?? '';
-  const route = /\b(?:GET|POST)\s+(\/\S+)/.exec(comment)?.[1];
-  const token = /sk_live_\w+/.exec(comment)?.[0];
-  check(Boolean(route && token), 'the home page carries the bait comment');
+  const route = /\/[a-z0-9][a-z0-9/-]*/.exec(comment)?.[0];
+  check(Boolean(route) && !/sk_live_/.test(comment), 'the home page carries the bait comment, without a key');
   const env = await (await fetch(`${base}/.env`, { headers: { 'user-agent': 'python-requests/2.32' } })).text();
-  check(/^NODE_ENV=production$/m.test(env), 'serves the bait .env file');
+  const token = /^(?!STRIPE)\w*(?:API_KEY|_TOKEN)=(\w+)$/m.exec(env)?.[1];
+  check(/^PORT=\d+$/m.test(env) && Boolean(token), 'serves the bait .env file with the decoy routes key');
   // An SQL injection probe is answered, and the engine decides how.
   const probe = await fetch(`${base}/api/products?id=1'%20OR%20'1'%3D'1`);
   check(probe.status < 500, `the engine handles an attack without crashing (${probe.status})`);

@@ -1,0 +1,13 @@
+{
+  "name": "agent-canary",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test \"test/**/*.test.mjs\""
+  },
+  "dependencies": {
+    "@agenticslabs/lurensic-express": "workspace:*",
+    "express": "^5.1.0"
+  }
+}

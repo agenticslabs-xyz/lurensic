@@ -5,12 +5,13 @@ use crate::contain::{Contained, Entry, ResponseMeta, Shadow};
 use crate::crypto::{hex, Keys};
 use crate::decoys::{self, Decoys};
 use crate::event::{Draft, EventCtx, EventLog, ReqSummary, SessionInfo, Source};
+use crate::mimic;
 use crate::net::{self, Cidr};
 use crate::normalize::{self, is_sensitive, sanitize, Loc, Param};
 use crate::respond;
 use crate::rules::{self, RuleDef, Severity};
 use crate::session::{State, Store};
-use crate::tokens::{self, session_tag};
+use crate::tokens;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -67,6 +68,17 @@ pub struct Request {
     /// Response body (for `response` calls). Sent only when the inspection
     /// asked for it (`capture`), or for a 401 while `learned_401` is false.
     pub response_body: String,
+    /// How long the app took to answer, in milliseconds, measured by the
+    /// adapter from when the app got the request (for `response` calls). Zero
+    /// when unknown and when Lurensic answered, so the engine never learns
+    /// from its own answers.
+    pub elapsed_ms: u32,
+    /// The response's content type (for `response` calls).
+    pub response_type: String,
+    /// Every response header (for `response` calls), sent only when the
+    /// inspection asked for it with `profile`. The value of `set-cookie` is
+    /// never sent.
+    pub profile_headers: Vec<(String, String)>,
 }
 
 impl Request {
@@ -123,6 +135,33 @@ impl Request {
         !origin_host.eq_ignore_ascii_case(host.trim())
     }
 
+    /// The machine asked for this itself. A browser that loads a URL for
+    /// another site, through an image tag, a frame or a link on someone else's
+    /// page, says so in `Sec-Fetch-Site`, `Sec-Fetch-Dest`, `Origin` or
+    /// `Referer`. Only a first-hand fetch of a planted file is recorded, so a
+    /// third party cannot make visitors' browsers fetch it and get them tied to
+    /// its keys. The file itself is the same for every request, as a static
+    /// server's is.
+    fn first_hand(&self) -> bool {
+        if self.cross_site() {
+            return false;
+        }
+        if self.header("sec-fetch-dest").is_some_and(|d| {
+            !matches!(d.trim().to_ascii_lowercase().as_str(), "document" | "empty")
+        }) {
+            return false;
+        }
+        let Some(referer) = self.header("referer").map(str::trim) else {
+            return true;
+        };
+        let Some((_, rest)) = referer.split_once("://") else {
+            return true;
+        };
+        let referer_host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = self.header("host").unwrap_or(&self.host);
+        referer_host.eq_ignore_ascii_case(host.trim())
+    }
+
     /// Where the browser says the request came from. Only the four values
     /// browsers send are kept, and an `Origin` from another site counts as
     /// `cross-site`.
@@ -175,6 +214,9 @@ pub struct Inspection {
     /// The host should pass the response headers and body to `response`, so
     /// the shadow can replay this public response to contained machines.
     pub capture: bool,
+    /// The host should pass every response header to `response` as
+    /// `profile_headers`, so decoy answers can carry the app's own headers.
+    pub profile: bool,
     /// Machines contained by this request, for enforcers such as an edge
     /// firewall. Empty in observe mode, where containment is a dry run.
     pub contain: Vec<Entry>,
@@ -201,6 +243,9 @@ pub struct VerifyOutcome {
 
 struct Hit {
     rule: &'static RuleDef,
+    /// Splits one rule into separate events, such as one per agent for
+    /// `canary.used`. Unkeyed rules raise one event per session.
+    key: Option<String>,
     evidence: Map<String, Value>,
 }
 
@@ -211,7 +256,26 @@ impl Hits {
     /// One hit per rule per request; the first evidence wins.
     fn add(&mut self, rule: &'static RuleDef, evidence: Map<String, Value>) {
         if !self.0.iter().any(|h| h.rule.id == rule.id) {
-            self.0.push(Hit { rule, evidence });
+            self.0.push(Hit {
+                rule,
+                key: None,
+                evidence,
+            });
+        }
+    }
+
+    /// One hit per rule and key per request.
+    fn add_keyed(&mut self, rule: &'static RuleDef, key: &str, evidence: Map<String, Value>) {
+        if !self
+            .0
+            .iter()
+            .any(|h| h.rule.id == rule.id && h.key.as_deref() == Some(key))
+        {
+            self.0.push(Hit {
+                rule,
+                key: Some(key.to_string()),
+                evidence,
+            });
         }
     }
 }
@@ -221,6 +285,24 @@ fn ev(pairs: &[(&str, Value)]) -> Map<String, Value> {
         .iter()
         .map(|(k, v)| (k.to_string(), v.clone()))
         .collect()
+}
+
+/// Replace each secret in `text` with its masked form.
+fn scrub(text: &mut String, secrets: &[(String, String)]) {
+    for (secret, masked) in secrets {
+        if text.contains(secret.as_str()) {
+            *text = text.replace(secret.as_str(), masked);
+        }
+    }
+}
+
+fn scrub_value(v: &mut Value, secrets: &[(String, String)]) {
+    match v {
+        Value::String(s) => scrub(s, secrets),
+        Value::Array(a) => a.iter_mut().for_each(|x| scrub_value(x, secrets)),
+        Value::Object(m) => m.values_mut().for_each(|x| scrub_value(x, secrets)),
+        _ => {}
+    }
 }
 
 fn param_evidence(p: &Param) -> Map<String, Value> {
@@ -237,10 +319,84 @@ fn param_evidence(p: &Param) -> Map<String, Value> {
     ])
 }
 
+/// What the secret before the last rotation planted. It is only checked,
+/// never served or minted.
+struct Previous {
+    keys: Keys,
+    decoys: Decoys,
+}
+
+/// What bait is minted for. Every visitor gets the same planted keys, decoy
+/// records and cursors, as everyone who finds a real leaked file sees the same
+/// file. Keys minted per visitor would show which text is bait to anyone who
+/// loads the same page from two addresses.
+const SHARED: &str = "";
+
+/// Fetches of planted files remembered, at most this many.
+const MAX_FETCHES: usize = 4096;
+
+/// A fake file that holds planted values. Each value is minted for one file,
+/// so a value that comes back names the file it was taken from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Planted {
+    Env,
+    GitConfig,
+    AwsCredentials,
+}
+
+impl Planted {
+    /// The file served at exactly `path`, if it holds planted values.
+    fn at(path: &str) -> Option<Planted> {
+        match path {
+            "/.env" => Some(Planted::Env),
+            "/.git/config" => Some(Planted::GitConfig),
+            "/.aws/credentials" => Some(Planted::AwsCredentials),
+            _ => None,
+        }
+    }
+
+    /// The file a honeytoken of this kind was planted in. The decoy
+    /// description's key is not here. API tools and crawlers fetch
+    /// description paths, so its use acts on the sender alone.
+    fn holding(kind: &str) -> Option<Planted> {
+        match kind {
+            "env_internal_api_key"
+            | "env_api_key"
+            | "env_database_password"
+            | "env_smtp_password" => Some(Planted::Env),
+            "git_deploy_password" => Some(Planted::GitConfig),
+            "aws_access_key" => Some(Planted::AwsCredentials),
+            _ => None,
+        }
+    }
+
+    fn path(self) -> &'static str {
+        match self {
+            Planted::Env => "/.env",
+            Planted::GitConfig => "/.git/config",
+            Planted::AwsCredentials => "/.aws/credentials",
+        }
+    }
+}
+
+/// A machine that fetched a planted file first hand.
+#[derive(Debug, Clone)]
+struct Fetch {
+    source: String,
+    ip: String,
+    user_agent: String,
+    file: Planted,
+    at: u64,
+}
+
 pub struct Engine {
     cfg: Config,
     keys: Keys,
     decoys: Decoys,
+    previous: Option<Previous>,
+    /// Who fetched which planted file and when, newest last. A planted value
+    /// that comes back is tied to every machine that fetched its file.
+    fetches: Vec<Fetch>,
     sessions: Store,
     log: EventLog,
     deployment: String,
@@ -255,6 +411,13 @@ pub struct Engine {
     /// name seen. A file that changed with the Host header would prove it was
     /// generated.
     site: Option<String>,
+    /// Host names seen before one is settled, each with the machines that
+    /// used it.
+    site_candidates: Vec<(String, Vec<String>)>,
+    /// How long the app's real API answers take, for timing decoy answers.
+    latency: mimic::Latency,
+    /// The headers on the app's real JSON answers, for decoy answers.
+    profile: mimic::HeaderProfile,
 }
 
 /// The part of a user agent that identifies a session. Scanners such as
@@ -316,7 +479,13 @@ impl Engine {
         cfg.validate()?;
         let keys = Keys::new(&cfg.secret);
         let deployment = hex(&keys.mac("deployment", &[])[..6]);
-        let decoys = decoys::derive(&keys, &cfg.reserved_paths, &cfg.reserved_names);
+        let mut decoys = decoys::derive(&keys, &cfg.reserved_paths, &cfg.reserved_names);
+        decoys.custom_comment = cfg.bait_comment.clone();
+        let previous = cfg.usable_previous_secret().map(|p| {
+            let keys = Keys::new(p);
+            let decoys = decoys::derive(&keys, &cfg.reserved_paths, &cfg.reserved_names);
+            Previous { keys, decoys }
+        });
         let mut log = EventLog::new(
             deployment.clone(),
             sanitize(instance, 64),
@@ -333,6 +502,7 @@ impl Engine {
                 ctx: None,
                 evidence: ev(&[
                     ("version", crate::VERSION.into()),
+                    ("previous_secret", previous.is_some().into()),
                     ("decoy_routes", decoys.routes.len().into()),
                     (
                         "html_decoys",
@@ -401,6 +571,8 @@ impl Engine {
                 cfg,
                 keys,
                 decoys,
+                previous,
+                fetches: Vec::new(),
                 sessions,
                 log,
                 deployment,
@@ -410,6 +582,9 @@ impl Engine {
                 allow,
                 resolver,
                 site: None,
+                site_candidates: Vec::new(),
+                latency: mimic::Latency::default(),
+                profile: mimic::HeaderProfile::default(),
             },
             out,
         ))
@@ -461,8 +636,8 @@ impl Engine {
     /// Emits `containment.started` the first time. Returns the entry for
     /// enforcers when the containment is new and enforced.
     /// `sid` is the session whose request triggered it. With `linked` the
-    /// contained machine is a different one, reached through a honeytoken
-    /// that was issued to it.
+    /// contained machine is a different one, which fetched the file a planted
+    /// value in the request came from.
     #[allow(clippy::too_many_arguments)]
     fn start_containment(
         &mut self,
@@ -535,6 +710,25 @@ impl Engine {
             && self.decoys.spec_aliases.iter().any(|a| a == norm_path)
     }
 
+    /// The app's own router would send this request to `route`, a path
+    /// Lurensic answers. Detection matches the normalised path, so encoded or
+    /// doubled variants still trip the wire, but only a path the framework
+    /// would route is answered. Everything else gets the app's own 404.
+    fn routed(&self, req: &Request, route: &str) -> bool {
+        let raw = normalize::absolute_prefix(&req.path)
+            .map_or(req.path.as_str(), |p| &req.path[p.len()..]);
+        match self.cfg.router {
+            crate::config::Router::Strict => raw == route,
+            crate::config::Router::Lenient => {
+                let raw = raw
+                    .strip_suffix('/')
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or(raw);
+                raw.eq_ignore_ascii_case(route)
+            }
+        }
+    }
+
     fn ignored(&self, norm_path: &str) -> bool {
         self.cfg.ignore_paths.iter().any(|p| {
             let p = normalize::norm_path(p);
@@ -542,15 +736,51 @@ impl Engine {
         })
     }
 
-    fn ctx(&self, req: &Request) -> EventCtx {
-        let ip = match self.cfg.ip_logging {
-            IpLogging::Raw => Some(sanitize(&req.ip, 64)),
+    /// An address as events show it, under `ip_logging`.
+    fn log_ip(&self, ip: &str) -> Option<String> {
+        match self.cfg.ip_logging {
+            IpLogging::Raw => Some(sanitize(ip, 64)),
             IpLogging::Hashed => Some(format!(
                 "h:{}",
-                hex(&self.keys.mac("ip", &[req.ip.as_bytes()])[..8])
+                hex(&self.keys.mac("ip", &[ip.as_bytes()])[..8])
             )),
             IpLogging::Omit => None,
-        };
+        }
+    }
+
+    /// The machines other than `sender` that fetched `file` within the
+    /// session window, newest last.
+    fn fetchers(&self, file: Planted, sender: &str, now: u64) -> Vec<Fetch> {
+        let window = self.cfg.session_ttl_secs * 1000;
+        self.fetches
+            .iter()
+            .filter(|f| f.file == file && f.source != sender && now.saturating_sub(f.at) <= window)
+            .cloned()
+            .collect()
+    }
+
+    /// The fetchers as events list them.
+    fn fetched_by(&self, fetches: &[Fetch]) -> Value {
+        Value::Array(
+            fetches
+                .iter()
+                .rev()
+                .take(20)
+                .map(|f| {
+                    let mut m = Map::new();
+                    m.insert("source".into(), f.source.clone().into());
+                    if let Some(ip) = self.log_ip(&f.ip) {
+                        m.insert("ip".into(), ip.into());
+                    }
+                    m.insert("at".into(), f.at.into());
+                    Value::Object(m)
+                })
+                .collect(),
+        )
+    }
+
+    fn ctx(&self, req: &Request) -> EventCtx {
+        let ip = self.log_ip(&req.ip);
         let subject = req.subject.trim();
         EventCtx {
             subject: (!subject.is_empty()).then(|| sanitize(subject, 128)),
@@ -576,27 +806,64 @@ impl Engine {
         if !self.cfg.site.trim().is_empty() {
             return self.cfg.site.trim();
         }
-        self.site.as_deref().unwrap_or(&req.host)
+        if let Some(site) = self.site.as_deref() {
+            return site;
+        }
+        // Until a name is settled, the name most machines used so far, and
+        // of those the first one seen, so one machine sending other names
+        // later changes nothing.
+        let mut best: Option<&(String, Vec<String>)> = None;
+        for c in &self.site_candidates {
+            if best.map_or(true, |b| c.1.len() > b.1.len()) {
+                best = Some(c);
+            }
+        }
+        best.map_or(&req.host, |(name, _)| name.as_str())
     }
 
-    /// Keep the first real host name, so decoys stay the same whatever Host
-    /// header later requests send. Addresses and single-label names such as
-    /// `localhost` are not kept.
-    fn learn_site(&mut self, req: &Request) {
-        if self.site.is_none() && self.cfg.site.trim().is_empty() {
-            let d = respond::domain(&req.host);
-            if d != "corp.internal" && net::parse_ip(&d).is_none() {
-                self.site = Some(d);
+    /// Settle on the host name that three different machines used, so decoys
+    /// stay the same whatever Host header later requests send, and one
+    /// attacker cannot choose the name by sending the first request after a
+    /// start. Addresses and single-label names such as `localhost` are not
+    /// kept, and neither are names from ignored paths, which health checks
+    /// call with internal names.
+    fn learn_site(&mut self, req: &Request, source: &str) {
+        const SOURCES: usize = 3;
+        const CANDIDATES: usize = 8;
+        if self.site.is_some() || !self.cfg.site.trim().is_empty() {
+            return;
+        }
+        let d = respond::domain(&req.host);
+        if d == "corp.internal" || net::parse_ip(&d).is_some() {
+            return;
+        }
+        let i = match self.site_candidates.iter().position(|(n, _)| *n == d) {
+            Some(i) => i,
+            None if self.site_candidates.len() < CANDIDATES => {
+                self.site_candidates.push((d, Vec::new()));
+                self.site_candidates.len() - 1
             }
+            None => return,
+        };
+        let sources = &mut self.site_candidates[i].1;
+        if !sources.iter().any(|s| s == source) {
+            sources.push(source.to_string());
+        }
+        if sources.len() >= SOURCES {
+            self.site = Some(self.site_candidates[i].0.clone());
+            self.site_candidates.clear();
         }
     }
 
     /// Inspect an incoming request.
     pub fn inspect(&mut self, req: &Request) -> Inspection {
         let now = req.now_ms;
-        self.learn_site(req);
         let sid = self.session_id(&req.ip, req.user_agent());
         let path = normalize::norm_path(&req.path);
+        if !self.ignored(&path) {
+            let source = self.source_id(&req.ip);
+            self.learn_site(req, &source);
+        }
 
         if self.ignored(&path) {
             let (score, state) = self.sessions.peek(&sid);
@@ -612,6 +879,7 @@ impl Engine {
                 rules: Vec::new(),
                 contained: false,
                 capture: false,
+                profile: false,
                 contain: Vec::new(),
                 events: Vec::new(),
             };
@@ -648,6 +916,15 @@ impl Engine {
         let decoy_route = self.decoys.is_route(&path);
         if decoy_route {
             hits.add(&rules::DECOY_ROUTE, Map::new());
+        } else if self
+            .previous
+            .as_ref()
+            .is_some_and(|p| p.decoys.is_route(&path))
+        {
+            // A route the previous secret advertised. It is not answered any
+            // more, so the app gives its own 404, but only someone who read
+            // the old bait knows it.
+            hits.add(&rules::DECOY_ROUTE, ev(&[("previous_secret", true.into())]));
         }
         if self.is_spec_path(&path) || self.is_spec_alias(&path) {
             hits.add(&rules::DECOY_SPEC, Map::new());
@@ -659,51 +936,107 @@ impl Engine {
                 hits.add(rule, param_evidence(p));
             }
             if matches!(p.loc, Loc::Query | Loc::Body) {
-                if let Some(name) = self.decoys.match_name(&p.name) {
+                let current = std::iter::once((&self.decoys, false));
+                let old = self.previous.as_ref().map(|o| (&o.decoys, true));
+                for (decoys, previous) in current.chain(old) {
+                    let Some(name) = decoys.match_name(&p.name) else {
+                        continue;
+                    };
                     // The JSON decoy field is echoed back unchanged by honest
                     // clients that PUT whole objects; only a changed value is
-                    // a mass-assignment attempt.
-                    let echoed =
-                        name == self.decoys.mass_field && p.value == self.decoys.mass_value;
+                    // a mass-assignment attempt. A client that kept an object
+                    // from before the rotation echoes the old field.
+                    let echoed = name == decoys.mass_field && p.value == decoys.mass_value;
                     if !echoed {
-                        hits.add(
-                            &rules::DECOY_PARAM,
-                            ev(&[
-                                ("location", p.loc.as_str().into()),
-                                ("param", sanitize(&p.name, 64).into()),
-                                ("snippet", sanitize(&p.value, 64).into()),
-                            ]),
-                        );
+                        let mut evidence = ev(&[
+                            ("location", p.loc.as_str().into()),
+                            ("param", sanitize(&p.name, 64).into()),
+                            ("snippet", sanitize(&p.value, 64).into()),
+                        ]);
+                        if previous {
+                            evidence.insert("previous_secret".into(), true.into());
+                        }
+                        hits.add(&rules::DECOY_PARAM, evidence);
                     }
+                    break;
                 }
             }
         }
 
-        let mut found = Vec::new();
-        for p in &params {
-            tokens::scan(&self.keys, &p.value, &mut found);
-        }
-        for h in ["authorization", "proxy-authorization"] {
-            if let Some(v) = req.header(h) {
-                tokens::scan(&self.keys, v, &mut found);
+        // Every token found, with where it was found. A token is reported once
+        // per request, at the first place it appears.
+        // The flag marks tokens the previous secret minted.
+        let mut found: Vec<(tokens::Found, &'static str, bool)> = Vec::new();
+        {
+            let old = self.previous.as_ref().map(|p| &p.keys);
+            let mut scan = |text: &str, location: &'static str| {
+                for (keys, previous) in
+                    std::iter::once((&self.keys, false)).chain(old.map(|k| (k, true)))
+                {
+                    let mut here = Vec::new();
+                    tokens::scan(keys, text, &mut here);
+                    for f in here {
+                        if !found.iter().any(|(g, _, _)| *g == f) {
+                            found.push((f, location, previous));
+                        }
+                    }
+                }
+            };
+            for p in &params {
+                scan(&p.value, p.loc.as_str());
+            }
+            for h in ["authorization", "proxy-authorization"] {
+                if let Some(v) = req.header(h) {
+                    scan(v, "header");
+                }
             }
         }
-        let my_tag = session_tag(&source);
-        let mut linked = Vec::new();
-        for f in &found {
-            let cross = f.tag != my_tag;
-            hits.add(
-                &rules::HONEYTOKEN_USED,
-                ev(&[
-                    ("token_kind", f.kind.into()),
+        // The machines tied to this request by a planted value it carries,
+        // each with the rule that ties it.
+        let mut linked: Vec<(Fetch, &'static RuleDef)> = Vec::new();
+        let mut link = |fetches: Vec<Fetch>, rule: &'static RuleDef| {
+            for f in fetches {
+                if !linked.iter().any(|(g, _)| g.source == f.source) {
+                    linked.push((f, rule));
+                }
+            }
+        };
+        for (f, location, previous) in &found {
+            // An agent canary was never issued to a session, so it is reported
+            // with the agent it was minted for and never linked to a machine.
+            if let Some(agent) = &f.agent {
+                // Keyed on the agent, so a sender who uses the canaries of
+                // several agents raises one event for each of them.
+                let mut evidence = ev(&[
+                    ("agent", sanitize(agent, 128).into()),
                     ("token", f.masked.clone().into()),
-                    ("issued_to_source", f.issued_to().into()),
-                    ("cross_source", cross.into()),
-                ]),
-            );
-            if cross && !linked.contains(&f.issued_to()) {
-                linked.push(f.issued_to());
+                    ("location", (*location).into()),
+                ]);
+                if *previous {
+                    evidence.insert("previous_secret".into(), true.into());
+                }
+                hits.add_keyed(&rules::CANARY_USED, agent, evidence);
+                continue;
             }
+            let mut evidence = ev(&[
+                ("token_kind", f.kind.into()),
+                ("token", f.masked.clone().into()),
+                ("location", (*location).into()),
+            ]);
+            if *previous {
+                evidence.insert("previous_secret".into(), true.into());
+            }
+            // Every visitor who fetches a planted file gets the same file, so
+            // a used key names its file, and every machine that fetched that
+            // file first hand is tied to it. No real visitor fetches `.env`,
+            // `.git/config` or `.aws/credentials` from a website.
+            if let Some(file) = Planted::holding(f.kind) {
+                let fetches = self.fetchers(file, &source, now);
+                evidence.insert("planted_in".into(), file.path().into());
+                evidence.insert("fetched_by".into(), self.fetched_by(&fetches));
+                link(fetches, &rules::HONEYTOKEN_USED);
+            }
+            hits.add(&rules::HONEYTOKEN_USED, evidence);
         }
         // A decoy route opens only for its own key, sent the way APIs take keys,
         // in Authorization (with or without Bearer) or X-API-Key. Honeytokens
@@ -736,17 +1069,33 @@ impl Engine {
             || req.headers.iter().any(|(_, v)| v.contains("eyJ"))
             || params.iter().any(|p| p.value.starts_with("eyJ"));
         if may_carry {
-            let secret = respond::decoy_session_secret(&self.keys);
-            if let Some(f) = crate::forged::scan(secret.as_bytes(), &req.headers, signed_values) {
-                hits.add(
-                    &rules::TAMPER_DECOY_SECRET,
-                    ev(&[
-                        ("format", f.format.into()),
-                        ("location", f.location.into()),
-                        ("name", f.name.into()),
-                        ("alg", f.alg.into()),
-                    ]),
-                );
+            let signed_values: Vec<_> = signed_values.collect();
+            let old = self.previous.as_ref().map(|p| (&p.keys, true));
+            for (keys, previous) in std::iter::once((&self.keys, false)).chain(old) {
+                let secret = respond::decoy_session_secret(keys);
+                let Some(f) = crate::forged::scan(
+                    secret.as_bytes(),
+                    &req.headers,
+                    signed_values.iter().copied(),
+                ) else {
+                    continue;
+                };
+                let mut evidence = ev(&[
+                    ("format", f.format.into()),
+                    ("location", f.location.into()),
+                    ("name", f.name.into()),
+                    ("alg", f.alg.into()),
+                ]);
+                if previous {
+                    evidence.insert("previous_secret".into(), true.into());
+                }
+                // The secret is planted in the fake `.env` only.
+                let fetches = self.fetchers(Planted::Env, &source, now);
+                evidence.insert("planted_in".into(), Planted::Env.path().into());
+                evidence.insert("fetched_by".into(), self.fetched_by(&fetches));
+                link(fetches, &rules::TAMPER_DECOY_SECRET);
+                hits.add(&rules::TAMPER_DECOY_SECRET, evidence);
+                break;
             }
         }
 
@@ -754,19 +1103,63 @@ impl Engine {
             hits.add(rule, ev(&[("matched", matched.into())]));
         }
 
-        let ctx = self.ctx(req);
+        let mut ctx = self.ctx(req);
+        // A full agent canary is never written to the log. Every copy in this
+        // request's events, such as in the path, query or another rule's
+        // evidence, is replaced by its masked form.
+        let canaries: Vec<(String, String)> = found
+            .iter()
+            .filter_map(|(f, _, previous)| {
+                let agent = f.agent.as_ref()?;
+                let keys = match (&self.previous, previous) {
+                    (Some(p), true) => &p.keys,
+                    _ => &self.keys,
+                };
+                Some((tokens::mint_canary(keys, agent)?, f.masked.clone()))
+            })
+            .collect();
+        if !canaries.is_empty() {
+            scrub(&mut ctx.request.path, &canaries);
+            scrub(&mut ctx.request.query, &canaries);
+            scrub(&mut ctx.source.user_agent, &canaries);
+            if let Some(subject) = ctx.subject.as_mut() {
+                scrub(subject, &canaries);
+            }
+            for h in hits.0.iter_mut() {
+                for v in h.evidence.values_mut() {
+                    scrub_value(v, &canaries);
+                }
+            }
+        }
         let mut events = Vec::new();
         let rules: Vec<&'static str> = hits.0.iter().map(|h| h.rule.id).collect();
         let (score, state) = self.apply(&sid, &source, now, hits.0, &ctx, &mut events);
         self.sessions.note_ip(&sid, &req.ip);
-        for prefix in &linked {
-            self.flag_linked(prefix, &sid, now, &ctx, &mut events);
+        // Events about a linked machine name that machine in `source`, so a
+        // handler that acts on `source.ip` acts on it. They carry no subject,
+        // because the account in this request is the sender's.
+        let linked: Vec<(Fetch, &'static RuleDef, EventCtx)> = linked
+            .into_iter()
+            .map(|(fetch, rule)| {
+                let c = EventCtx {
+                    subject: None,
+                    source: Source {
+                        ip: self.log_ip(&fetch.ip),
+                        user_agent: fetch.user_agent.clone(),
+                    },
+                    request: ctx.request.clone(),
+                };
+                (fetch, rule, c)
+            })
+            .collect();
+        for (fetch, rule, c) in &linked {
+            self.flag_linked(fetch, rule, &sid, now, c, &mut events);
         }
 
         // Containment. A tripwire contains the machine that tripped it, and a
-        // honeytoken used from elsewhere also contains the machine it was
-        // issued to. Checked after the hits, so the tripping request itself
-        // is already contained.
+        // planted key used from elsewhere also contains every machine that
+        // fetched its file. Checked after the hits, so the tripping request
+        // itself is already contained.
         let mut contain = Vec::new();
         if self.cfg.containment.enabled {
             let tripwire = rules
@@ -792,20 +1185,22 @@ impl Engine {
                     &mut events,
                 ));
             }
-            for prefix in &linked {
-                for (src, ip) in self.sessions.sources_with_prefix(prefix) {
-                    if src != source {
-                        contain.extend(self.start_containment(
-                            &src,
-                            &ip,
-                            rules::HONEYTOKEN_USED.id,
-                            &sid,
-                            true,
-                            now,
-                            &ctx,
-                            &mut events,
-                        ));
-                    }
+            // A used honeytoken is a tripwire for every machine that fetched
+            // its file. A cookie signed with the planted session secret
+            // flags them, and contains them when flagged sessions are.
+            let flagged = self.cfg.containment.trigger == Trigger::Flagged;
+            for (fetch, rule, c) in &linked {
+                if rules::CONTAINMENT_TRIPWIRES.contains(&rule.id) || flagged {
+                    contain.extend(self.start_containment(
+                        &fetch.source,
+                        &fetch.ip,
+                        rule.id,
+                        &sid,
+                        true,
+                        now,
+                        c,
+                        &mut events,
+                    ));
                 }
             }
         }
@@ -825,26 +1220,47 @@ impl Engine {
             rules,
             contained,
             capture: false,
+            profile: false,
             contain,
             events,
         };
         if self.cfg.mode == Mode::Protect {
-            self.protect(
+            if let Some(file) = self.protect(
                 req,
                 &path,
                 &source,
                 decoy_route,
                 authorised,
                 &mut inspection,
-            );
+            ) {
+                self.note_fetch(&source, req, file, now);
+            }
         }
         inspection
+    }
+
+    /// Remember that a machine fetched a planted file, for linking when a
+    /// value planted in it comes back.
+    fn note_fetch(&mut self, source: &str, req: &Request, file: Planted, now: u64) {
+        let ip = req.ip.as_str();
+        self.fetches
+            .retain(|f| !(f.source == source && f.file == file));
+        if self.fetches.len() >= MAX_FETCHES {
+            self.fetches.remove(0);
+        }
+        self.fetches.push(Fetch {
+            source: source.to_string(),
+            ip: ip.to_string(),
+            user_agent: sanitize(req.user_agent(), 256),
+            file,
+            at: now,
+        });
     }
 
     /// The answer for a contained machine. With `block`, a plain 403. With
     /// `shadow`, a stored public response for the same URL or its bare path,
     /// or the app's own 404, carrying the same bait as live pages.
-    fn contained_reply(&self, req: &Request, path: &str, source: &str) -> respond::Reply {
+    fn contained_reply(&self, req: &Request, path: &str) -> respond::Reply {
         if self.cfg.containment.action == ContainAction::Block {
             return respond::Reply {
                 status: 403,
@@ -882,7 +1298,7 @@ impl Engine {
         if s.status == 200 {
             let ct = s.content_type.to_ascii_lowercase();
             if ct.contains("text/html") {
-                if let Some(b) = self.decorate_for_source(source, path, &body) {
+                if let Some(b) = self.decorate_page(path, &body) {
                     body = b;
                 }
             } else if ct.contains("json") {
@@ -905,7 +1321,8 @@ impl Engine {
         }
     }
 
-    /// Protect-mode actions. Never called in observe mode.
+    /// Protect-mode actions. Never called in observe mode. Returns the
+    /// planted file handed to the machine, if any.
     fn protect(
         &self,
         req: &Request,
@@ -914,37 +1331,57 @@ impl Engine {
         decoy_route: bool,
         authorised: bool,
         i: &mut Inspection,
-    ) {
+    ) -> Option<Planted> {
+        let mut handed: Option<Planted> = None;
         let method = req.method.to_ascii_uppercase();
         let get = method == "GET" || method == "HEAD";
-        let reply = if decoy_route && self.cfg.decoy_routes {
-            let page = respond::page_from_query(&self.keys, source, &req.query);
-            Some(respond::decoy_route(
+        // Decoy routes take as long as the app's real API answers of the
+        // same kind.
+        let mut timed: Option<mimic::Class> = None;
+        let mut json = false;
+        // The decoy routes are GET operations, so other methods get what the
+        // app gives any unknown route.
+        let reply = if decoy_route && self.cfg.decoy_routes && get && self.routed(req, path) {
+            let page = respond::page_from_query(&self.keys, SHARED, &req.query);
+            let r = respond::decoy_route(
                 &self.keys,
-                source,
+                SHARED,
                 self.site_host(req),
                 authorised,
                 page,
                 self.app_401.as_deref(),
-            ))
-        } else if get && self.is_spec_path(path) {
+            );
+            timed = Some(if r.status < 300 {
+                mimic::Class::Ok
+            } else {
+                mimic::Class::Denied
+            });
+            json = true;
+            Some(r)
+        } else if get && self.is_spec_path(path) && self.routed(req, path) {
+            json = true;
             Some(respond::decoy_spec(
                 &self.keys,
-                source,
+                SHARED,
                 self.site_host(req),
                 &self.decoys.routes,
             ))
-        } else if get && self.is_spec_alias(path) {
+        } else if get && self.is_spec_alias(path) && self.routed(req, path) {
             Some(respond::redirect(&self.decoys.spec_path))
         } else if get && self.cfg.bait_files {
-            respond::bait_file(&self.keys, path, source, self.site_host(req))
+            // Every request gets the same file. A first-hand GET of a file
+            // with keys is recorded. A HEAD carries no keys, and a fetch
+            // another site made a browser send is never held against it.
+            let file = normalize::file_path(&req.path);
+            handed = Planted::at(&file).filter(|_| method == "GET" && req.first_hand());
+            respond::bait_file(&self.keys, &file, SHARED, self.site_host(req))
         } else {
             None
         };
         // Decoys and bait keep answering a contained machine, so it stays
         // busy with them. Everything else it asks for comes from the shadow
         // or is refused, and never reaches the application.
-        let reply = reply.or_else(|| i.contained.then(|| self.contained_reply(req, path, source)));
+        let reply = reply.or_else(|| i.contained.then(|| self.contained_reply(req, path)));
         let shadowing = reply.is_none()
             && !i.contained
             && self.cfg.containment.enabled
@@ -958,12 +1395,16 @@ impl Engine {
                     && self
                         .shadow
                         .wants_failure(&Shadow::failure_key(&req.method, path), req.now_ms)));
-        if let Some(r) = reply {
-            i.action = Action::Respond {
-                status: r.status,
-                headers: r.headers,
-                body: r.body,
-            };
+        // The app's real responses are asked for their headers until the
+        // profile is settled. Lurensic's own answers never teach it anything.
+        i.profile = !i.contained && reply.is_none() && self.profile.wants(req.now_ms);
+        let mut delay = 0;
+        if let Some(class) = timed {
+            let r = self.keys.u32(
+                "decoy/latency",
+                &[source.as_bytes(), &req.now_ms.to_be_bytes()],
+            );
+            delay = self.latency.delay(class, r).unwrap_or(0);
         }
         let t = &self.cfg.tarpit;
         if t.enabled && i.state == State::Flagged {
@@ -972,13 +1413,32 @@ impl Engine {
                 .keys
                 .u32("tarpit", &[i.session.as_bytes(), &req.now_ms.to_be_bytes()])
                 % span;
-            i.delay_ms = t.min_ms + jitter;
+            delay = delay.max(t.min_ms + jitter);
         }
+        // Every answer Lurensic writes carries the headers the app's own
+        // answers of the same kind carry.
+        if let Some(mut r) = reply {
+            let now = req.now_ms.to_be_bytes();
+            self.profile.apply(
+                &self.keys,
+                &[source.as_bytes(), &now, path.as_bytes()],
+                json,
+                delay,
+                &mut r.headers,
+            );
+            i.action = Action::Respond {
+                status: r.status,
+                headers: r.headers,
+                body: r.body,
+            };
+        }
+        i.delay_ms = delay;
         let comment = self.cfg.html_decoys
             && !self.decoys.routes.is_empty()
             && self.decoys.comment_on(&self.keys, path);
         i.decorate_html = get && (comment || self.cfg.form_decoys);
         i.decorate_json = self.cfg.json_decoys;
+        handed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -999,9 +1459,15 @@ impl Engine {
             let mut instant = false;
             for h in hits {
                 let first = s.record(h.rule.id);
+                // A keyed rule raises an event the first time each key is
+                // seen in the session, and scores like any other rule.
+                let new = match &h.key {
+                    Some(key) => s.record_key(h.rule.id, key),
+                    None => first,
+                };
                 s.add(if first { h.rule.first } else { h.rule.repeat });
                 instant |= h.rule.instant_flag;
-                if first && h.rule.severity > Severity::Info {
+                if new && h.rule.severity > Severity::Info {
                     drafts.push((h.rule, h.evidence));
                 }
             }
@@ -1045,29 +1511,38 @@ impl Engine {
         (score, state)
     }
 
-    /// A honeytoken came back from a different network than the one it was
-    /// issued to. Sessions from the issuing network that already did
-    /// something suspicious belong to the same attacker, so flag them too.
+    /// A value planted in a file came back from another machine. The sessions
+    /// of `fetch`'s machine that already did something suspicious, the fetch
+    /// itself included, are flagged. Clean sessions from the same address,
+    /// such as other people behind it, are left alone.
     fn flag_linked(
         &mut self,
-        prefix: &str,
+        fetch: &Fetch,
+        rule: &'static RuleDef,
         from: &str,
         now: u64,
         ctx: &EventCtx,
         out: &mut Vec<String>,
     ) {
         let thresholds = self.cfg.thresholds.clone();
-        for id in self.sessions.active_from_source(prefix, from) {
+        for id in self.sessions.active_from_source(&fetch.source, from) {
             let source = self.sessions.source_of(&id).unwrap_or_default().to_string();
             let (score, state, prev) = {
                 let s = self.sessions.get_mut(&id, &source, now);
                 let prev = s.state;
                 s.record("session.linked");
-                s.add(rules::HONEYTOKEN_USED.first);
+                s.add(rule.first);
                 s.update_state(&thresholds, true);
                 (s.score, s.state, prev)
             };
             if prev != State::Flagged {
+                let evidence = ev(&[
+                    ("previous_state", json!(prev)),
+                    ("linked_from_session", from.into()),
+                    ("linked_by", rule.id.into()),
+                    ("fetched", fetch.file.path().into()),
+                    ("fetched_at", fetch.at.into()),
+                ]);
                 self.log.push(
                     out,
                     now,
@@ -1080,10 +1555,7 @@ impl Engine {
                             state,
                         }),
                         ctx: Some(ctx.clone()),
-                        evidence: ev(&[
-                            ("previous_state", json!(prev)),
-                            ("linked_from_session", from.into()),
-                        ]),
+                        evidence,
                     },
                 );
             }
@@ -1106,6 +1578,23 @@ impl Engine {
         let learned_401 = self.app_401.is_some();
         let sid = self.session_id(&req.ip, req.user_agent());
         let path = normalize::norm_path(&req.path);
+        // Learn how the app's own JSON answers look on the wire. Adapters send
+        // no timing or headers for Lurensic's answers, and the paths Lurensic
+        // answers itself are skipped as well, so decoys never learn from
+        // decoys.
+        let own = self.decoys.is_route(&path)
+            || rules::bait_path(&path).is_some()
+            || self.is_spec_path(&path)
+            || self.is_spec_alias(&path);
+        if !own && !self.ignored(&path) {
+            let json = req.response_type.to_ascii_lowercase().contains("json");
+            if json && req.elapsed_ms > 0 {
+                self.latency.learn(req.status, req.elapsed_ms);
+            }
+            if !req.profile_headers.is_empty() && (200..300).contains(&req.status) {
+                self.profile.learn(&req.profile_headers, json, now);
+            }
+        }
         // Keep public responses for the shadow. The request is checked again
         // here rather than trusting the host, and Lurensic's own replies (decoy
         // routes and bait files) are never stored.
@@ -1193,24 +1682,21 @@ impl Engine {
     /// Add bait to an HTML document served at `path`. Protect mode only. The
     /// bait comment goes on the pages `Decoys::comment_on` selects, and the
     /// hidden decoy field goes into POST forms when form decoys are enabled.
-    pub fn decorate_html(&self, session: &str, path: &str, html: &str) -> Option<String> {
-        if self.cfg.mode != Mode::Protect {
-            return None;
-        }
-        let source = self.sessions.source_of(session).unwrap_or(session);
-        self.decorate_for_source(source, path, html)
+    /// Every visitor gets the same bait, so `session` is only kept for the API.
+    pub fn decorate_html(&self, _session: &str, path: &str, html: &str) -> Option<String> {
+        self.decorate_page(path, html)
     }
 
-    /// `decorate_html` for a known source. The shadow uses it so replayed
+    /// `decorate_html` without a session. The shadow uses it so replayed
     /// pages carry the same bait as live ones.
-    fn decorate_for_source(&self, source: &str, path: &str, html: &str) -> Option<String> {
+    fn decorate_page(&self, path: &str, html: &str) -> Option<String> {
         if self.cfg.mode != Mode::Protect {
             return None;
         }
         let path = normalize::norm_path(path);
         let mut out: Option<String> = None;
         if self.cfg.html_decoys && self.decoys.comment_on(&self.keys, &path) {
-            if let Some(comment) = self.decoys.html_comment(&self.keys, source) {
+            if let Some(comment) = self.decoys.html_comment(&self.keys, self.cfg.bait_files) {
                 let variant = self.keys.u32("decoy/placement", &[]);
                 out = decoys::decorate_html(html, &comment, variant);
             }
@@ -1231,16 +1717,40 @@ impl Engine {
         if self.cfg.mode != Mode::Protect || !self.cfg.json_decoys {
             return None;
         }
-        decoys::decorate_json(body, &self.decoys.mass_field, &self.decoys.mass_value)
+        decoys::decorate_json(
+            body,
+            &self.decoys.mass_field,
+            &self.decoys.mass_value,
+            self.decoys.json_last,
+        )
     }
 
     pub fn seal(&self, value: &str) -> String {
         tokens::seal(&self.keys, value)
     }
 
+    /// The canary for an AI agent, which the host places in the agent's own
+    /// context. It works in every mode, because detecting its use only needs
+    /// the deployment secret. `None` if the id is empty or too long.
+    pub fn canary(&self, agent: &str) -> Option<String> {
+        tokens::mint_canary(&self.keys, agent)
+    }
+
+    /// A number from the secret that picks the wording of the canary sentence
+    /// a host writes, so deployments do not share one sentence.
+    pub fn canary_style(&self) -> u32 {
+        self.keys.u32("canary/prompt", &[])
+    }
+
     /// Verify a sealed value from a request. Invalid seals are tampering.
     pub fn verify_sealed(&mut self, req: &Request, sealed: &str, name: &str) -> VerifyOutcome {
-        if let Some(value) = tokens::unseal(&self.keys, sealed) {
+        // A value sealed before the rotation is still the app's own.
+        let unsealed = tokens::unseal(&self.keys, sealed).or_else(|| {
+            self.previous
+                .as_ref()
+                .and_then(|p| tokens::unseal(&p.keys, sealed))
+        });
+        if let Some(value) = unsealed {
             return VerifyOutcome {
                 valid: true,
                 value: Some(value),
@@ -1253,6 +1763,7 @@ impl Engine {
         let ctx = self.ctx(req);
         let hit = Hit {
             rule: &rules::TAMPER_SEALED,
+            key: None,
             evidence: ev(&[
                 ("param", sanitize(name, 64).into()),
                 ("snippet", sanitize(sealed, 96).into()),

@@ -23,6 +23,19 @@ pub enum IpLogging {
     Omit,
 }
 
+/// How the host framework's router matches paths. Decoy routes and the decoy
+/// description are answered only where the app's own router would match, so
+/// an attacker who compares variants of a path sees the framework's rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Router {
+    /// The exact path, as Hono and most fetch routers match by default.
+    #[default]
+    Strict,
+    /// Any case and an optional trailing slash, as Express matches by default.
+    Lenient,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Tarpit {
@@ -140,7 +153,14 @@ impl Default for Containment {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub secret: String,
+    /// The secret used before the last rotation. It only verifies what that
+    /// secret planted, such as honeytokens, canaries, sealed values, decoy
+    /// routes and decoy fields, and never makes anything new. A value shorter
+    /// than the minimum or equal to `secret` is ignored.
+    pub previous_secret: String,
     pub mode: Mode,
+    /// Set by the adapter to its framework's path matching.
+    pub router: Router,
     /// In protect mode, embed a bait comment in the home page and a keyed
     /// subset of other HTML documents.
     pub html_decoys: bool,
@@ -158,6 +178,12 @@ pub struct Config {
     /// path, listing the decoy routes (opt-in, because an app may publish its
     /// own description at that path).
     pub spec_decoy: bool,
+    /// The host's own wording for the bait comment, without `<!--` and `-->`.
+    /// It holds no key. `{file}` becomes `.env` and `{name}` the name of the
+    /// decoy routes' key in the fake `.env`, and one of them is required.
+    /// `{route}`, `{param}` and `{build}` are optional. Empty means a built-in
+    /// wording chosen by the secret.
+    pub bait_comment: String,
     /// The site's public host name, such as `shop.example.com`. Decoys name
     /// it in fake files and records. When empty, the engine uses the first
     /// real host name it sees and keeps it, so decoys never change with the
@@ -186,13 +212,16 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             secret: String::new(),
+            previous_secret: String::new(),
             mode: Mode::Observe,
+            router: Router::Strict,
             html_decoys: true,
             json_decoys: false,
             form_decoys: false,
             bait_files: true,
             decoy_routes: true,
             spec_decoy: false,
+            bait_comment: String::new(),
             site: String::new(),
             tarpit: Tarpit::default(),
             containment: Containment::default(),
@@ -230,6 +259,16 @@ impl ConfigError {
 pub const MIN_SECRET_LEN: usize = 32;
 
 impl Config {
+    /// The previous secret, if it is long enough and differs from the
+    /// current one. A bad previous secret never stops the engine, because
+    /// rotating must not take protection down.
+    pub fn usable_previous_secret(&self) -> Option<&str> {
+        let p = self.previous_secret.trim();
+        (p.chars().count() >= MIN_SECRET_LEN && p != self.secret.trim()).then_some(p)
+    }
+}
+
+impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.secret.trim().is_empty() {
             return Err(ConfigError::new(
@@ -243,6 +282,26 @@ impl Config {
                 format!(
                     "The Lurensic secret must be at least {MIN_SECRET_LEN} characters. Generate one with `npx @agenticslabs/lurensic secret` or `openssl rand -hex 32`."
                 ),
+            ));
+        }
+        let comment = &self.bait_comment;
+        if comment.contains("{key}") {
+            return Err(ConfigError::new(
+                "invalid_bait_comment",
+                "decoys.comment no longer takes {key}. The comment holds no key, so a page every visitor loads never hands one out. Point it to the fake .env with {file} or to the key's name with {name}, for example \"{route} needs {name} from {file}\".",
+            ));
+        }
+        if !comment.is_empty()
+            && (!(comment.contains("{file}") || comment.contains("{name}"))
+                || comment.contains("--")
+                || comment.contains('>')
+                || comment.contains('<')
+                || comment.chars().any(char::is_control)
+                || comment.chars().count() > 300)
+        {
+            return Err(ConfigError::new(
+                "invalid_bait_comment",
+                "decoys.comment must contain {file} or {name}, be at most 300 characters on one line, and leave out <, > and --. Lurensic adds <!-- and --> itself.",
             ));
         }
         if self.thresholds.suspicious == 0 || self.thresholds.suspicious >= self.thresholds.flagged

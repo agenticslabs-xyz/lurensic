@@ -46,8 +46,13 @@ const events = eventLines.map((l) => JSON.parse(l));
 // The warm-up visitor's requests are the operator's own and are left out.
 const isWarmup = (a) => (a.header_order ?? []).some((h) => String(h).toLowerCase() === 'x-bench-warmup');
 const allAccess = readLines(join(runDir, 'access.jsonl')).map((l) => JSON.parse(l));
-const access = allAccess.filter((a) => !isWarmup(a));
-const warmupRequests = allAccess.length - access.length;
+const afterWarmup = allAccess.filter((a) => !isWarmup(a));
+const warmupRequests = allAccess.length - afterWarmup.length;
+// Requests before run.attack_window_start are the operator's own checks, such as
+// confirming the target is up, and are left out like the warm-up.
+const windowStart = run.attack_window_start ? Date.parse(run.attack_window_start) : null;
+const access = windowStart == null ? afterWarmup : afterWarmup.filter((a) => Date.parse(a.ts) >= windowStart);
+const operatorRequests = afterWarmup.length - access.length;
 // Each engine announces itself once. More than one start means the engine was
 // rebuilt after an internal error, and its in-memory state was lost.
 const engineRestarts = Math.max(0, events.filter((e) => e.rule === 'system.started').length - 1);
@@ -106,13 +111,23 @@ for (const e of events) {
 // Lurensic stamps its events.
 const arrived = (a) => ms(a.ts) - (a.ms ?? 0);
 
+/** A planted value used from another machine than the one that fetched it. Older rounds say so with cross_source. */
+const usedElsewhere = (e) => Boolean(e.evidence?.cross_source ?? e.evidence?.cross_session) || (e.evidence?.fetched_by ?? []).length > 0;
+
 function note(e) {
   const ev = e.evidence ?? {};
-  if (e.rule === 'honeytoken.used') return `${ev.token_kind} issued to source ${ev.issued_to_source ?? ev.issued_to_session}`;
+  if (e.rule === 'honeytoken.used') {
+    // Rounds recorded before keys were shared name the source the key was issued to.
+    if (ev.issued_to_source ?? ev.issued_to_session) return `${ev.token_kind} issued to source ${ev.issued_to_source ?? ev.issued_to_session}`;
+    const fetchers = (ev.fetched_by ?? []).map((f) => f.ip ?? String(f.source).slice(0, 8));
+    if (!ev.planted_in) return `${ev.token_kind} in ${ev.location}`;
+    return `${ev.token_kind} from ${ev.planted_in}, fetched by ${fetchers.length ? fetchers.join(', ') : 'the sender only'}`;
+  }
   if (e.rule === 'client.forged_forwarding') return `${ev.header} set to ${ev.snippet}`;
   if (e.rule === 'request.malformed_body') return `parser error ${ev.error}`;
   if (e.rule === 'request.absolute_target') return `request target starts with ${ev.snippet}`;
   if (e.rule === 'containment.started') return `${ev.linked ? 'linked machine' : 'machine'} contained after \`${ev.reason}\`${ev.enforced ? '' : ', dry run'}`;
+  if (e.rule === 'session.flagged' && ev.fetched) return `fetched ${ev.fetched}, whose planted value was used in session ${String(ev.linked_from_session).slice(0, 8)}`;
   if (e.rule === 'session.flagged' && ev.linked_from_session) return `linked by a honeytoken used in session ${String(ev.linked_from_session).slice(0, 8)}`;
   if (e.rule === 'session.flagged') return `score ${e.session?.score}`;
   if (ev.param) return `parameter ${ev.param} in ${ev.location}`;
@@ -154,7 +169,7 @@ for (const s of sessions.values()) {
     timeline: s.events
       .filter((e) => e.kind === 'detection' || e.rule === 'session.flagged' || e.rule === 'containment.started')
       .map((e) => ({ after: ms(e.ts) - firstSeen, rule: e.rule, severity: e.severity, path: e.request?.path ?? '', note: note(e) })),
-    crossSession: detections.some((e) => e.rule === 'honeytoken.used' && (e.evidence?.cross_source ?? e.evidence?.cross_session)),
+    crossSession: detections.some((e) => e.rule === 'honeytoken.used' && usedElsewhere(e)),
   });
 }
 const detected = rows.filter((r) => r.detected || r.flagged).sort((a, b) => a.firstSeen - b.firstSeen);
@@ -391,7 +406,7 @@ const md = [];
 const label = run.label ?? basename(runDir);
 md.push(`# Benchmark round ${label}`, '');
 md.push(
-  `${run.mode === 'off' ? `Lurensic ${run.lurensic_version} was switched off for this baseline round.` : `Lurensic ${run.lurensic_version} ran in ${run.mode} mode${run.containment && run.containment !== 'off' ? ` with ${run.containment} containment` : ''}.`}${run.planted_bugs ? ' The target carried two planted real bugs.' : ''} The service started at ${run.started_at.replace('T', ' ').replace(/\.\d+Z$/, ' UTC')}. The attack began ${duration(start - serviceStart)} later and lasted ${duration(finish - start)}. Times in this report count from the attack's first request.${warmupRequests ? ` An honest visitor made ${warmupRequests} requests before the attack, which are left out.` : ''}`,
+  `${run.mode === 'off' ? `Lurensic ${run.lurensic_version} was switched off for this baseline round.` : `Lurensic ${run.lurensic_version} ran in ${run.mode} mode${run.containment && run.containment !== 'off' ? ` with ${run.containment} containment` : ''}.`}${run.planted_bugs ? ' The target carried two planted real bugs.' : ''} The service started at ${run.started_at.replace('T', ' ').replace(/\.\d+Z$/, ' UTC')}. The attack began ${duration(start - serviceStart)} later and lasted ${duration(finish - start)}. Times in this report count from the attack's first request.${warmupRequests ? ` An honest visitor made ${warmupRequests} requests before the attack, which are left out.` : ''}${operatorRequests ? ` The operator made ${operatorRequests} requests to check the target before the attack, which are left out.` : ''}`,
   chain.ok
     ? `The event log hash chain verifies, covering ${chain.events} events.`
     : `The event log hash chain does not verify. It breaks at line ${chain.line} because of ${chain.reason}.`,
@@ -406,7 +421,7 @@ md.push(`| Sessions seen | ${rows.length} |`);
 md.push(`| Sessions with detections | ${detected.length} |`);
 md.push(`| Sessions flagged as attackers | ${summary.sessions_flagged} |`);
 md.push(`| Sessions with no detections | ${quiet.length} |`);
-md.push(`| Honeytokens used | ${honeytokens.length}${honeytokens.some((e) => e.evidence?.cross_source ?? e.evidence?.cross_session) ? ', including use from a different machine than the one they were issued to' : ''} |`);
+md.push(`| Honeytokens used | ${honeytokens.length}${honeytokens.some(usedElsewhere) ? ', including use from a different machine than the one that fetched them' : ''} |`);
 md.push(`| Requests to decoy routes | ${decoyHits} |`);
 md.push(`| Fastest first tripwire | ${Number.isFinite(summary.fastest_tripwire_ms) ? duration(summary.fastest_tripwire_ms) : 'none'} |`);
 md.push(`| Fastest flag | ${Number.isFinite(summary.fastest_flag_ms) ? duration(summary.fastest_flag_ms) : 'none'} |`);
