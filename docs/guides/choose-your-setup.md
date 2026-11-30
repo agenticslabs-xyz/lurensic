@@ -35,10 +35,12 @@ Start in observe mode, which never changes a response, and switch to protect mod
 | Variable | What it does |
 |---|---|
 | `LURENSIC_SECRET` | Required in production. A random value you generate once with `npx @agenticslabs/lurensic secret`. Every decoy is derived from it, so all copies of your app must share it. It is not an account or an API key. |
+| `LURENSIC_SECRET_PREVIOUS` | The secret you used before your last rotation. Optional. Lurensic only uses it to recognise what that secret planted, such as honeytokens, canaries, sealed values, decoy routes and decoy fields, and never makes anything new with it. Remove it once you no longer expect the old bait back, for example after a month |
 | `LURENSIC_MODE` | `observe` (the default) or `protect` |
 | `LURENSIC_SITE` | Your site's public host name, such as `shop.example.com`, which decoys name. Optional. Lurensic otherwise keeps the first real host name it sees. Set it when several copies of the app run |
 | `LURENSIC_PROXY` | What sits in front of the app, as a preset. `cloudflare` when Cloudflare connects to the app directly, `render` on Render (used by itself there), or `none`. Other setups use the `clientAddress` option, see [Behind a proxy or CDN](behind-a-proxy.md) |
 | `LURENSIC_DECOYS` | The optional decoys, as a list of `json`, `forms` and `spec`, or `all`. Off by default. Run the doctor before turning them on |
+| `LURENSIC_COMMENT` | Your own wording for the bait comment in protect mode, such as `TODO remove before launch, {route} still takes {name} from {file}`. The comment holds no key and points to the fake `.env`, which does. `{file}` becomes `.env` and `{name}` the key's name in it, and one of them is required. `{route}` and `{param}` are optional. Leave out `<`, `>` and `--`, at most 300 characters. Optional. Without it Lurensic picks a built-in wording, and those are public |
 | `LURENSIC_CONTAINMENT` | `on` (the shadow), `block` (a `403`), or unset for off |
 | `LURENSIC_DISABLED` | `1` switches Lurensic off completely |
 

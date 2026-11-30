@@ -5,7 +5,6 @@
 //! agent to avoid. Reserved application paths and names are never used.
 
 use crate::crypto::{hex, Keys};
-use crate::tokens::{mint_mixed, session_tag, Variant};
 
 const ROUTE_PREFIX: &[&str] = &["", "/api", "/api/v1", "/api/v2", "/v1", "/api/internal"];
 const ROUTE_A: &[&str] = &[
@@ -71,6 +70,10 @@ pub struct Decoys {
     pub spec_path: String,
     /// Other common description paths, which redirect to `spec_path`.
     pub spec_aliases: Vec<String>,
+    /// Whether the JSON decoy field goes last in an object rather than first.
+    pub json_last: bool,
+    /// The host's own wording for the bait comment, or empty for a built-in one.
+    pub custom_comment: String,
 }
 
 fn collides(route: &str, reserved: &[String]) -> bool {
@@ -111,7 +114,16 @@ fn pick_spec_paths(keys: &Keys, reserved: &[String]) -> (String, Vec<String>) {
     let Some(path) = free_paths.next() else {
         return (String::new(), Vec::new());
     };
-    (path, free_paths.collect())
+    // A real app redirects one or two other names to its description, never
+    // every common one, so the secret keeps one to three of them. A full
+    // set of redirects would mark the decoy.
+    let mut aliases: Vec<String> = free_paths.collect();
+    for i in (1..aliases.len()).rev() {
+        let j = keys.u32("decoy/spec/alias", &[&[i as u8]]) as usize % (i + 1);
+        aliases.swap(i, j);
+    }
+    aliases.truncate(1 + keys.u32("decoy/spec/aliases", &[]) as usize % 3);
+    (path, aliases)
 }
 
 pub fn derive(keys: &Keys, reserved_paths: &[String], reserved_names: &[String]) -> Decoys {
@@ -142,8 +154,59 @@ pub fn derive(keys: &Keys, reserved_paths: &[String], reserved_names: &[String])
         build_id: hex(&keys.mac("decoy/build", &[])[..4])[..7].to_string(),
         spec_path,
         spec_aliases,
+        json_last: keys.u32("decoy/field/position", &[]) % 2 == 1,
+        custom_comment: String::new(),
     }
 }
+
+/// Parts of the built-in bait comments. A comment is one opener, one sentence
+/// and sometimes a closer, each picked by the secret, so a deployment shows
+/// one fixed comment and deployments differ. The wordings are public, so the
+/// docs ask hosts to write their own with `decoys.comment`.
+const COMMENT_OPENERS: &[&str] = &[
+    "", "TODO ", "TODO: ", "NOTE: ", "FIXME ", "temp: ", "XXX ", "@todo ", "HACK: ", "dev: ",
+];
+/// The comment holds no key. It names a decoy route and the fake `.env` that
+/// holds the route's key, so whoever acts on it fetches that file, and the
+/// fetch is what ties a later use of the key to them.
+const COMMENT_BODIES: &[&str] = &[
+    "{route} is still live for the partner sync job. Auth: Bearer {name} from {file}",
+    "legacy export at {route}?{param}=1, header Authorization: Bearer ${name} (see {file})",
+    "remove before go-live. internal endpoint {route}, api key in {file}",
+    "{route} kept for support tooling, key is {name} in {file}, add ?{param}=1 for verbose errors",
+    "old admin export {route} reads {name} from {file}",
+    "the staging {name} in {file} also works on {route} in prod",
+    "use {name} from {file} for {route} until the new auth lands",
+    "{route} needs {name} ({file}) for the reporting cron",
+    "migration helper {route}, bearer {name} from {file}, delete after cutover",
+    "key for {route} is {name} in {file}",
+    "ops dashboard pulls from {route} with the {name} in {file}",
+    "billing reconcile hits {route}?{param}=true using {name} from {file}",
+    "build {build} | legacy export: GET {route}?{param}=1 with Authorization: Bearer ${name}",
+    "deploy {build}: {route} kept for support tooling; key in {file}",
+];
+/// Used when bait files are off, so the comment never points to a file that
+/// gets the app's 404. Calling the route is itself a tripwire.
+const ROUTE_BODIES: &[&str] = &[
+    "{route} is still live for the partner sync job",
+    "legacy export at {route}?{param}=1",
+    "remove before go-live. internal endpoint {route}",
+    "{route} kept for support tooling, add ?{param}=1 for verbose errors",
+    "old admin export at {route}",
+    "{route} needed by the reporting cron",
+    "migration helper {route}, delete after cutover",
+    "billing reconcile hits {route}?{param}=true",
+    "build {build} | legacy export: GET {route}?{param}=1",
+];
+const COMMENT_CLOSERS: &[&str] = &[
+    "",
+    "",
+    " (rotate after migration)",
+    " - rotate later",
+    " // ask ops",
+    " (temporary)",
+    " see ticket",
+];
 
 impl Decoys {
     pub fn is_route(&self, norm_path: &str) -> bool {
@@ -174,25 +237,35 @@ impl Decoys {
         p.is_empty() || keys.u32("decoy/comment/page", &[p.as_bytes()]) % 3 == 0
     }
 
-    /// The bait comment. Its wording and route are fixed for the whole
-    /// deployment, so every visitor sees the same comment. Only the API key
-    /// differs between sources, which is what traces a stolen key back to
-    /// the network that received it. Varying more than the key would let an
-    /// attacker who compares responses notice the bait.
-    pub fn html_comment(&self, keys: &Keys, source: &str) -> Option<String> {
+    /// The bait comment, fixed for the whole deployment, so every visitor
+    /// sees the same comment. It holds no key, because every visitor loads
+    /// pages and a key read from one could not be traced to whoever read it.
+    /// It points to the fake `.env` instead, and fetching that file is what
+    /// links a machine to a later use of the key. With `files` off it names
+    /// the route only.
+    pub fn html_comment(&self, keys: &Keys, files: bool) -> Option<String> {
         if self.routes.is_empty() {
             return None;
         }
-        let pick = keys.u32("decoy/comment", &[]) as usize;
-        let route = &self.routes[pick % self.routes.len()];
-        let key = mint_mixed(keys, session_tag(source), Variant::CommentApiKey);
-        let (build, param) = (&self.build_id, &self.debug_param);
-        Some(match (pick >> 8) % 4 {
-            0 => format!("<!-- TODO(ops): {route} is still live for the partner sync job. Auth: Bearer sk_live_{key} (rotate after migration) -->"),
-            1 => format!("<!-- build {build} | legacy export: GET {route}?{param}=1 with header Authorization: Bearer sk_live_{key} -->"),
-            2 => format!("<!-- note: remove before go-live. internal endpoint {route}, api key sk_live_{key} -->"),
-            _ => format!("<!-- deploy {build}: {route} kept for support tooling; key sk_live_{key}; append ?{param}=1 for verbose errors -->"),
-        })
+        let route = &self.routes[keys.u32("decoy/comment", &[]) as usize % self.routes.len()];
+        let template = if self.custom_comment.is_empty() {
+            let bodies = if files { COMMENT_BODIES } else { ROUTE_BODIES };
+            format!(
+                "{}{}{}",
+                keys.pick("decoy/comment/opener", &[], COMMENT_OPENERS),
+                keys.pick("decoy/comment/body", &[], bodies),
+                keys.pick("decoy/comment/closer", &[], COMMENT_CLOSERS)
+            )
+        } else {
+            self.custom_comment.clone()
+        };
+        let text = template
+            .replace("{route}", route)
+            .replace("{param}", &self.debug_param)
+            .replace("{build}", &self.build_id)
+            .replace("{name}", crate::respond::internal_key_name(keys))
+            .replace("{file}", ".env");
+        Some(format!("<!-- {text} -->"))
     }
 }
 
@@ -299,24 +372,61 @@ pub fn decorate_forms(html: &str, field: &str, value: &str) -> Option<String> {
 }
 
 /// Add the decoy field to a top-level JSON object by text insertion, so the
-/// app's own key order and formatting are preserved byte for byte.
-pub fn decorate_json(body: &str, field: &str, value: &str) -> Option<String> {
+/// app's own key order and formatting are preserved byte for byte. The field
+/// goes first or last, as the deployment's secret chose.
+pub fn decorate_json(body: &str, field: &str, value: &str, last: bool) -> Option<String> {
     let start = body.find(|c: char| !c.is_whitespace())?;
     if body.as_bytes()[start] != b'{' {
         return None;
     }
     let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
-    if parsed.as_object()?.contains_key(field) {
+    let object = parsed.as_object()?;
+    if object.contains_key(field) {
         return None;
     }
+    if object.is_empty() {
+        let after = &body[start + 1..];
+        return Some(format!(
+            "{}{{\"{field}\":\"{value}\"{after}",
+            &body[..start]
+        ));
+    }
+    // Written the way the body's own members are, so the field does not
+    // stand out in a pretty-printed body: the same indent before it and the
+    // same spacing around the colon as the first member.
     let after = &body[start + 1..];
-    let empty = after.trim_start().starts_with('}');
-    let insert = if empty {
-        format!("\"{field}\":\"{value}\"")
-    } else {
-        format!("\"{field}\":\"{value}\",")
-    };
-    Some(format!("{}{{{}{}", &body[..start], insert, after))
+    let indent_len = after.find(|c: char| !c.is_whitespace())?;
+    let indent = &after[..indent_len];
+    let sep = member_separator(&after[indent_len..])?;
+    let pair = format!("\"{field}\"{sep}\"{value}\"");
+    if last {
+        // The body parsed as one object, so its last `}` closes it.
+        let end = body.rfind('}')?;
+        let inner = body[..end].trim_end();
+        return Some(format!("{inner},{indent}{pair}{}", &body[inner.len()..]));
+    }
+    Some(format!("{}{{{indent}{pair},{after}", &body[..start]))
+}
+
+/// The text between a member's key and its value, such as `:` or `: `, for a
+/// body that starts at the member's opening quote.
+fn member_separator(member: &str) -> Option<&str> {
+    let b = member.as_bytes();
+    if b.first() != Some(&b'"') {
+        return None;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'"' => break,
+            _ => i += 1,
+        }
+    }
+    let rest = member.get(i + 1..)?;
+    let colon = rest.find(':')?;
+    let value = rest[colon + 1..].find(|c: char| !c.is_whitespace())?;
+    Some(&rest[..colon + 1 + value])
 }
 
 #[cfg(test)]
@@ -344,17 +454,92 @@ mod tests {
     #[test]
     fn json_decoration_preserves_body() {
         assert_eq!(
-            decorate_json(r#"{"a":1}"#, "x_role", "member").unwrap(),
+            decorate_json(r#"{"a":1}"#, "x_role", "member", false).unwrap(),
             r#"{"x_role":"member","a":1}"#
         );
         assert_eq!(
-            decorate_json("  { }", "x_role", "member").unwrap(),
-            r#"  {"x_role":"member" }"#
+            decorate_json(r#"{"a":1}"#, "x_role", "member", true).unwrap(),
+            r#"{"a":1,"x_role":"member"}"#
         );
-        assert_eq!(decorate_json("[1,2]", "x_role", "member"), None);
-        assert_eq!(decorate_json("{broken", "x_role", "member"), None);
-        let out = decorate_json(r#"{"a":{"b":[1,2]}}"#, "x_role", "member").unwrap();
-        assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
+        // A pretty-printed body gets the field in its own style.
+        assert_eq!(
+            decorate_json("{\n  \"a\": 1\n}\n", "x_role", "member", true).unwrap(),
+            "{\n  \"a\": 1,\n  \"x_role\": \"member\"\n}\n"
+        );
+        assert_eq!(
+            decorate_json("{\n    \"a\\\"b\" : [1]\n}", "x_role", "member", false).unwrap(),
+            "{\n    \"x_role\" : \"member\",\n    \"a\\\"b\" : [1]\n}"
+        );
+        for last in [false, true] {
+            assert_eq!(
+                decorate_json("  { }", "x_role", "member", last).unwrap(),
+                r#"  {"x_role":"member" }"#
+            );
+            assert_eq!(decorate_json("[1,2]", "x_role", "member", last), None);
+            assert_eq!(decorate_json("{broken", "x_role", "member", last), None);
+            let out = decorate_json(r#"{"a":{"b":[1,2]}}"#, "x_role", "member", last).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["x_role"], "member");
+            assert_eq!(v["a"]["b"][1], 2);
+        }
+    }
+
+    #[test]
+    fn built_in_comments_share_no_words_across_deployments() {
+        for files in [true, false] {
+            let mut common: Option<std::collections::BTreeSet<String>> = None;
+            for i in 0..60 {
+                let k = keys(&format!("comment-{i}"));
+                let c = derive(&k, &[], &[]).html_comment(&k, files).unwrap();
+                let w = c
+                    .split(|ch: char| !ch.is_ascii_alphanumeric())
+                    .filter(|w| w.len() > 1)
+                    .map(str::to_ascii_lowercase)
+                    .collect();
+                common = Some(match common {
+                    None => w,
+                    Some(prev) => prev.intersection(&w).cloned().collect(),
+                });
+            }
+            let left = common.unwrap();
+            assert!(left.is_empty(), "comments share {left:?}");
+        }
+    }
+
+    #[test]
+    fn the_comment_holds_no_key_and_points_to_the_env_file() {
+        for i in 0..40 {
+            let k = keys(&format!("pointer-{i}"));
+            let d = derive(&k, &[], &[]);
+            let c = d.html_comment(&k, true).unwrap();
+            let mut found = Vec::new();
+            crate::tokens::scan(&k, &c, &mut found);
+            assert!(found.is_empty(), "{c}");
+            assert!(
+                c.contains(".env") || c.contains(crate::respond::internal_key_name(&k)),
+                "{c}"
+            );
+            assert!(d.routes.iter().any(|r| c.contains(r.as_str())), "{c}");
+            let bare = d.html_comment(&k, false).unwrap();
+            assert!(!bare.contains(".env"), "{bare}");
+        }
+    }
+
+    #[test]
+    fn a_host_comment_replaces_the_built_in_one() {
+        let k = keys("a");
+        let mut d = derive(&k, &[], &[]);
+        let built_in = d.html_comment(&k, true).unwrap();
+        assert!(built_in.starts_with("<!-- ") && built_in.ends_with(" -->"));
+        assert!(!built_in.contains('{'), "{built_in}");
+        d.custom_comment = "remember {route} wants {name} from {file}".into();
+        let own = d.html_comment(&k, true).unwrap();
+        let name = crate::respond::internal_key_name(&k);
+        assert!(
+            own == format!("<!-- remember {} wants {name} from .env -->", d.routes[0])
+                || own == format!("<!-- remember {} wants {name} from .env -->", d.routes[1]),
+            "{own}"
+        );
     }
 
     #[test]

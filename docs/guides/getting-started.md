@@ -40,7 +40,8 @@ app.get('/', (req, res) => res.send('...'));
 ```
 
 **Order matters.** Lurensic must come after the body parsers, so it can read request bodies, and before your routes and
-static file middleware, so it sees every request first. `lurensic()` returns the middleware and an error handler as a
+static file middleware, so it sees every request first. Mount compression, such as `compression()`, before Lurensic,
+so Lurensic's own answers are compressed like the app's. `lurensic()` returns the middleware and an error handler as a
 pair, so requests that a body parser rejects are inspected too.
 
 In observe mode Lurensic never changes a response. It writes events as JSON lines to stdout. Run the doctor.

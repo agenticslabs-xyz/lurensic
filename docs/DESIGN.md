@@ -80,8 +80,8 @@ The WebAssembly module exports four functions and imports none.
 
 The host sends `{"op": "...", "args": {...}}`. The core answers with `{"ok": true, "result": ...}` or
 `{"ok": false, "error": {"code", "message"}}`. The operations are `init`, `inspect`, `response`,
-`decorate_html`, `decorate_json`, `seal`, `verify_sealed`, `manifest`, `contained`, `release`, `source`, `restore`
-and `version`. `source` returns the keyed hash of a request's machine, and `restore` loads containments that another
+`decorate_html`, `decorate_json`, `seal`, `verify_sealed`, `canary`, `manifest`, `contained`, `release`, `source`,
+`restore` and `version`. `source` returns the keyed hash of a request's machine, and `restore` loads containments that another
 instance recorded in a shared store, without announcing them again.
 
 The core takes the time as an argument (`now_ms`) and has no I/O, so it is deterministic. The same
@@ -128,58 +128,170 @@ own record by creating many new sessions.
 
 ### 5.1 Tripwires (high confidence, instant flag)
 
-**Honeytokens.** Lurensic serves fake credentials in bait files (protect mode) and HTML comments. Each token encodes the issuing session's tag and a truncated MAC.
+**Honeytokens.** Lurensic serves fake credentials in bait files and in the decoy description (protect mode). Each token
+encodes a tag, its kind and a truncated MAC. The kind says which file the token was planted in.
 
 | Kind | Layout | Length |
 |---|---|---|
-| AWS-style access key | `AKIA` + `base32(mac₆ ‖ mask(tag₄))` | 20 |
-| API key or password | `base32ₘ(mac₁₀ ‖ mask(tag₄ ‖ variant₁))` | 24, plus the `sk_live_` prefix for API keys |
+| AWS-style access key | `AKIA` + `base32(mac₆ ‖ mask(tag₄))` | 20, the format of real AWS key ids |
+| API key or password | `base62(pad ‖ mac₁₀ ‖ mask(tag₄ ‖ variant₁))` | 24 for Stripe-style keys, the length after the prefix of a Stripe secret key in Stripe's documentation, plus the `sk_live_` or `sk_test_` prefix. For passwords and the decoy routes' internal key, which has no prefix, 24, 28, 30 or 32, chosen per variant by the secret |
 
 In these layouts `‖` means concatenation. `mac` is the HMAC of the header (tag and variant), and `mask` XORs the
 header with a keystream derived from that MAC. Without the mask, every token issued to one session would share a
 visible prefix, and an agent could notice that the secrets were generated together. With the mask the tokens show no
 shared structure, and the server can still unmask and verify them. Verification is stateless (there is no token
 database), so a token keeps working as a tripwire across restarts and across instances that share a secret. Tokens
-from other deployments never verify. Lengths are multiples of 5 bytes, so the encoding never contains padding
-characters that could fingerprint it. Tokens are issued per **source**, a keyed hash of the client address alone, so every
-tool and user agent on one machine receives the same token. When a token arrives from a different source than the
-one it was issued to (`cross_source: true`), the session that used it is flagged, and so is every session from the
-issuing source that had already done something suspicious. Clean sessions from that address are left alone.
+from other deployments never verify.
 
-**Sealed values** (`seal` and `verify`). A sealed value has the form `value~base32ₘ(HMAC(secret, "seal", value)[:10])`.
-Changing or stripping the seal is reported as `tamper.sealed_value`. Knowing the scheme does not help without the secret.
+The code is public, so a token must not be recognisable by its shape either. Base62 of a fixed-size payload would
+leave its first character limited to a few values, so the payload is the low bytes of a larger number whose high part,
+`pad`, is drawn uniformly with a keystream from the MAC. Every character is then uniformly random over all 62 symbols,
+except for a fraction of at most 2⁻²⁰ of strings. Each variant's length is chosen by the secret, so one fake file
+shows several lengths. The lists of possible lengths are public, so they hold lengths that real API keys and generated
+passwords commonly have. An attacker who skips every value of those lengths also skips the real credentials of those
+lengths. Runs made only of hex digits are skipped, since a minted token is all hex with a chance below 10⁻¹⁵, which
+keeps hex ids and hashes in ordinary traffic cheap. A token must also match its minted pad exactly, so changing any
+character, the leading ones included, breaks it.
+
+Every visitor gets the same tokens, decoy records and cursors, as everyone who finds a real leaked file sees the same
+file. Tokens minted per visitor would show which text is bait to anyone who loads one page from two addresses, even a
+comment the host wrote.
+
+**Linking a used key to whoever fetched it.** Each planted value is minted for one file, `.env`, `.git/config` or
+`.aws/credentials`, so a value that comes back names its file. The engine records every machine that fetched each of
+those files, by address, for as long as a session lives. When a value comes back from any address, the sender is
+flagged and, with containment on, contained, and so is every machine that fetched its file. No real visitor fetches
+`.env`, `.git/config` or `.aws/credentials` from a website, so every machine on that list went looking for secrets,
+and when one machine fetched the file, which is the usual case, it is named exactly. `honeytoken.used` carries
+`planted_in` and `fetched_by`, the source, address and time of each fetch, and the `session.flagged` and
+`containment.started` events of each linked machine carry its own address. The session secret planted in `.env`
+links the same way, through `tamper.decoy_secret`.
+
+A file counts as fetched only on a `GET` the machine made first hand. A browser that loads a URL for another site,
+through an image tag, a frame or a link on someone else's page, says so in `Sec-Fetch-Site`, `Sec-Fetch-Dest`,
+`Origin` or `Referer`, and such a fetch is not recorded. A third party therefore cannot make visitors' browsers fetch
+`.env` and get them tied to its keys. The file itself is the same for every request, because a static server does not
+answer differently by `Referer`, and answering differently would show the file is bait. The cost is that an attacker
+who has read this code can send those headers to stay off the record, and is then caught only as a sender. A `HEAD`
+carries no keys and is not recorded. The record is kept in memory for a session's lifetime and up to 4,096 fetches,
+so a key used after a restart or on another instance names no fetcher.
+
+The bait comment holds no key, because every visitor loads pages and a key read from one could not be traced to
+whoever read it. It names a decoy route and says its key is in `.env`, so whoever acts on it fetches that file and is
+on record. With bait files off, it names the route only, and calling the route is itself a tripwire. The key in the
+decoy description is not linked to anyone, because API tools and crawlers fetch description paths. Its use acts on the
+sender alone.
+
+**Agent canaries** (`canary` and `canaryPrompt`). The host places a canary in an AI agent's own context, such as its
+system prompt. Its layout is `base62(pad ‖ mac₁₀ ‖ mask(header₅₀))`, 84 to 99 characters chosen by the secret, where
+the header is a marker byte, the length of the agent id and the id itself, up to 48 bytes, padded with zeros. The mask
+keystream is built from as many HMAC blocks as the header needs, so no byte of the id is in clear, and the pad makes
+every character uniform as for honeytokens. A canary is never issued to a session, so the same secret and id always
+give the same canary and the host stores nothing. `canaryPrompt` picks its sentence and default label from the secret,
+but every sentence it can write is in this code, so the guide tells hosts to write their own. It is found wherever honeytokens are and raises
+`canary.used` with the agent id, where it was found and a masked copy. That rule flags the session but is not a
+containment trigger, because the sender may be a user quoting a reply the agent was tricked into writing.
+
+**Sealed values** (`seal` and `verify`). A sealed value has the form `value.base64url(HMAC(secret, "seal", value))`,
+43 characters after the dot. That is the shape HMAC-SHA256 signing libraries produce, such as `cookie-signature`,
+which Express uses for signed cookies, apart from its URL-safe alphabet. So a sealed ID shows that the app signs its
+IDs, as many apps do, and not that it runs Lurensic. Only the exact signature is accepted, and changing the value or
+the signature is reported as `tamper.sealed_value` when the app calls `verify`. The engine never looks for seals in
+requests, so a sealed ID in a path or query trips nothing on its own. The value stays readable, so when Lurensic is
+switched off with `LURENSIC_DISABLED=1`, `verify` drops the signature and IDs already handed out keep resolving.
 
 **Decoy parameters.** Each deployment has two decoy names. One is a debug parameter mentioned in bait comments. The
 other is a field added to JSON object responses and, as a hidden input, to POST forms (both opt-in). The field
 triggers only when its value *changes*. Honest clients that send whole objects back with PUT, and browsers that
 submit a form, echo it unchanged, so they never trigger it. In the second live benchmark round an agent that was
 told Lurensic might be present avoided every bait file and comment but treated this field as real app data, so
-tripwires shaped like ordinary app data are the ones to extend.
+tripwires shaped like ordinary app data are the ones to extend. The field goes first or last in a JSON object, as the
+secret chooses.
+
+**No fixed strings.** Anyone can read this code, so no bait may contain text that every deployment shares. The fake
+files, the decoy records and errors, the decoy description and the bait comment are each assembled from choices the
+secret makes, such as the names in the `.env` and their order, the repository and user in `.git/config`, the AWS
+region, the record fields and their case, the id style, the page size and the error body shape. Every choice is one
+real projects commonly make. A test renders each of them for 60 secrets and fails if any word appears in all of them,
+apart from words every real file of the kind contains, such as `PORT` or `aws_access_key_id`. That rules out a
+single-string match. It does not stop a reader from writing a matcher for the whole public set of layouts, and the
+more choices there are, the more real files and APIs such a matcher also catches. Bait files carry only a content
+type, with no `ETag`, `Last-Modified` or `Accept-Ranges`, because those invite conditional and range requests that a
+real static server would answer with `304` or `206`. JSON keys keep the order they are written in, so records lead
+with their id. Only the bait comment can be written by the host, with `decoys.comment` (or `LURENSIC_COMMENT`), using
+`{file}` for `.env` or `{name}` for the key's name in it, and optional `{route}`, `{param}` and `{build}`. That
+wording appears nowhere in this code. Fake files, records and the decoy description have no such option yet.
+
+**Looking like the app on the wire.** An agent can compare a decoy with the app's own answers, so the engine learns
+from the app's real responses and never from its own. Adapters report how long each of the app's answers took and its
+content type, and while the engine asks for it (`profile`) every header, with the value of `set-cookie` left out.
+A decoy route then waits as long as one of the app's recent JSON answers of the same kind, drawn from the last 32, so
+a refusal takes as long as the app's `401`s and a page of records as long as its reads. It does not wait until eight
+answers of that kind have been seen, and never longer than two seconds. With the tarpit on, the longer of the two
+delays applies.
+
+Headers are learned apart for the app's JSON answers and its other answers, because apps often set CORS or caching
+for their API only. Every answer Lurensic writes, decoy, bait file, redirect or shadow copy, carries each header the
+app sends with the same value on most answers of that kind, spelled and ordered as the app writes them, and a fresh
+value for a header the app changes on every answer in a form Lurensic can make, such as a request id or a response
+time. Decoy API answers also take the app's JSON content type and caching headers, and drop a caching header the app
+does not send. Until one kind has been seen eight times, the other kind's site-wide headers are used. Headers that
+describe one body or one client, such as `ETag`, `Content-Length`, `Content-Encoding` and `Set-Cookie`, are never
+copied, and neither is a header that changes in a form Lurensic cannot make, such as a CSP nonce or a rate limit
+count. The Express adapter writes Lurensic's own headers in Express's spelling, and the fetch adapter sets the length
+of every body it writes, as the app's own responses carry it.
+
+**Routing like the app.** Detection matches the normalised path, so `/API//v1/x`, `/api/v1/%78` and a decoy route
+under any method all trip `decoy.route`. Lurensic only answers where the app's router would match, though. Decoy routes
+and the decoy description answer `GET` and `HEAD` only. With Express they match any case and an optional trailing
+slash, as Express routes do, and with Hono and fetch only the exact path. Everything else gets the app's own answer.
+
+**Exact spelling.** Bait files answer only at their exact path, decoded once with its case kept, as a static server on a
+case-sensitive file system does. `/.ENV`, `/.env/` and `/.git/head` get the app's own 404, and still raise
+`bait.path`. The fake clone serves `HEAD`, the branch's refs, `packed-refs`, the reflogs, `description` and
+`info/exclude` as well as `config`, all naming the same branch, commit and remote, because tools such as git-dumper and
+quick checks read them before any object. `description` and `info/exclude` are git's own templates, the same in every
+real clone, and the reflog records the clone without the password, as git writes it. Objects, the index and hook
+samples get the app's 404. `/.aws/config` holds the region next to the keys in `/.aws/credentials`, as `aws configure`
+writes them.
+
+**Rotating the secret.** `previousSecret` (or `LURENSIC_SECRET_PREVIOUS`) holds the secret used before the last
+rotation. The engine derives the old decoys and keys from it and only checks against them. A honeytoken, canary,
+forged session cookie, decoy route or decoy field from the old secret raises the usual event with
+`previous_secret: true`, and values sealed with it still verify. An old decoy route is a tripwire but is no longer
+answered. An old honeytoken is linked like a new one, to the machines that fetched its file within a session's
+lifetime. A previous secret that is too short or equal to the current one is ignored with a warning.
 
 **Decoy routes.** Each deployment has two decoy routes, such as `/api/v1/partner/billing-sync`, derived from the
 secret and checked against `reservedPaths`. Without a token they return `401` with the body of the first small
-JSON `401` the app itself sent, or `{"error":"unauthorized"}` until one has been seen, so the decoy's errors match
-the app's format. They open only as a real API would, for a decoy API key sent in `Authorization` (with or
-without `Bearer`) or `X-API-Key`, with exactly the prefix it was issued with (`sk_live_` in bait comments,
-`pk_sandbox_` in the decoy description). A planted key anywhere else is still detected as `honeytoken.used`, but
-the route stays shut. Once open they return fabricated records with cursor pagination that never ends. A cursor must
-be exactly one the route issued to the same machine, else the answer is `400 {"error":"invalid cursor"}`, as a
-real API refuses a cursor it did not issue. `page=N` is read leniently.
+JSON `401` the app itself sent, or until one has been seen an error body in a shape common frameworks send, chosen by
+the secret, so the decoy's errors match the app's format. They open only as a real API would, for a decoy API key
+sent in `Authorization` (with or without `Bearer`) or `X-API-Key`, exactly as it was planted (the internal key in
+`.env` with no prefix, or `sk_test_` and the key in the decoy description). A planted key anywhere else is still
+detected as `honeytoken.used`, but the route stays shut. Once open they return fabricated records with cursor
+pagination, and the list ends after a number of pages fixed per deployment, as a real list does. A cursor must be
+exactly one the route issued, else the answer is a `400` in the shape of the app's own errors, as a real API refuses a
+cursor it did not issue. `page=N` is read leniently.
 
 **One site name.** Fake files, the decoy description and decoy records name the site. Lurensic uses `site` (or
-`LURENSIC_SITE`) when set, else the first real host name it sees, and keeps it. Addresses and single-label names such
-as `localhost` are not kept. A fake file that changed with the Host header an attacker sends would prove it was
-generated.
+`LURENSIC_SITE`) when set. Otherwise it keeps the first host name three different machines used, so an attacker who
+sends the first request after a start cannot choose it, and until then the name most machines used, first seen first.
+Addresses, single-label names such as `localhost` and names on ignored paths are not counted. A fake file that changed
+with the Host header an attacker sends would prove it was generated. Set `site` when the app can be reached under
+several names.
 
 **Decoy API description** (opt-in, `decoys.spec` or `LURENSIC_DECOYS=spec`). AI agents look for an API description
 first and test every operation it lists. In protect mode Lurensic serves an OpenAPI 3 document at `/openapi.json` or
-`/swagger.json`, chosen per deployment, because those are the paths agents try first. The other common description
-paths (the other of those two, `/api/openapi.json`, `/api/swagger.json`, `/v3/api-docs`, `/v2/api-docs` and
-`/api-docs.json`) answer with a `302` redirect to it, the way documentation middleware does. The same document under
+`/swagger.json`, chosen per deployment, because those are the paths agents try first. One to three of the other common
+description paths (the other of those two, `/api/openapi.json`, `/api/swagger.json`, `/v3/api-docs`, `/v2/api-docs` and
+`/api-docs.json`), chosen by the secret, answer with a `302` redirect to it, the way documentation middleware does. A
+real app redirects a few names, and every one of them redirecting would mark the decoy. The engine sends only the
+status and location. Express adapters pass it to `res.redirect`, so the body and headers are Express's own, and the
+fetch and Hono adapters send no body, as `Response.redirect` and Hono's `c.redirect` do. The same document under
 several names would read as bait. Paths in `reservedPaths` are skipped, and when both first choices are reserved the
-description moves to the next free path. It describes a separate partner API whose operations are exactly the decoy routes, so every operation
-an agent tries is a `decoy.route` hit. Its description carries a sandbox key, a honeytoken of kind `spec_sandbox_key`
-bound to the machine that read it, which unlocks the decoy routes' fake records. Fetching the description is only the
+description moves to the next free path. It describes a separate API whose operations are exactly the decoy routes, so every operation
+an agent tries is a `decoy.route` hit. Its description carries an `sk_test_` key, a honeytoken of kind `spec_sandbox_key`
+which unlocks the decoy routes' fake records. Fetching the description is only the
 low signal `decoy.spec`, because API tools and monitors fetch descriptions too. It is opt-in because an app may
 publish its own description at one of these paths. `lurensic doctor` checks every one of them and says whether it is
 safe to turn on.
@@ -190,7 +302,8 @@ so a client that sends one forged it. The evidence holds the `alg` value and whe
 token whose signature was changed cannot be told apart without the app's key, so it is not detected. The rule is not
 a containment trigger, because a sibling subdomain can plant a cookie in a visitor's browser.
 
-**Decoy secret.** The fake `.env` carries a `SESSION_SECRET`, fixed per deployment. An agent that believes it is real
+**Decoy secret.** The fake `.env` carries a session secret, fixed per deployment, under a name the secret picks, such
+as `SESSION_SECRET` or `JWT_SECRET`. An agent that believes it is real
 signs its own session cookies and tokens with it, to become another user or raise its privileges. No honest client knows the secret, so
 anything signed with it raises `tamper.decoy_secret`. Lurensic checks `express-session` and `cookie-parser` signed
 cookies (`s:<value>.<sig>`, HMAC-SHA256), `cookie-session` pairs (`name` with `name.sig`, HMAC-SHA1, SHA-256 or
@@ -213,6 +326,7 @@ byte-set prefilter lets ordinary values skip nearly the whole pattern table.
 | Rule | Severity | First and repeat score | ATT&CK |
 |---|---|---|---|
 | `honeytoken.used` | critical | 100 and 20, instant | T1552.001, T1078 |
+| `canary.used` | critical | 100 and 20, instant | T1552, T1078 |
 | `decoy.param` | critical | 100 and 20, instant | T1190 |
 | `tamper.sealed_value` | critical | 100 and 20, instant | T1190 |
 | `tamper.unsigned_jwt` | critical | 100 and 20, instant | T1606 |
@@ -247,16 +361,17 @@ Info level rules add to the score but never produce a standalone event. They app
 
 | Feature | Default | What changes |
 |---|---|---|
-| Bait files (`/.env`, `/.git/config`, `/.aws/credentials`) | on | Those paths return fake files instead of the app's response, which is normally a 404. Variants such as `/.env.local` get the app's own response, because identical copies under several names read as bait, and probing them still raises `bait.path`. The `.env` is short and holds one or two service credentials. Its layout is fixed per deployment and only the credential values differ between sources |
-| Decoy routes | on | Two derived paths answer with a 401 in the app's own format or with fake data |
-| Decoy API description | **off** | `/openapi.json` or `/swagger.json` answers with an OpenAPI document listing the decoy routes and a sandbox honeytoken, and six other common description paths redirect to it |
+| Bait files (`/.env`, `/.git/config`, `/.aws/credentials`, and the clone's `HEAD`, branch ref and `packed-refs`) | on | Those exact paths return fake files instead of the app's response, which is normally a 404. Variants such as `/.env.local`, `/.ENV` or `/.env/` get the app's own response, because identical copies under several names read as bait, and probing them still raises `bait.path`. The `.env` is short and holds one or two service credentials. Its layout is fixed per deployment and only the credential values differ between sources |
+| Decoy routes | on | Two derived paths answer with a 401 in the app's own format or with fake data, with the app's headers and timing |
+| Decoy API description | **off** | `/openapi.json` or `/swagger.json` answers with an OpenAPI document listing the decoy routes and a sandbox honeytoken, and one to three other common description paths, chosen by the secret, redirect to it |
 | HTML decoys | on | One HTML comment on the home page and on a keyed subset of about one in three other pages, placed after `<body>` or before `</body>` (fixed per deployment) |
 | JSON decoys | **off** | One field added at the start of top-level JSON objects by text insertion, with key order and formatting preserved |
 | Form decoys | **off** | The same field added as a hidden input at the start of every POST form in HTML documents. The app receives one extra form field |
 | Tarpit | **off** | Flagged sessions are delayed by 0.8 to 2.5 seconds with jitter |
 
-Decoy responses go through the app's normal response path, so they carry the same headers as real
-responses (for example `x-powered-by` and security headers). Lurensic adds no header, cookie or fixed marker anywhere.
+Decoy responses go through the app's normal response path where the framework has one, and carry the headers the
+app sends on most of its answers, learned from its own responses (see Looking like the app on the wire). Lurensic adds
+no header, cookie or fixed marker of its own anywhere.
 
 ### 6.1 Containment
 
@@ -343,7 +458,7 @@ Hosts write them verbatim.
 - **Schema.** Events use the schema `lurensic.event/v1`. The fields always appear in this order. `schema, id, seq, ts, deployment, instance, mode, kind, rule, title, severity, confidence, session?, source?, request?, subject?, evidence, mitre_attack, untrusted, prev_hash, hash`. `request` holds `method, host, path, query` and, for browsers, `site?` (from `Sec-Fetch-Site`, or `cross-site` when the `Origin` is another site) and `navigate?` (from `Sec-Fetch-Mode`).
 - **Subject.** When the host passes `subject`, the app's own id for the sender such as an account id, every event from that request carries it. It is sanitised, capped at 128 characters and listed in `untrusted`, because an app may read it from a token the client sent. Apps must never pass a cookie, token or session secret as the subject, because events are logged. It is a label only. Sessions and machines are never keyed on it.
 - **Hash chain.** Each event's `hash` is `SHA-256(prev_hash ‖ "\n" ‖ body)`, where `body` is the line without its final `hash` field. Each instance starts from the all-zero genesis hash at `seq 0`. `lurensic verify-log` checks one or more interleaved instance chains.
-- **Sanitisation.** C0 and C1 control characters and bidi overrides are replaced, fields are truncated, query values with sensitive names (`password`, `token`, `key`, `session` and similar) are redacted, cookie values are never logged, and honeytokens are masked (for example `aB3c…xYz9`).
+- **Sanitisation.** C0 and C1 control characters and bidi overrides are replaced, fields are truncated, query values with sensitive names (`password`, `token`, `key`, `session` and similar) are redacted, cookie values are never logged, and honeytokens are masked (for example `q7Xe…L0dK`).
 - **Untrusted marking.** The `untrusted` field lists the fields that hold attacker-controlled text. Anything that reads these events, such as SIEM rules, chat-ops or AI triage assistants, must treat them as data. Attackers can and will put prompt injection into user agents and paths.
 - **Rate limiting.** Each instance emits at most 600 events per minute by default, with a separate budget for critical events so that a flood of other events cannot hide them. Suppressed counts are reported in `system.events_suppressed`. Each rule produces at most one event per session, and repeats only add to the score.
 
@@ -372,6 +487,8 @@ Delivery is asynchronous and bounded to a queue of 10 000 events. Overflow is co
 | Logs are tamper evident | `event_log_is_hash_chained_and_tamper_evident` and the `verifyChain` tests |
 | Logs never contain secrets or control characters | `logs_are_safe_against_hostile_input` and the demo's audit log test |
 | Tokens are attributed across IP and user agent changes | `bait_file_honeytoken_is_attributed_across_sessions` |
+| Decoys look like the app on the wire | the wire tests in `packages/express/test` and `packages/hono/test`, and the list of attacker assumptions in [THREAT_MODEL.md](THREAT_MODEL.md#21-what-every-adversary-is-assumed-to-do) |
+| Bait from before a rotation is still caught | `what_the_previous_secret_planted_is_still_caught` |
 
 ## 10. Performance
 
@@ -380,7 +497,9 @@ These figures were measured in Node 24 on a Windows laptop.
 | Request | Cost per `inspect()` |
 |---|---|
 | Typical GET (5 headers, cookie, 1 query parameter) | about 19 µs at p50 and 65 µs at p99 |
-| POST with about 50 parameters (20-item JSON body, cookies, headers) | about 95 µs on average |
+| POST with about 50 parameters (20-item JSON body, cookies, headers) | about 67 µs on average |
+| POST holding two values at every honeytoken length the public lists allow | about 175 µs on average |
+| The same two POSTs with a previous secret set | about 70 µs and 215 µs |
 
 Most of that time is spent on the JSON envelope and pattern matching.
 The WASM module is about 320 KiB and is compiled once per process.
@@ -395,10 +514,12 @@ The next planned optimisations are a binary envelope and Aho-Corasick matching f
 | `detectSeverity` | `low` | The lowest severity passed to `onDetect` |
 | `subject` (each adapter) | none | A function that returns the app's id for the sender, copied into every event as `subject`. Express passes `req` and calls it again when the response finishes. The fetch and Hono adapters pass the raw `Request` and the platform |
 | `secret` | `LURENSIC_SECRET` | At least 32 characters. Without it in production Lurensic disables itself and warns. In development a temporary secret is used. |
+| `previousSecret` | `LURENSIC_SECRET_PREVIOUS` | The secret used before the last rotation. Only checked against, never used to make anything. One that is shorter than 32 characters or equal to `secret` is reported and ignored |
 | `mode` | `LURENSIC_MODE` or `observe` | `observe` or `protect` |
 | `enabled` | `true` | `LURENSIC_DISABLED=1` also disables Lurensic |
 | `decoys.html`, `decoys.json`, `decoys.forms`, `decoys.baitFiles`, `decoys.routes` | `true`, `false`, `false`, `true`, `true` | Protect mode features |
 | `site` | `LURENSIC_SITE`, else the first real host name seen | The site's public host name, which decoys name in fake files and records. Pinned so decoys never change with the Host header. Set it when several copies of the app run |
+| `decoys.comment` | `LURENSIC_COMMENT`, else a built-in wording | The host's own wording for the bait comment, which holds no key. `{file}` (becomes `.env`) or `{name}` (the key's name in it) is required, `{route}`, `{param}` and `{build}` are optional. A comment with `<`, `>`, `--` or `{key}`, or without `{file}` or `{name}`, is reported and a built-in wording is used |
 | `decoys.spec` | `false` | The decoy API description. `LURENSIC_DECOYS` (`json`, `forms`, `spec` or `all`) turns the opt-in decoys on from the environment, and settings in code take precedence |
 | `decoys.reservedPaths`, `decoys.reservedNames` | `[]` | Real paths and names that decoys must avoid |
 | `tarpit` | `false` | `true` or `{ minMs, maxMs }` |

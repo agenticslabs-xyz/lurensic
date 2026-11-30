@@ -128,6 +128,13 @@ pub fn absolute_prefix(target: &str) -> Option<&str> {
 }
 
 /// Decoded, lowercased path used for route and bait matching.
+/// The path a static file server looks up, which is the request path without
+/// any scheme and authority, decoded once, with its case kept.
+pub fn file_path(path: &str) -> String {
+    let path = absolute_prefix(path).map_or(path, |p| &path[p.len()..]);
+    pct_decode(path, false)
+}
+
 pub fn norm_path(path: &str) -> String {
     let path = absolute_prefix(path).map_or(path, |p| &path[p.len()..]);
     let p = deep_decode(path).to_lowercase();

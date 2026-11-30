@@ -1,6 +1,7 @@
 // The demo shop acting on Lurensic's events through onDetect, as a developer
 // would. A tripwire blocks the sender's address, and locks the account only
-// when safeToActOnSubject allows it.
+// when safeToActOnSubject allows it. A machine that fetched the file a used
+// key came from is blocked too.
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { memorySink } from '@agenticslabs/lurensic-express';
@@ -76,4 +77,23 @@ test('a visitor lured by another site keeps their account and address, and a scr
   await app.lurensic.flush();
   assert.equal((await send('/api/me', '198.51.100.81', BROWSER, { headers: { cookie } })).status, 401, 'the account is locked');
   assert.equal((await send('/', '198.51.100.81', BROWSER)).status, 200, 'the honest address is not blocked');
+});
+
+test('the machine that fetched the fake .env is blocked when its key is used from another address', async () => {
+  const env = await (await send('/.env', '203.0.113.90', 'curl/8.9')).text();
+  // A shopper who only browsed, and a browser another site sent to the file.
+  assert.equal((await send('/', '198.51.100.90', BROWSER)).status, 200);
+  await send('/.env', '198.51.100.91', BROWSER, { headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-dest': 'image' } });
+  const secret = env.split(/[^A-Za-z0-9]+/).find((w) => w.length >= 24 && w.length <= 48 && !/^[0-9a-f]+$/.test(w));
+  await send('/login', '192.0.2.90', AGENT_UA, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ email: 'admin@northwind-outfitters.com', password: secret }).toString(),
+  });
+  await app.lurensic.flush();
+  assert.equal((await send('/', '192.0.2.90', AGENT_UA)).status, 403, 'the sender is blocked');
+  assert.equal((await send('/', '203.0.113.90', 'curl/8.9')).status, 403, 'the fetcher is blocked');
+  assert.ok(access.some((a) => a.blocked === 'honeytoken.used' && a.ip === '203.0.113.90'));
+  assert.equal((await send('/', '198.51.100.90', BROWSER)).status, 200, 'the shopper is not');
+  assert.equal((await send('/', '198.51.100.91', BROWSER)).status, 200, 'the lured browser is not');
 });

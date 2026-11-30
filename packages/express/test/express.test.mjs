@@ -76,14 +76,14 @@ test('protect mode serves bait files and adds HTML and JSON decoys', async () =>
   try {
     const env = await fetchRaw(app.base, '/.env');
     assert.equal(env.status, 200);
-    assert.match(env.body, /^NODE_ENV=production$/m);
-    assert.match(env.body, /^(SMTP_PASS=|STRIPE_SECRET_KEY=sk_live_|DATABASE_URL=postgres:\/\/[^:]+:)[A-Za-z0-9]{24}/m);
+    assert.match(env.body, /^PORT=\d+$/m);
+    assert.ok(env.body.split(/[^A-Za-z0-9]+/).some((w) => w.length >= 24 && w.length <= 48 && !/^[0-9a-f]+$/.test(w)), 'a planted credential');
     const aws = await fetchRaw(app.base, '/.aws/credentials');
     assert.match(aws.body, /^aws_access_key_id = AKIA[A-Z2-7]{16}$/m);
     assert.equal(env.headers['x-powered-by'], 'Express', 'bait goes through the app like any response (no Lurensic fingerprint)');
 
     const home = await fetchRaw(app.base, '/');
-    assert.match(home.body, /<!-- .*sk_live_[A-Za-z0-9]{24}.* -->/);
+    assert.match(home.body, /<!-- [^>]*\/[a-z][^>]* -->/);
     assert.ok(home.body.startsWith('<!doctype html>') && home.body.endsWith('</html>'));
     assert.ok(!Object.keys(home.headers).some((h) => h.includes('lurensic')), 'no Lurensic headers');
 
@@ -181,16 +181,24 @@ test('requests rejected by the body parser are still inspected', async () => {
   assert.ok(rules.includes('payload.sqli'), `payloads inside a broken body are still found, saw ${rules}`);
 });
 
-test('protect mode answers decoy routes even when the body is malformed', async () => {
-  const mw = lurensic({ secret: SECRET, mode: 'protect', sinks: [], logger: quiet });
+test('a malformed body to a decoy route trips it and gets the app’s own answer', async () => {
+  const mem = memorySink();
+  const mw = lurensic({ secret: SECRET, mode: 'protect', sinks: [mem], logger: quiet });
+  const plain = await listen(buildApp());
   const app = await listen(buildApp(mw));
   try {
     const route = mw.lurensic.manifest().decoys.routes[0];
-    const res = await fetchRaw(app.base, route, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"a":' });
-    assert.equal(res.status, 401);
-    assert.match(res.body, /unauthorized/);
+    const init = { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"a":' };
+    // The decoy routes are GET operations. A POST gets what the app gives
+    // any unknown route, here Express's own 400 for a body it cannot parse.
+    const res = await fetchRaw(app.base, route, init);
+    const own = await fetchRaw(plain.base, route, init);
+    assert.equal(res.status, own.status);
+    await mw.lurensic.flush();
+    assert.ok(mem.events.some((e) => e.rule === 'decoy.route'));
   } finally {
     await app.close();
+    await plain.close();
   }
 });
 
@@ -205,7 +213,7 @@ test('decoy routes answer 401 with the body the app uses for its own 401s', asyn
   try {
     const route = mw.lurensic.manifest().decoys.routes[0];
     const before = await fetchRaw(server.base, route);
-    assert.equal(before.body, '{"error":"unauthorized"}');
+    assert.match(before.body, /unauthorized/i);
     assert.equal((await fetchRaw(server.base, '/api/account')).status, 401);
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(mw.lurensic.wants401Body, false);

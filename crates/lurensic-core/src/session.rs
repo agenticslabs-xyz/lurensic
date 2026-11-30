@@ -15,6 +15,8 @@ pub enum State {
 }
 
 pub const SCORE_CAP: u32 = 10_000;
+/// Keys of keyed rules remembered per session.
+pub const MAX_KEYS: usize = 64;
 
 pub struct Session {
     /// Keyed hash of the client address alone. Honeytokens are issued per
@@ -27,6 +29,9 @@ pub struct Session {
     pub state: State,
     pub last_seen: u64,
     rules: Vec<(&'static str, u32)>,
+    /// Keys already reported for keyed rules, such as the agents whose
+    /// canaries this session used. Bounded, so it cannot grow without limit.
+    keys: Vec<(&'static str, String)>,
     pub not_found: VecDeque<u64>,
     pub auth_fail: VecDeque<u64>,
 }
@@ -40,6 +45,7 @@ impl Session {
             state: State::Clean,
             last_seen: now,
             rules: Vec::new(),
+            keys: Vec::new(),
             not_found: VecDeque::new(),
             auth_fail: VecDeque::new(),
         }
@@ -54,6 +60,20 @@ impl Session {
             self.rules.push((rule, 1));
             true
         }
+    }
+
+    /// Record a key of a keyed rule; returns true the first time this rule
+    /// and key are seen. After `MAX_KEYS` keys the session reports no new
+    /// ones, which keeps its memory bounded.
+    pub fn record_key(&mut self, rule: &'static str, key: &str) -> bool {
+        if self.keys.iter().any(|(r, k)| *r == rule && k == key) {
+            return false;
+        }
+        if self.keys.len() >= MAX_KEYS {
+            return false;
+        }
+        self.keys.push((rule, key.to_string()));
+        true
     }
 
     pub fn add(&mut self, points: u32) {
@@ -130,21 +150,6 @@ impl Store {
                 s.ip = ip.to_string();
             }
         }
-    }
-
-    /// Distinct sources whose id starts with `prefix`, with their last
-    /// address, sorted for determinism.
-    pub fn sources_with_prefix(&self, prefix: &str) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = Vec::new();
-        for s in self.map.values().filter(|s| s.source.starts_with(prefix)) {
-            match out.iter_mut().find(|(src, _)| *src == s.source) {
-                Some((_, ip)) if ip.is_empty() => *ip = s.ip.clone(),
-                Some(_) => {}
-                None => out.push((s.source.clone(), s.ip.clone())),
-            }
-        }
-        out.sort();
-        out
     }
 
     /// Live sessions from a source (matched by hex prefix) that have already

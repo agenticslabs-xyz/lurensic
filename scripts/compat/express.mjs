@@ -23,7 +23,7 @@ try {
   if (home.status !== 200) problems.push(`home answered ${home.status}`);
   if (!/<!--[\s\S]*-->/.test(await home.text())) problems.push('home page has no bait comment');
   const env = await (await fetch(`${base}/.env`, { headers: { 'user-agent': 'python-requests/2.32' } })).text();
-  if (!/^NODE_ENV=production$/m.test(env)) problems.push('/.env bait not served');
+  if (!/^PORT=\d+$/m.test(env)) problems.push('/.env bait not served');
 } finally {
   server.close();
   await mw.lurensic?.close?.();

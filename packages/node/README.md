@@ -67,6 +67,11 @@ response and `verdict.contained` is true), so an adapter must not pass the reque
 Adapters should also pass response headers and bodies to `lurensic.response()` when `verdict.capture` is true,
 so contained machines can be served copies of public pages.
 
+For every response the app made itself, pass `facts` as the fourth argument, with `elapsedMs` (from when the app got
+the request) and `headers`. Send the content type always, and every header when `verdict.profile` is true. Decoy
+answers take their timing and headers from these, so an attacker cannot tell them apart from the app's own answers.
+Never pass `facts` for a response Lurensic made, and wait `verdict.delayMs` before sending Lurensic's answer.
+
 Enforcers receive each newly contained machine, off the request path. The package includes
 `blocklistFile` (plain, nginx or JSON, written atomically, kept across restarts), `webhookEnforcer`
 (HMAC-signed) and `callbackEnforcer`. Recipes for nginx, host firewalls, Cloudflare and cloud WAFs are in

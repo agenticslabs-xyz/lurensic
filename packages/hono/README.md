@@ -15,6 +15,7 @@ import { Hono } from 'hono';
 import { lurensic } from '@agenticslabs/lurensic-hono';
 
 const app = new Hono();
+// app.use(compress());   // compression goes before Lurensic, so Lurensic sees and decorates plain bodies
 app.use(lurensic({     // before your routes. Observe mode by default, which never changes a response.
   subject: (request) => accountIdFrom(request),   // your id for the sender, read from the raw request
   onDetect: (event) => {

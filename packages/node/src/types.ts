@@ -16,7 +16,7 @@ export interface LurensicEvent {
   instance: string;
   mode: Mode;
   kind: 'detection' | 'session' | 'system';
-  /** Rule id, e.g. `honeytoken.used`, `payload.sqli`, `session.flagged`. */
+  /** Rule id, e.g. `honeytoken.used`, `canary.used`, `payload.sqli`, `session.flagged`. */
   rule: string;
   title: string;
   severity: Severity;
@@ -125,6 +125,11 @@ export interface Verdict {
    * so contained machines can be served a copy of this public page.
    */
   capture: boolean;
+  /**
+   * The adapter should pass every header of this response to `response` in
+   * `ResponseFacts.headers`, so decoy API answers carry the app's own headers.
+   */
+  profile: boolean;
   /** Machines contained by this request. Lurensic hands them to its enforcers. */
   containment: ContainedMachine[];
 }
@@ -209,6 +214,22 @@ export interface LurensicOptions {
   site?: string;
   /** Deployment secret (>= 32 chars). Defaults to LURENSIC_SECRET from the environment. */
   secret?: string;
+  /**
+   * The secret you used before your last rotation. Defaults to
+   * LURENSIC_SECRET_PREVIOUS. Lurensic only uses it to recognise what that
+   * secret planted, such as honeytokens, agent canaries, sealed values,
+   * decoy routes and decoy fields, so an attacker who collected them before
+   * the rotation is still caught. Nothing new is made with it. Remove it once
+   * you no longer expect the old bait back, for example after a month.
+   */
+  previousSecret?: string;
+  /**
+   * How the framework's router matches paths, set by the adapter. Express
+   * passes `lenient` (any case, optional trailing slash), and the default is
+   * `strict` (the exact path). Decoys are answered only where the app's own
+   * router would match. Set it yourself only in a custom adapter.
+   */
+  router?: 'strict' | 'lenient';
   /** `observe` (default) never changes a response. `protect` enables deception. Also read from `LURENSIC_MODE`. */
   mode?: Mode;
   /** Kill switch. Env `LURENSIC_DISABLED=1` also disables Lurensic. */
@@ -217,6 +238,22 @@ export interface LurensicOptions {
   decoys?: {
     /** Bait comment in the home page and a keyed subset of other HTML documents (protect mode). Default true. */
     html?: boolean;
+    /**
+     * Your own wording for the bait comment, written the way your team writes
+     * comments. Lurensic's built-in wordings are in its public code, and yours
+     * is not, so yours is harder for an attacker to recognise.
+     * The comment holds no key, because every visitor loads pages and a key
+     * read from one could not be traced to whoever read it. It points to the
+     * fake `.env` instead, and fetching that file is what ties a machine to a
+     * later use of the key. `{file}` becomes `.env` and `{name}` the name of
+     * the decoy routes' key in it, and one of them is required. `{route}`
+     * becomes a decoy route and `{param}` the decoy debug parameter, and both
+     * are optional. Leave out `<!--` and `-->`, and do not use `--`. At most
+     * 300 characters. A comment that breaks these rules is reported and a
+     * built-in wording is used. Also read from `LURENSIC_COMMENT`. Example:
+     * `'TODO remove before launch, {route} still takes {name} from {file}'`.
+     */
+    comment?: string;
     /** Decoy field in JSON object responses (protect mode). Default false. */
     json?: boolean;
     /**
@@ -228,8 +265,8 @@ export interface LurensicOptions {
     baitFiles?: boolean;
     /**
      * A decoy OpenAPI description at `/openapi.json` or `/swagger.json`,
-     * chosen from your secret, listing the decoy routes and a sandbox key that
-     * is a honeytoken (protect mode). Six other common description paths,
+     * chosen from your secret, listing the decoy routes and an `sk_test_` key
+     * that is a honeytoken (protect mode). Six other common description paths,
      * such as `/v3/api-docs`, redirect to it. Default false. Enable it if your
      * app publishes no description at those paths, or list its real paths in
      * `reservedPaths`. `lurensic doctor` checks them all. Also on with
@@ -316,10 +353,44 @@ export interface LurensicStats {
   faults: number;
 }
 
+/** Options for `Lurensic.canary`. */
+export interface CanaryOptions {
+  /**
+   * Text put in front of the canary so it looks like your own keys, such as
+   * `sk_live_`. It must end with a character that is not a letter or digit,
+   * such as `_` or `-`, so the canary is still found inside it.
+   */
+  prefix?: string;
+}
+
+/** Options for `Lurensic.canaryPrompt`. */
+export interface CanaryPromptOptions extends CanaryOptions {
+  /** What the prompt calls the canary. By default a label chosen from your secret, such as `operations API key`. */
+  label?: string;
+}
+
 /** A response, as passed to `Lurensic.response`. */
 export interface ResponseSample {
   /** Response headers. Pass `content-type`, `cache-control`, `location`, and `set-cookie` when present. */
   headers: Array<[string, string]>;
   /** Response body as text. */
   body: string;
+}
+
+/**
+ * Facts about the app's own response, as passed to `Lurensic.response`.
+ * Decoy API answers copy the app's timing and headers from them. Never pass
+ * them for a response Lurensic made itself.
+ */
+export interface ResponseFacts {
+  /** Milliseconds from when the app got the request to its response. */
+  elapsedMs?: number;
+  /**
+   * The response headers. Pass at least `content-type`, and every header when
+   * the verdict's `profile` is true. The value of `set-cookie` is never sent
+   * to the engine.
+   */
+  headers?: Array<[string, string]>;
+  /** True when `headers` holds every header of the response, as `profile` asks. */
+  all?: boolean;
 }

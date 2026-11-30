@@ -81,11 +81,12 @@ test('protect mode serves bait files and adds HTML and JSON decoys', async () =>
   const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', decoys: { json: true }, sinks: [], logger: quiet });
   const env = await call(app, '/.env');
   assert.equal(env.status, 200);
-  assert.match(env.body, /^NODE_ENV=production$/m);
+  assert.match(env.body, /^PORT=\d+$/m);
   const home = await call(app, '/');
-  assert.match(home.body, /<!-- .*sk_live_[A-Za-z0-9]{24}.* -->/);
+  assert.match(home.body, /<!-- [^>]*\/[a-z][^>]* -->/);
   assert.ok(home.body.startsWith('<!doctype html>') && home.body.endsWith('</html>'));
-  assert.equal(home.headers['content-length'], undefined, 'no stale length after decoration');
+  // The length is the decorated body's, never the app's stale one.
+  assert.equal(home.headers['content-length'], String(Buffer.byteLength(home.body)), 'no stale length after decoration');
   assert.ok(!Object.keys(home.headers).some((h) => h.includes('lurensic')), 'no Lurensic headers');
   assert.equal((await call(app, '/search?q=boots')).body, '<p>Results for boots</p>', 'non-documents are never modified');
   const field = app.lurensic.manifest().decoys.json_field;
@@ -203,7 +204,7 @@ test('settings can arrive with the request, as Cloudflare Workers bindings do', 
   const req = new Request('https://shop.example.com/.env', { headers: { 'cf-connecting-ip': '198.51.100.12' } });
   Object.defineProperty(req, 'cf', { value: {} });
   const res = await app.fetch(req, bindings, ctx);
-  assert.match(await res.text(), /^NODE_ENV=production$/m, 'protect mode and the secret came from the bindings');
+  assert.match(await res.text(), /^PORT=\d+$/m, 'protect mode and the secret came from the bindings');
   assert.equal(waited, 1, 'background work is handed to waitUntil');
 });
 
@@ -224,7 +225,7 @@ test('without a client address Lurensic steps aside instead of treating everyone
   assert.equal(warnings.filter((w) => w.includes('client address is unknown')).length, 1, 'warned once');
   const withIp = lurensic(buildApp(), { secret: SECRET, mode: 'protect', clientIp: (r) => r.headers.get('x-nf-client-connection-ip'), sinks: [], logger: quiet });
   const res = await withIp.fetch(new Request('https://shop.example.com/.env', { headers: { 'x-nf-client-connection-ip': '198.51.100.8' } }));
-  assert.match(await res.text(), /^NODE_ENV=production$/m, 'clientIp makes Lurensic work');
+  assert.match(await res.text(), /^PORT=\d+$/m, 'clientIp makes Lurensic work');
 });
 
 test('the subject option labels events and onDetect receives them', async () => {

@@ -50,6 +50,11 @@ struct SealArgs {
 }
 
 #[derive(Deserialize)]
+struct CanaryArgs {
+    agent: String,
+}
+
+#[derive(Deserialize)]
 struct VerifyArgs {
     request: Request,
     sealed: String,
@@ -141,6 +146,19 @@ impl Runtime {
             "seal" => {
                 let a: SealArgs = parse(env.args)?;
                 json!({"sealed": engine.seal(&a.value)})
+            }
+            "canary" => {
+                let a: CanaryArgs = parse(env.args)?;
+                let token = engine.canary(&a.agent).ok_or_else(|| {
+                    err(
+                        "invalid_args",
+                        format!(
+                            "an agent id must be 1 to {} bytes of UTF-8",
+                            crate::tokens::CANARY_ID_MAX
+                        ),
+                    )
+                })?;
+                json!({"token": token, "style": engine.canary_style()})
             }
             "verify_sealed" => {
                 let mut a: VerifyArgs = parse(env.args)?;

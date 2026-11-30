@@ -22,6 +22,7 @@ mod decoys;
 mod engine;
 mod event;
 mod forged;
+mod mimic;
 pub mod net;
 mod normalize;
 mod respond;
@@ -35,7 +36,8 @@ mod tokens;
 mod wasm;
 
 pub use config::{
-    Config, ConfigError, ContainAction, Containment, IpLogging, Mode, Tarpit, Thresholds, Trigger,
+    Config, ConfigError, ContainAction, Containment, IpLogging, Mode, Router, Tarpit, Thresholds,
+    Trigger,
 };
 pub use contain::Entry as ContainedMachine;
 pub use engine::{

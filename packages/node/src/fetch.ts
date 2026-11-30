@@ -11,7 +11,7 @@
  */
 import { Lurensic } from './lurensic.js';
 import { processEnv, type Env } from './platform.js';
-import type { HttpRequest, LurensicOptions, Verdict } from './types.js';
+import type { HttpRequest, LurensicOptions, ResponseFacts, Verdict } from './types.js';
 
 export interface FetchAdapterOptions extends LurensicOptions {
   /** Reuse an existing engine instead of creating one. */
@@ -70,6 +70,7 @@ const MAX_DECORATE = 1024 * 1024;
 const MAX_CAPTURE = 64 * 1024;
 const ENV_KEYS = ['LURENSIC_SECRET', 'LURENSIC_MODE', 'LURENSIC_DECOYS', 'LURENSIC_SITE', 'LURENSIC_CONTAINMENT', 'LURENSIC_PROXY', 'LURENSIC_DISABLED', 'NODE_ENV', 'RENDER'] as const;
 const decoder = new TextDecoder();
+const encoder = new TextEncoder();
 const contexts = new WeakMap<Request, LurensicContext>();
 
 /** The Lurensic context for a request handled by the fetch or Hono adapter. */
@@ -183,6 +184,18 @@ async function readUpTo(
   }
 }
 
+/** Every response header, for the engine's profile of the app's own answers. */
+function allHeaders(headers: Headers): Array<[string, string]> {
+  const out: Array<[string, string]> = [];
+  headers.forEach((value, name) => out.push([name, value]));
+  return out;
+}
+
+function contentType(headers: Headers): Array<[string, string]> {
+  const v = headers.get('content-type');
+  return v === null ? [] : [['content-type', v]];
+}
+
 /** The response headers the shadow uses. Only the presence of `set-cookie` matters. */
 function sampleHeaders(headers: Headers): Array<[string, string]> {
   const out: Array<[string, string]> = [];
@@ -280,7 +293,14 @@ export class FetchGuard {
     const action = verdict.action;
     if (action.type === 'respond') {
       try {
-        const res = new Response(action.body, { status: action.status, headers: action.headers });
+        // An empty string body would make the runtime add a text/plain
+        // content type that the app's own redirects do not have.
+        // A length the runtime adds itself is spelled differently by some
+        // servers (Content-Length on @hono/node-server), so it is set here
+        // the way the app's own responses carry it.
+        const headers = new Headers(action.headers);
+        if (action.body !== '') headers.set('content-length', String(encoder.encode(action.body).byteLength));
+        const res = new Response(action.body === '' ? null : action.body, { status: action.status, headers });
         k.response(info, action.status);
         this.background(k, waitUntil);
         return res;
@@ -289,9 +309,15 @@ export class FetchGuard {
       }
     }
 
+    const started = performance.now();
     const res = await next(request);
     try {
-      return await this.afterResponse(k, info, verdict, res);
+      const facts: ResponseFacts = {
+        elapsedMs: performance.now() - started,
+        headers: verdict.profile ? allHeaders(res.headers) : contentType(res.headers),
+        all: verdict.profile,
+      };
+      return await this.afterResponse(k, info, verdict, res, facts);
     } catch {
       return res;
     } finally {
@@ -331,7 +357,7 @@ export class FetchGuard {
   }
 
   /** Decorate the app's response and give the shadow a copy when the core asks for one. */
-  private async afterResponse(k: Lurensic, info: HttpRequest, verdict: Verdict, res: Response): Promise<Response> {
+  private async afterResponse(k: Lurensic, info: HttpRequest, verdict: Verdict, res: Response, facts: ResponseFacts): Promise<Response> {
     const status = res.status;
     const ct = (res.headers.get('content-type') ?? '').toLowerCase();
     const wanted = verdict.capture || (status === 401 && k.wants401Body);
@@ -341,12 +367,12 @@ export class FetchGuard {
     const readable = Boolean(res.body) && !res.headers.get('content-encoding') && !ct.includes('event-stream') && charsetOk;
 
     if (!(wanted || decorate) || !readable) {
-      k.response(info, status, wanted && redirect ? { headers: sampleHeaders(res.headers), body: '' } : undefined);
+      k.response(info, status, wanted && redirect ? { headers: sampleHeaders(res.headers), body: '' } : undefined, facts);
       return res;
     }
     const read = await readUpTo(res.body!, MAX_DECORATE);
     if (!read.complete) {
-      k.response(info, status);
+      k.response(info, status, undefined, facts);
       return new Response(read.stream, { status, statusText: res.statusText, headers: res.headers });
     }
     const text = decoder.decode(read.bytes);
@@ -360,10 +386,11 @@ export class FetchGuard {
     }
     // The shadow keeps the app's own body, never Lurensic's bait.
     const sample = wanted && (text.length <= MAX_CAPTURE || redirect) ? { headers: sampleHeaders(res.headers), body: text.length <= MAX_CAPTURE ? text : '' } : undefined;
-    k.response(info, status, sample);
+    k.response(info, status, sample, facts);
     const headers = new Headers(res.headers);
-    headers.delete('content-length');
-    return new Response(out === text ? read.bytes : out, { status, statusText: res.statusText, headers });
+    const body = out === text ? read.bytes : encoder.encode(out);
+    headers.set('content-length', String(body.byteLength));
+    return new Response(body, { status, statusText: res.statusText, headers });
   }
 
   private warnedNoAddress = false;

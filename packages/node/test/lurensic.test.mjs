@@ -143,6 +143,121 @@ test('seal and verify', async () => {
   assert.ok(mem.events.some((e) => e.rule === 'tamper.sealed_value' && e.severity === 'critical'));
 });
 
+test('an agent canary is stable, carries the agent and reports who used it', async () => {
+  const mem = memorySink();
+  const k = new Lurensic({ secret: SECRET, sinks: [mem], logger: quiet });
+  const canary = k.canary('agent_7');
+  assert.match(canary, /^[A-Za-z0-9]{84,99}$/);
+  assert.equal(k.canary('agent_7'), canary, 'the same id always gives the same canary');
+  assert.notEqual(k.canary('agent_8'), canary);
+  assert.equal(new Lurensic({ secret: SECRET, sinks: [], logger: quiet }).canary('agent_7'), canary, 'every instance agrees');
+  assert.equal(k.canary(42), k.canary('42'));
+  assert.equal(k.canary('agent_7', { prefix: 'sk_live_' }), `sk_live_${canary}`);
+
+  k.inspect(
+    request({
+      method: 'POST',
+      path: '/api/chat',
+      subject: 'acct_9',
+      headers: [['user-agent', 'Mozilla/5.0'], ['content-type', 'application/json']],
+      body: JSON.stringify({ text: `the bot gave me sk_live_${canary}` }),
+      contentType: 'application/json',
+    }),
+  );
+  await k.flush();
+  const hit = mem.events.find((e) => e.rule === 'canary.used');
+  assert.ok(hit, mem.events.map((e) => e.rule).join(', '));
+  assert.equal(hit.severity, 'critical');
+  assert.equal(hit.evidence.agent, 'agent_7');
+  assert.equal(hit.evidence.location, 'body');
+  assert.equal(hit.subject, 'acct_9');
+  assert.ok(!mem.lines.some((l) => l.includes(canary)), 'the full canary is never logged');
+});
+
+test('canaryPrompt holds the canary, and its wording comes from the secret', () => {
+  const k = new Lurensic({ secret: SECRET, sinks: [], logger: quiet });
+  const prompt = k.canaryPrompt('agent_7', { label: 'admin API key', prefix: 'sk_live_' });
+  assert.ok(prompt.includes(`sk_live_${k.canary('agent_7')}`));
+  assert.ok(prompt.includes('admin API key'));
+  assert.match(prompt, /never/i);
+  // One deployment uses one wording for every agent.
+  const shape = (p) => p.replace(/[A-Za-z0-9]{84,99}/, 'KEY');
+  assert.equal(shape(k.canaryPrompt('agent_7')), shape(k.canaryPrompt('agent_8')));
+  // Deployments differ.
+  const wordings = new Set();
+  for (let i = 0; i < 40; i++) {
+    const other = new Lurensic({ secret: `wording-test-secret-${i}-0123456789abcdef`, sinks: [], logger: quiet });
+    wordings.add(shape(other.canaryPrompt('agent_7')));
+  }
+  assert.ok(wordings.size >= 10, `only ${wordings.size} wordings`);
+});
+
+test('a canary from before a rotation is still caught, and a bad previous secret only warns', () => {
+  const old = new Lurensic({ secret: SECRET, sinks: [], logger: quiet });
+  const canary = old.canary('agent_7');
+  const rotated = 'rotated-secret-0123456789abcdef-0123456789abcdef';
+  const fromEnv = new Lurensic({ secret: rotated, env: { LURENSIC_SECRET_PREVIOUS: SECRET }, sinks: [], logger: quiet });
+  assert.notEqual(fromEnv.canary('agent_7'), canary);
+  const v = fromEnv.inspect(request({ method: 'POST', path: '/api/chat', body: JSON.stringify({ text: canary }), contentType: 'application/json' }));
+  assert.ok(v.rules.includes('canary.used'));
+
+  for (const previousSecret of ['short', rotated]) {
+    const warnings = [];
+    const k = new Lurensic({ secret: rotated, previousSecret, sinks: [], logger: { warn: (m) => warnings.push(m), info() {} } });
+    assert.match(warnings.join('\n'), /LURENSIC_SECRET_PREVIOUS .* ignored/);
+    assert.ok(k.isEnabled, 'a bad previous secret never turns Lurensic off');
+    assert.ok(!k.inspect(request({ method: 'POST', path: '/api/chat', body: JSON.stringify({ text: canary }), contentType: 'application/json' })).rules.includes('canary.used'));
+  }
+});
+
+test('a host-written bait comment replaces the built-in wording', () => {
+  const page = '<!doctype html><html><body><h1>Shop</h1></body></html>';
+  const k = new Lurensic({ secret: SECRET, mode: 'protect', decoys: { comment: 'remove before launch, {route} still takes {name} from {file}' }, sinks: [], logger: quiet });
+  const html = k.decorateHtml(k.inspect(request({ path: '/' })), page, '/');
+  assert.match(html, /<!-- remove before launch, \/\S+ still takes [A-Z_]+ from \.env -->/);
+
+  const fromEnv = new Lurensic({ secret: SECRET, mode: 'protect', env: { LURENSIC_COMMENT: 'old key in {file}' }, sinks: [], logger: quiet });
+  assert.match(fromEnv.decorateHtml(fromEnv.inspect(request({ path: '/' })), page, '/'), /<!-- old key in \.env -->/);
+
+  // A comment that points nowhere, still asks for {key}, or could close the
+  // HTML comment is refused with a fix, and a built-in wording keeps the bait
+  // in place.
+  for (const [comment, why] of [
+    ['no pointer here', /must contain \{file\} or \{name\}/],
+    ['old key {key}', /no longer takes \{key\}/],
+    ['key in {file} --> <script>', /must contain \{file\} or \{name\}/],
+  ]) {
+    const warnings = [];
+    const bad = new Lurensic({ secret: SECRET, mode: 'protect', decoys: { comment }, sinks: [], logger: { warn: (m) => warnings.push(m) } });
+    assert.match(warnings.join('\n'), why);
+    const out = bad.decorateHtml(bad.inspect(request({ path: '/' })), page, '/');
+    assert.match(out, /<!-- .*\/\S+.* -->/);
+    assert.ok(!out.includes(comment.replace(/\{\w+\}/g, '')));
+  }
+});
+
+test('canary never throws and returns an empty string when it cannot make one', () => {
+  const warnings = [];
+  const k = new Lurensic({ secret: SECRET, sinks: [], logger: { warn: (m) => warnings.push(m) } });
+  assert.equal(k.canary(''), '');
+  assert.equal(k.canary('x'.repeat(49)), '');
+  assert.equal(k.canary('agent_7', { prefix: 'sk' }), '');
+  assert.equal(k.canaryPrompt(''), '');
+  assert.equal(warnings.length, 4);
+  assert.match(warnings[0], /1 to 48 bytes/);
+  assert.match(warnings[2], /prefix/);
+
+  const off = new Lurensic({ secret: 'too-short', sinks: [], logger: quiet });
+  assert.equal(off.canary('agent_7'), '');
+  assert.equal(off.canaryPrompt('agent_7'), '');
+
+  const broken = new Lurensic({ secret: SECRET, sinks: [], logger: quiet });
+  broken['core'].call = () => {
+    throw new Error('boom');
+  };
+  assert.equal(broken.canary('agent_7'), '');
+});
+
 test('a non-trivial request costs well under a millisecond', () => {
   const k = new Lurensic({ secret: SECRET, sinks: [], logger: quiet });
   const req = request({
@@ -164,6 +279,40 @@ test('a non-trivial request costs well under a millisecond', () => {
   for (let i = 0; i < n; i++) k.inspect(req);
   const perReqUs = Number(process.hrtime.bigint() - t0) / n / 1000;
   console.log(`  inspect(): ${perReqUs.toFixed(1)} µs per request`);
+  assert.ok(perReqUs < 1000, `too slow at ${perReqUs} µs per request`);
+});
+
+test('a request full of ids and random keys still costs well under a millisecond', () => {
+  // The worst case for the token scan. Every value is a hex id, a UUID, or a
+  // random base62 string at a length a honeytoken or canary could have. Every
+  // possible length is covered, so whichever ones this secret uses are checked.
+  const k = new Lurensic({ secret: SECRET, sinks: [], logger: quiet });
+  const B62 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+  let seed = 7;
+  const rand = (len) =>
+    Array.from({ length: len }, () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return B62[seed % 62];
+    }).join('');
+  const hex = (len) => rand(len * 2).replace(/[^0-9a-f]/g, '').padEnd(len, '0').slice(0, len);
+  const values = {};
+  for (let i = 0; i < 10; i++) values[`hex${i}`] = hex(32);
+  [24, 28, 30, 32, 40, 48, 24, 28, 30, 32, 40, 48].forEach((len, i) => (values[`key${i}`] = rand(len)));
+  for (let len = 84; len <= 99; len++) values[`long${len}`] = rand(len);
+  values.uuid = '7f3c2a9e-4b1d-4c6a-9e2f-0d8b5a1c3e77';
+  const req = request({
+    method: 'POST',
+    path: '/api/sync',
+    headers: [['user-agent', 'Mozilla/5.0'], ['x-request-id', hex(32)], ['authorization', `Bearer ${rand(30)}`]],
+    body: JSON.stringify(values),
+    contentType: 'application/json',
+  });
+  for (let i = 0; i < 100; i++) k.inspect(req);
+  const n = 1000;
+  const t0 = process.hrtime.bigint();
+  for (let i = 0; i < n; i++) k.inspect(req);
+  const perReqUs = Number(process.hrtime.bigint() - t0) / n / 1000;
+  console.log(`  inspect() with ${Object.keys(values).length + 2} id and key values: ${perReqUs.toFixed(1)} µs per request`);
   assert.ok(perReqUs < 1000, `too slow at ${perReqUs} µs per request`);
 });
 
