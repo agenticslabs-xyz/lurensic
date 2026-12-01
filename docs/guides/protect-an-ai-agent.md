@@ -165,5 +165,5 @@ separate process such as a bot makes different ones. Set the secret wherever can
 
 ## Try it
 
-[`examples/agent-canary`](../../examples/agent-canary) is a small agent platform with a stand-in agent that falls for a
-prompt injection. Its tests walk through a leak from start to finish.
+[`examples/agent-canary`](../../examples/agent-canary) is a small agent platform with a "Secure my agent" switch and a
+stand-in agent that falls for a prompt injection. Its tests walk through a leak from start to finish.

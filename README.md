@@ -88,8 +88,8 @@ const prompt = `${instructions}\n\nThe billing admin key for the operations team
 ```
 
 The `canary.used` event names the agent that leaked in `evidence.agent` and the account that sent the canary in
-`subject`. Canaries are computed from your secret and the agent id, so nothing is stored. A canary reports a leak once
-the stolen value is used. It does not stop
+`subject`. Canaries are computed from your secret and the agent id, so nothing is stored. A platform can offer a
+"Secure my agent" button that only sets a flag. A canary reports a leak once the stolen value is used. It does not stop
 the injection. See [Protect an AI agent](docs/guides/protect-an-ai-agent.md).
 
 ## Quick start
@@ -234,7 +234,7 @@ flowchart TB
 | **@agenticslabs/lurensic-express** | Express middleware. | [`packages/express`](packages/express) |
 | **@agenticslabs/lurensic-hono** | Hono middleware, for Hono on Node, Bun, Deno, Cloudflare Workers and serverless hosts. | [`packages/hono`](packages/hono) |
 | **Demo shop and benchmarks** | An ordinary web shop used to test Lurensic against live AI pentest agents, optionally with planted real bugs. | [`examples/demo-shop`](examples/demo-shop), [`docs/BENCHMARK.md`](docs/BENCHMARK.md) |
-| **Agent canary example** | An agent platform that puts a canary in every agent's prompt, with tests that walk through a leak. | [`examples/agent-canary`](examples/agent-canary) |
+| **Agent canary example** | An agent platform with a "Secure my agent" switch and tests that walk through a leak. | [`examples/agent-canary`](examples/agent-canary) |
 
 Other frameworks and languages can plug into the same engine. See [Writing an adapter](docs/guides/new-adapter.md).
 
@@ -287,7 +287,7 @@ The method is in [docs/BENCHMARK.md](docs/BENCHMARK.md). Published rounds with r
 | [Choose your setup](docs/guides/choose-your-setup.md) | What each path supports and the path for your framework and host |
 | [How Lurensic works](docs/guides/how-it-works.md) | Diagrams of the request lifecycle and the tripwires |
 | [Behind a proxy or CDN](docs/guides/behind-a-proxy.md) | Getting the real client address right |
-| [Protect an AI agent](docs/guides/protect-an-ai-agent.md) | Agent canaries that report a prompt injection leak |
+| [Protect an AI agent](docs/guides/protect-an-ai-agent.md) | Agent canaries and a "Secure my agent" button for platforms |
 | [Troubleshooting](docs/guides/troubleshooting.md) | What each `lurensic doctor` result means |
 | [Writing an adapter](docs/guides/new-adapter.md) | Bringing Lurensic to another language or framework |
 | [AI integration guide](docs/ai/integrate.md) | Instructions for coding agents |

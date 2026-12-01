@@ -243,7 +243,8 @@ canary reports a leak once the stolen value is used. It does not stop the inject
 
    Ask the owner what the key should seem to belong to. Naming the app's own API makes an attacker try it there.
    `canaryPrompt(agent.id)` writes a sentence instead, but its wordings are public, so prefer your own.
-4. Never store the canary. It is the same every time it is computed.
+4. If the owner wants users to choose, add a switch per agent that stores a boolean. Add the canary only when it is
+   on. Never store the canary itself. It is the same every time it is computed.
 5. Handle `canary.used` in `onDetect`. `event.evidence.agent` is the agent that leaked, so always notify its owner.
    `event.subject` sent the canary. Act on that account automatically only when `event.evidence.location` is
    `header` and `safeToActOnSubject(event)` is true, because a header is where a stolen key is used. Anywhere else,
