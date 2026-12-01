@@ -1146,7 +1146,7 @@ impl Engine {
                 continue;
             }
             let mut evidence = ev(&[
-                ("token_kind", f.kind.into()),
+                ("token_type", f.kind.into()),
                 ("token", f.masked.clone().into()),
                 ("location", (*location).into()),
             ]);

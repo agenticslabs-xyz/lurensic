@@ -243,12 +243,12 @@ test('the subject option labels events and onDetect receives them', async () => 
   await call(app, '/.env', { headers: { 'x-account': 'acct_3', 'user-agent': 'python-requests/2.32' } });
   await app.lurensic.flush();
   assert.ok(seen.length > 0);
-  assert.ok(seen.every((e) => e.subject === 'acct_3' && e.kind !== 'system'));
+  assert.ok(seen.every((e) => e.subject === 'acct_3' && e.type !== 'system'));
 });
 
 test('an onDetect call that never settles cannot hold up the other destinations', async () => {
   const { detectDestination, memoryDestination: mem } = await import('../dist/index.js');
-  const event = { kind: 'detection', severity: 'high', rule: 'bait.path' };
+  const event = { type: 'detection', severity: 'high', rule: 'bait.path' };
   const sink = detectDestination(() => new Promise(() => {}), 'low', 50);
   const started = Date.now();
   await assert.rejects(sink.write([{ line: '{}', event }, { line: '{}', event }]), /within 50 ms/);

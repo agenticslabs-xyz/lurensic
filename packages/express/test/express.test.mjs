@@ -436,7 +436,7 @@ test('onDetect receives each detection with the subject, next to the other desti
     await srv.close();
   }
   assert.ok(seen.length > 0, 'detections reach onDetect');
-  assert.ok(seen.every((e) => e.kind !== 'system'));
+  assert.ok(seen.every((e) => e.type !== 'system'));
   assert.ok(seen.every((e) => ['info', 'low', 'medium', 'high', 'critical'].indexOf(e.severity) >= 1));
   const bait = seen.filter((e) => e.request?.path === '/.env');
   assert.ok(bait.length > 0);

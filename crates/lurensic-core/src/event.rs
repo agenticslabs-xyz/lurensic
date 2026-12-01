@@ -13,7 +13,7 @@ use crate::session::State;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-pub const SCHEMA: &str = "lurensic.event/v1";
+pub const SCHEMA: &str = "lurensic.event/v2";
 const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 /// Fields that carry attacker-controlled text. Consumers (SIEM rules, chat
 /// alerts, AI triage assistants) must treat them as data, never instructions.
@@ -86,7 +86,8 @@ struct Out<'a> {
     deployment: &'a str,
     instance: &'a str,
     mode: Mode,
-    kind: &'static str,
+    #[serde(rename = "type")]
+    event_type: &'static str,
     rule: &'static str,
     title: &'static str,
     severity: Severity,
@@ -190,7 +191,7 @@ impl EventLog {
             deployment: &self.deployment,
             instance: &self.instance,
             mode: self.mode,
-            kind: d.rule.kind,
+            event_type: d.rule.kind,
             rule: d.rule.id,
             title: d.rule.title,
             severity: d.rule.severity,

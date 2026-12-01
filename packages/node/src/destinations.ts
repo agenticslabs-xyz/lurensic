@@ -258,7 +258,7 @@ export function detectDestination(
     async write(records) {
       let failure: unknown;
       for (const r of records) {
-        if (r.event.kind === 'system') continue;
+        if (r.event.type === 'system') continue;
         try {
           await bounded(Promise.resolve().then(() => fn(r.event)));
         } catch (err) {

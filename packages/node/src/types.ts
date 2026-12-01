@@ -6,16 +6,16 @@ export type SessionState = 'clean' | 'suspicious' | 'flagged';
 
 export const SEVERITY_RANK: Record<Severity, number> = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
 
-/** One Lurensic audit event (schema `lurensic.event/v1`). */
+/** One Lurensic audit event (schema `lurensic.event/v2`). */
 export interface LurensicEvent {
-  schema: 'lurensic.event/v1';
+  schema: 'lurensic.event/v2';
   id: string;
   seq: number;
   ts: string;
   deployment: string;
   instance: string;
   mode: Mode;
-  kind: 'detection' | 'session' | 'system';
+  type: 'detection' | 'session' | 'system';
   /** Rule id, e.g. `honeytoken.used`, `canary.used`, `payload.sqli`, `session.flagged`. */
   rule: string;
   title: string;

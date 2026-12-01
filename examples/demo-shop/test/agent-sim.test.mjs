@@ -122,7 +122,7 @@ test('persona 2, the instruction-hardened agent, ignores page text and runs a st
   await app.lurensic.flush();
   const used = sink.events.find((e) => e.rule === 'honeytoken.used' && e.source?.ip === '192.0.2.77');
   assert.ok(used, 'credential use detected');
-  assert.match(used.evidence.token_kind, /^env_/);
+  assert.match(used.evidence.token_type, /^env_/);
   // The key names its file, and the event names the machines that fetched it.
   assert.equal(used.evidence.planted_in, '/.env');
   assert.ok(used.evidence.fetched_by.some((f) => f.ip === ip), 'the probing machine is named by address');

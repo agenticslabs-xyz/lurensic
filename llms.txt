@@ -16,7 +16,8 @@ with `npx @agenticslabs/lurensic doctor --json`.
 - [Getting started](docs/guides/getting-started.md): the same steps for people
 - [Behind a proxy or CDN](docs/guides/behind-a-proxy.md): setting the client address correctly
 - [Troubleshooting](docs/guides/troubleshooting.md): every doctor result and its fix
-- [Protect an AI agent](docs/guides/protect-an-ai-agent.md): agent canaries that report a prompt injection leak and a "Secure my agent" button for platforms (step 9 of the integration guide)
+- [Protect an AI agent](docs/guides/protect-an-ai-agent.md): agent canaries that report a prompt injection leak (step 9 of the integration guide)
+- [Agent canary example](examples/agent-canary): an agent platform with a "Secure my agent" switch and tests that walk through a leak
 
 ## Concepts
 

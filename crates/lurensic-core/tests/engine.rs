@@ -217,7 +217,7 @@ fn bait_file_honeytoken_is_attributed_across_sessions() {
     assert!(rules.contains(&"honeytoken.used".to_string()), "{rules:?}");
     let hit: Value = serde_json::from_str(&i.events[0]).unwrap();
     assert_eq!(hit["severity"], "critical");
-    assert!(hit["evidence"]["token_kind"]
+    assert!(hit["evidence"]["token_type"]
         .as_str()
         .unwrap()
         .starts_with("env_"));
@@ -1815,7 +1815,7 @@ fn decoy_spec_is_opt_in_and_every_operation_is_a_decoy_route() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     let token = ev.iter().find(|v| v["rule"] == "honeytoken.used").unwrap();
-    assert_eq!(token["evidence"]["token_kind"], "spec_sandbox_key");
+    assert_eq!(token["evidence"]["token_type"], "spec_sandbox_key");
     assert_eq!(token["evidence"]["location"], "header");
     let (status, _) = respond_body(&i).unwrap();
     assert_eq!(status, 200, "the key unlocks fake records");
@@ -3184,4 +3184,28 @@ fn a_flood_of_records_from_the_store_stays_bounded() {
         .clone();
     assert_eq!(fetched.len(), 20);
     assert_eq!(fetched[0]["ip"], "203.0.113.99");
+}
+
+#[test]
+fn events_use_the_v2_format_with_type_and_token_type() {
+    let (mut e, started) = engine(Mode::Protect, |_| {});
+    let first: Value = serde_json::from_str(&started[0]).unwrap();
+    assert_eq!(first["schema"], "lurensic.event/v2");
+    assert_eq!(first["type"], "system");
+    assert!(first.get("kind").is_none());
+    let env = respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let i = e.inspect(&with_body(
+        req("192.0.2.200", BROWSER, "POST", "/login"),
+        "application/x-www-form-urlencoded",
+        &format!("password={}", env_credential(&env)),
+    ));
+    let used = &events_of(&i.events, "honeytoken.used")[0];
+    assert_eq!(used["type"], "detection");
+    assert!(used["evidence"]["token_type"]
+        .as_str()
+        .unwrap()
+        .starts_with("env_"));
+    assert!(used["evidence"].get("token_kind").is_none());
 }

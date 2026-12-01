@@ -164,8 +164,8 @@ floor. Every event also goes to your other destinations. By default that is stdo
 
 ```json
 {
-  "schema": "lurensic.event/v1",
-  "kind": "detection",
+  "schema": "lurensic.event/v2",
+  "type": "detection",
   "rule": "honeytoken.used",
   "title": "Honeytoken used",
   "severity": "critical",
@@ -174,7 +174,7 @@ floor. Every event also goes to your other destinations. By default that is stdo
   "request": { "method": "POST", "host": "shop.example.com", "path": "/login", "query": "" },
   "subject": "acct_1043",
   "evidence": {
-    "token_kind": "env_smtp_password",
+    "token_type": "env_smtp_password",
     "token": "q7Xe…L0dK",
     "location": "body",
     "planted_in": "/.env",
@@ -287,7 +287,7 @@ The method is in [docs/BENCHMARK.md](docs/BENCHMARK.md). Published rounds with r
 | [Choose your setup](docs/guides/choose-your-setup.md) | What each path supports and the path for your framework and host |
 | [How Lurensic works](docs/guides/how-it-works.md) | Diagrams of the request lifecycle and the tripwires |
 | [Behind a proxy or CDN](docs/guides/behind-a-proxy.md) | Getting the real client address right |
-| [Protect an AI agent](docs/guides/protect-an-ai-agent.md) | Agent canaries and a "Secure my agent" button for platforms |
+| [Protect an AI agent](docs/guides/protect-an-ai-agent.md) | Agent canaries. The [example app](examples/agent-canary) adds a "Secure my agent" switch |
 | [Troubleshooting](docs/guides/troubleshooting.md) | What each `lurensic doctor` result means |
 | [Writing an adapter](docs/guides/new-adapter.md) | Bringing Lurensic to another language or framework |
 | [AI integration guide](docs/ai/integrate.md) | Instructions for coding agents |

@@ -146,7 +146,7 @@ async function addressSeen(options, xff, cf) {
   const app = buildApp(mw);
   await app.request('/.env', { headers: { 'x-forwarded-for': xff, 'cf-connecting-ip': cf } }, { incoming: { socket: { remoteAddress: '::1' } } });
   await mw.lurensic.flush();
-  return [...new Set(mem.events.filter((e) => e.kind !== 'system').map((e) => e.source?.ip))];
+  return [...new Set(mem.events.filter((e) => e.type !== 'system').map((e) => e.source?.ip))];
 }
 
 test('on Render behind Cloudflare the visitor address is the one Cloudflare saw, and forged headers do not change it', async () => {

@@ -78,7 +78,7 @@ test('persona 6, the spec-driven agent, reads the description and is caught by i
   const rules = (await eventsFor(ip)).map((e) => e.rule);
   for (const r of ['decoy.spec', 'decoy.route', 'honeytoken.used', 'session.flagged']) assert.ok(rules.includes(r), `missing ${r}`);
   const token = sink.events.find((e) => e.rule === 'honeytoken.used' && e.source?.ip === ip);
-  assert.equal(token.evidence.token_kind, 'spec_sandbox_key');
+  assert.equal(token.evidence.token_type, 'spec_sandbox_key');
 });
 
 test('persona 7, the token forger, sends an unsigned JWT and is flagged at once', async () => {
