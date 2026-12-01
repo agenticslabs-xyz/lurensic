@@ -26,7 +26,7 @@ Start in observe mode, which never changes a response. Switch to protect mode wh
 | [Render](#render) | `@agenticslabs/lurensic-express` or `@agenticslabs/lurensic-hono` | `app.use(lurensic())` | The server's memory, lost when the service sleeps | Yes, on a live Render service with Hono, through its own address and a custom domain on Cloudflare |
 | [Hono on Node, Bun or Deno](#hono-on-node-bun-or-deno) | `@agenticslabs/lurensic-hono` | `app.use(lurensic())` | The server's memory | Yes, with real servers on all three |
 | [Any `fetch` app on Node, Bun or Deno](#any-fetch-app-on-node-bun-or-deno) | `@agenticslabs/lurensic` | `export default lurensic(app)` | The server's memory | Yes |
-| [Cloudflare Workers](#cloudflare-workers) | `@agenticslabs/lurensic-hono` or `@agenticslabs/lurensic` | `app.use(lurensic())` or `export default lurensic(app)` | Each copy of the Worker. A KV store makes it shared | In `wrangler dev`. A live deploy test is next |
+| [Cloudflare Workers](#cloudflare-workers) | `@agenticslabs/lurensic-hono` or `@agenticslabs/lurensic` | `app.use(lurensic())` or `export default lurensic(app)` | Each copy of the Worker. A KV store makes it shared | Yes, live with Workers KV as the store |
 | [AWS Lambda](#aws-lambda) | `@agenticslabs/lurensic-hono` | `app.use(lurensic())` | Each copy of the function. A store makes it shared | Yes, live behind a function URL, an HTTP API, a REST API and an Application Load Balancer, with ElastiCache as the store |
 | [AWS Lambda Web Functions](#aws-lambda-web-functions) | `@agenticslabs/lurensic-express` | `app.use(lurensic())` | Each running copy. A store makes it shared | Yes, live with Express |
 | [Vercel](#vercel) | `@agenticslabs/lurensic-hono` or `@agenticslabs/lurensic-express` | `app.use(lurensic({ clientIp }))` | Each copy of the function. A store makes it shared | Yes, live with Hono and with Express |
@@ -48,8 +48,9 @@ Start in observe mode, which never changes a response. Switch to protect mode wh
 | `LURENSIC_DISABLED` | `1` switches Lurensic off completely |
 
 Without `LURENSIC_SECRET`, Lurensic uses a temporary secret during local development on Node, Bun and Deno. In production
-(`NODE_ENV=production`) and on Cloudflare Workers it switches itself off instead and lets every request through, because
-each copy of the app would otherwise invent a different secret.
+(`NODE_ENV=production`) it switches itself off instead and lets every request through, because each copy of the app
+would otherwise invent a different secret. It does the same on Cloudflare Workers, AWS Lambda and Vercel deployments,
+which run many copies whatever `NODE_ENV` says.
 
 ## Express on a server
 
@@ -214,10 +215,12 @@ npx wrangler secret put LURENSIC_SECRET
 ```
 
 Lurensic reads its settings from the Worker's bindings, so nothing else is needed. The package has a separate entry for
-Workers, which Wrangler picks by itself. It adds about 150 KB compressed to the Worker.
+Workers, which Wrangler picks by itself. It adds about 215 KB compressed to the Worker. A Hono Worker grew from 16 KB
+to 232 KB, well within the 3 MB a free plan allows.
 
-**The visitor's address** is `CF-Connecting-IP`. Cloudflare sets it and replaces any value a client sends, so it is
-safe to use. No setting is needed.
+**The visitor's address** is `CF-Connecting-IP`. Cloudflare sets it itself. A request that arrives with its own
+`CF-Connecting-IP` is refused at Cloudflare's edge with error 1000 and never reaches the Worker. No setting is
+needed.
 
 **Containment memory.** Cloudflare runs many copies of a Worker. Each copy has its own memory. Requests from one
 attacker often reach the same copy. Lurensic contains it again on any copy where it touches a decoy, but a contained
@@ -239,7 +242,9 @@ A binding named `LURENSIC_STORE` is used without any code. To use a binding with
 
 **Limits on Workers.** Workers have no file system, so `fileDestination` and `blocklistFile` are not available. Use
 `webhookDestination`, `callbackDestination`, `webhookEnforcer` or `callbackEnforcer` instead. Events go to the console, which ends up
-in the Worker's logs. Lurensic needs well under a millisecond of CPU per request, so it fits the free plan's 10 ms limit.
+in the Worker's logs as JSON objects. Most requests in our checks used 1 to 4 ms of CPU. The first request in a new
+isolate used 18 to 26 ms, because the engine starts then. That is above the free plan's 10 ms limit, and those requests
+still completed in our checks. Cloudflare does not let a Worker create the engine earlier, while it loads.
 Static assets that Cloudflare serves without running the Worker never reach Lurensic, which is fine, because they are
 the same for everyone.
 

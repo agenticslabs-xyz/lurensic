@@ -558,7 +558,7 @@ The next planned optimisations are a binary envelope and Aho-Corasick matching f
 | `onDetect` | none | `(event) => void | Promise<void>`, called off the request path with each detection and session event. Added next to `destinations`, never in place of them. The main way an app acts on a detection |
 | `detectSeverity` | `low` | The lowest severity passed to `onDetect` |
 | `subject` (each adapter) | none | A function that returns the app's id for the sender, copied into every event as `subject`. Express passes `req` and calls it again when the response finishes. The fetch and Hono adapters pass the raw `Request` and the platform |
-| `secret` | `LURENSIC_SECRET` | At least 32 characters. Without it in production Lurensic disables itself and warns. In development a temporary secret is used. |
+| `secret` | `LURENSIC_SECRET` | At least 32 characters. Without it Lurensic disables itself and warns in production and on Cloudflare Workers, AWS Lambda and Vercel deployments. In local development a temporary secret is used. |
 | `previousSecret` | `LURENSIC_SECRET_PREVIOUS` | The secret used before the last rotation. Only checked against, never used to make anything. One that is shorter than 32 characters or equal to `secret` is reported and ignored |
 | `mode` | `LURENSIC_MODE` or `observe` | `observe` or `protect` |
 | `enabled` | `true` | `LURENSIC_DISABLED=1` also disables Lurensic |
