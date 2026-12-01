@@ -532,7 +532,7 @@ store private to your app, because the values hold attackers' addresses.
   seconds, because they also open the connection. A lookup that failed is tried again after five seconds.
 - **A minute to spread.** A machine contained by one copy can reach the app through another copy for up to a minute.
 - **One write per containment.** The write happens after the response, off the request path.
-- **Fetches of planted files.** A copy writes a fetch of `.env`, `.git/config` or `.aws/credentials` after the
+- **Fetches of planted files.** A copy writes a fetch of `.env`, `.git/config`, `.aws/credentials` or the database dump after the
   response, at most 30 a minute and 500 a day. It reads them back only for a request that carries a planted value. Workers KV, Deno
   KV, Netlify Blobs and Redis support this. A store with only `get`, `put` and `delete` shares containment only.
 - **Fail-open.** If the store is slow or down, Lurensic carries on with memory alone and never blocks the request.

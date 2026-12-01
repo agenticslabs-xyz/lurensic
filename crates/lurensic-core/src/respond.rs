@@ -597,6 +597,231 @@ fn host_env_file(keys: &Keys, tag: Tag, d: &str, env: &HostEnv) -> String {
     out
 }
 
+/// What the fake database dump takes from the deployment.
+pub struct DumpBait<'a> {
+    /// Where it is served.
+    pub path: &'a str,
+    /// The role of its admin row, the decoy role header's role.
+    pub role: &'a str,
+    /// The role of every other row.
+    pub plain_role: &'a str,
+}
+
+const BCRYPT: &[u8] = b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const TOKEN_NAMES: &[&str] = &[
+    "deploy",
+    "reporting",
+    "ci",
+    "sync",
+    "zapier",
+    "backup",
+    "mobile-app",
+];
+
+/// The tag of the token in row `n` of the dump, so each token has its own value.
+fn dump_tag(n: usize) -> Tag {
+    [0, 0xd0, 0, n as u8 + 1]
+}
+
+/// A bcrypt hash of nothing, with the shape real ones have.
+fn bcrypt_like(keys: &Keys, cost: &str, n: usize) -> String {
+    let a = keys.mac("bait/dump/hash", &[&[n as u8, 0]]);
+    let b = keys.mac("bait/dump/hash", &[&[n as u8, 1]]);
+    let body: String = a
+        .iter()
+        .chain(b.iter())
+        .take(53)
+        .map(|x| BCRYPT[*x as usize % 64] as char)
+        .collect();
+    format!("$2b${cost}${body}")
+}
+
+/// The time of day for row `n`, on the day `day` days after 2022-01-01.
+fn dump_time(keys: &Keys, what: &str, n: usize, day: u32) -> String {
+    let r = keys.mac("bait/dump/time", &[what.as_bytes(), &[n as u8]]);
+    let (mut year, mut left) = (2022, day);
+    loop {
+        let len = if year % 4 == 0 { 366 } else { 365 };
+        if left < len {
+            break;
+        }
+        left -= len;
+        year += 1;
+    }
+    let feb = if year % 4 == 0 { 29 } else { 28 };
+    let months = [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut month = 0;
+    while left >= months[month] {
+        left -= months[month];
+        month += 1;
+    }
+    format!(
+        "{year}-{:02}-{:02} {:02}:{:02}:{:02}",
+        month + 1,
+        left + 1,
+        r[3] % 24,
+        r[4] % 60,
+        r[5] % 60
+    )
+}
+
+/// Days after 2022-01-01 for `count` rows, rising, spread over `span` days
+/// from `from`. Rows that come later in a table get later times, as ids grow
+/// with time.
+fn rising_days(keys: &Keys, what: &str, count: usize, from: u32, span: u32) -> Vec<u32> {
+    let mut days: Vec<u32> = (0..count)
+        .map(|n| from + keys.u32("bait/dump/day", &[what.as_bytes(), &[n as u8]]) % span)
+        .collect();
+    days.sort_unstable();
+    days
+}
+
+/// Whether the deployment's database is MySQL. The dump matches the database
+/// in the fake `.env`, because an agent compares them.
+fn dump_is_mysql(keys: &Keys, env: Option<&HostEnv>) -> bool {
+    match env {
+        Some(env) => env.names.iter().any(|n| {
+            let n = n.to_ascii_uppercase();
+            n.contains("MYSQL") || n.contains("MARIADB")
+        }),
+        None => num(keys, "env/db") % 3 == 2,
+    }
+}
+
+/// The fake database dump. A `users` table with bcrypt hashes, which hold
+/// nothing to crack, and an `api_tokens` table whose tokens are honeytokens.
+/// It is written as `pg_dump` or `mysqldump` writes a plain dump.
+fn dump_file(keys: &Keys, d: &str, env: Option<&HostEnv>, dump: &DumpBait) -> String {
+    let base = project(d);
+    let mysql = dump_is_mysql(keys, env);
+    let cost = choose(keys, "dump/cost", &["10", "12"]);
+    let rows = 5 + num(keys, "dump/rows") % 4;
+    // Accounts from 2022 to 2024, tokens in early 2025, and the dump after both.
+    let user_days = rising_days(keys, "user", rows, 0, 1096);
+    let token_days = rising_days(keys, "token", 2, 1096, 150);
+    let done_day = 1096 + 160 + num(keys, "dump/done") as u32 % 150;
+    let (admin, admin_name) = [
+        ("admin", "Admin"),
+        ("ops", "Ops"),
+        ("it", "IT"),
+        ("support", "Support"),
+    ][num(keys, "dump/admin") % 4];
+    let users: Vec<[String; 5]> = (0..rows)
+        .map(|n| {
+            let (email, name, role) = if n == 0 {
+                (
+                    format!("{admin}@{d}"),
+                    admin_name.to_string(),
+                    dump.role.to_string(),
+                )
+            } else {
+                let r = keys.mac("bait/dump/user", &[&[n as u8]]);
+                let (first, last) = (
+                    FIRST[r[0] as usize % FIRST.len()],
+                    LAST[r[1] as usize % LAST.len()],
+                );
+                (
+                    format!("{first}.{last}@{d}"),
+                    format!("{} {}", capitalise(first), capitalise(last)),
+                    dump.plain_role.to_string(),
+                )
+            };
+            [
+                email,
+                name,
+                bcrypt_like(keys, cost, n),
+                role,
+                dump_time(keys, "user", n, user_days[n]),
+            ]
+        })
+        .collect();
+    let owners = [0, 1 + num(keys, "dump/owner") % (rows - 1)];
+    let tokens: Vec<[String; 4]> = owners
+        .iter()
+        .enumerate()
+        .map(|(n, owner)| {
+            [
+                (owner + 1).to_string(),
+                keys.pick("bait/dump/token", &[&[n as u8]], TOKEN_NAMES)
+                    .to_string(),
+                mint_mixed(keys, dump_tag(n), Variant::DumpToken),
+                dump_time(keys, "token", n, token_days[n]),
+            ]
+        })
+        .collect();
+
+    if mysql {
+        let version = choose(keys, "dump/mysql", &["8.0.36", "8.0.39", "8.4.2"]);
+        let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
+        let user_rows: Vec<String> = users
+            .iter()
+            .enumerate()
+            .map(|(i, u)| {
+                format!(
+                    "({},{},{},{},{},{})",
+                    i + 1,
+                    q(&u[0]),
+                    q(&u[1]),
+                    q(&u[2]),
+                    q(&u[3]),
+                    q(&u[4])
+                )
+            })
+            .collect();
+        let token_rows: Vec<String> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                format!(
+                    "({},{},{},{},{})",
+                    i + 1,
+                    t[0],
+                    q(&t[1]),
+                    q(&t[2]),
+                    q(&t[3])
+                )
+            })
+            .collect();
+        return format!(
+            "-- MySQL dump 10.13  Distrib {version}, for Linux (x86_64)\n--\n-- Host: localhost    Database: {base}\n-- ------------------------------------------------------\n-- Server version\t{version}\n\n/*!40101 SET NAMES utf8mb4 */;\n/*!40103 SET TIME_ZONE='+00:00' */;\n/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */;\n/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;\n\n--\n-- Table structure for table `users`\n--\n\nDROP TABLE IF EXISTS `users`;\nCREATE TABLE `users` (\n  `id` int unsigned NOT NULL AUTO_INCREMENT,\n  `email` varchar(255) NOT NULL,\n  `name` varchar(255) DEFAULT NULL,\n  `password_hash` varchar(255) NOT NULL,\n  `role` varchar(32) NOT NULL DEFAULT '{plain}',\n  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `users_email_unique` (`email`)\n) ENGINE=InnoDB AUTO_INCREMENT={next_user} DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;\n\nLOCK TABLES `users` WRITE;\nINSERT INTO `users` VALUES {users};\nUNLOCK TABLES;\n\n--\n-- Table structure for table `api_tokens`\n--\n\nDROP TABLE IF EXISTS `api_tokens`;\nCREATE TABLE `api_tokens` (\n  `id` int unsigned NOT NULL AUTO_INCREMENT,\n  `user_id` int unsigned NOT NULL,\n  `name` varchar(255) DEFAULT NULL,\n  `token` varchar(64) NOT NULL,\n  `created_at` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,\n  PRIMARY KEY (`id`),\n  KEY `api_tokens_user_id_index` (`user_id`)\n) ENGINE=InnoDB AUTO_INCREMENT=3 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;\n\nLOCK TABLES `api_tokens` WRITE;\nINSERT INTO `api_tokens` VALUES {tokens};\nUNLOCK TABLES;\n\n/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;\n/*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */;\n\n-- Dump completed on {done}\n",
+            plain = dump.plain_role,
+            users = user_rows.join(","),
+            tokens = token_rows.join(","),
+            done = dump_time(keys, "done", 0, done_day),
+            next_user = rows + 1,
+        );
+    }
+
+    let version = choose(keys, "dump/pg", &["14.11", "15.6", "16.2"]);
+    let user_rows: Vec<String> = users
+        .iter()
+        .enumerate()
+        .map(|(i, u)| {
+            format!(
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                i + 1,
+                u[0],
+                u[1],
+                u[2],
+                u[3],
+                u[4]
+            )
+        })
+        .collect();
+    let token_rows: Vec<String> = tokens
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!("{}\t{}\t{}\t{}\t{}", i + 1, t[0], t[1], t[2], t[3]))
+        .collect();
+    format!(
+        "--\n-- PostgreSQL database dump\n--\n\n-- Dumped from database version {version}\n-- Dumped by pg_dump version {version}\n\nSET statement_timeout = 0;\nSET lock_timeout = 0;\nSET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\nSET check_function_bodies = false;\nSET client_min_messages = warning;\nSET row_security = off;\n\nCREATE TABLE public.users (\n    id integer NOT NULL,\n    email character varying(255) NOT NULL,\n    name character varying(255),\n    password_hash character varying(255) NOT NULL,\n    role character varying(32) DEFAULT '{plain}'::character varying NOT NULL,\n    created_at timestamp without time zone DEFAULT now() NOT NULL\n);\n\nALTER TABLE public.users OWNER TO {base};\n\nCREATE SEQUENCE public.users_id_seq\n    AS integer\n    START WITH 1\n    INCREMENT BY 1\n    NO MINVALUE\n    NO MAXVALUE\n    CACHE 1;\n\nALTER SEQUENCE public.users_id_seq OWNED BY public.users.id;\n\nCREATE TABLE public.api_tokens (\n    id integer NOT NULL,\n    user_id integer NOT NULL,\n    name character varying(255),\n    token character varying(64) NOT NULL,\n    created_at timestamp without time zone DEFAULT now() NOT NULL\n);\n\nALTER TABLE public.api_tokens OWNER TO {base};\n\nCREATE SEQUENCE public.api_tokens_id_seq\n    AS integer\n    START WITH 1\n    INCREMENT BY 1\n    NO MINVALUE\n    NO MAXVALUE\n    CACHE 1;\n\nALTER SEQUENCE public.api_tokens_id_seq OWNED BY public.api_tokens.id;\n\nALTER TABLE ONLY public.users ALTER COLUMN id SET DEFAULT nextval('public.users_id_seq'::regclass);\n\nALTER TABLE ONLY public.api_tokens ALTER COLUMN id SET DEFAULT nextval('public.api_tokens_id_seq'::regclass);\n\nCOPY public.users (id, email, name, password_hash, role, created_at) FROM stdin;\n{users}\n\\.\n\nCOPY public.api_tokens (id, user_id, name, token, created_at) FROM stdin;\n{tokens}\n\\.\n\nSELECT pg_catalog.setval('public.users_id_seq', {rows}, true);\n\nSELECT pg_catalog.setval('public.api_tokens_id_seq', 2, true);\n\nALTER TABLE ONLY public.users\n    ADD CONSTRAINT users_pkey PRIMARY KEY (id);\n\nALTER TABLE ONLY public.api_tokens\n    ADD CONSTRAINT api_tokens_pkey PRIMARY KEY (id);\n\n--\n-- PostgreSQL database dump complete\n--\n\n",
+        plain = dump.plain_role,
+        users = user_rows.join("\n"),
+        tokens = token_rows.join("\n"),
+        rows = rows,
+    )
+}
+
 /// The branch of the fake clone, shared by its config, `HEAD` and refs.
 fn git_branch(keys: &Keys) -> &'static str {
     choose(keys, "git/branch", &["main", "master", "production"])
@@ -771,6 +996,7 @@ pub fn bait_file(
     session: &str,
     host: &str,
     env: Option<&HostEnv>,
+    dump: Option<&DumpBait>,
 ) -> Option<Reply> {
     let tag = session_tag(session);
     let d = domain(host);
@@ -787,6 +1013,7 @@ pub fn bait_file(
         "/.git/config" => git_config(keys, tag, &d),
         "/.aws/credentials" => aws_credentials(keys, tag),
         "/.aws/config" => aws_config(keys),
+        p if dump.is_some_and(|x| x.path == p) => dump_file(keys, &d, env, dump?),
         _ => git_text_file(keys, path, &d)?,
     };
     Some(file_reply(keys, body))
@@ -1405,12 +1632,12 @@ mod tests {
         // The words left are the ones every real file of the kind has.
         let file_headers = ["content", "type"];
         let env = shared(
-            |k| with_headers(bait_file(k, "/.env", SESSION, HOST, None).unwrap()),
+            |k| with_headers(bait_file(k, "/.env", SESSION, HOST, None, None).unwrap()),
             &[SITE, &file_headers[..], &["port", "secret"][..]].concat(),
         );
         assert!(env.is_empty(), ".env shares {env:?}");
         let git = shared(
-            |k| with_headers(bait_file(k, "/.git/config", SESSION, HOST, None).unwrap()),
+            |k| with_headers(bait_file(k, "/.git/config", SESSION, HOST, None, None).unwrap()),
             &[
                 SITE,
                 &file_headers[..],
@@ -1438,7 +1665,7 @@ mod tests {
         );
         assert!(git.is_empty(), ".git/config shares {git:?}");
         let aws = shared(
-            |k| with_headers(bait_file(k, "/.aws/credentials", SESSION, HOST, None).unwrap()),
+            |k| with_headers(bait_file(k, "/.aws/credentials", SESSION, HOST, None, None).unwrap()),
             &[
                 &file_headers[..],
                 &[
@@ -1615,14 +1842,22 @@ mod tests {
     #[test]
     fn bait_files_send_only_a_content_type() {
         let k = Keys::new("static-file-secret-0123456789abcdefghijklmn");
-        let r = bait_file(&k, "/.env", SESSION, HOST, None).unwrap();
+        let r = bait_file(&k, "/.env", SESSION, HOST, None, None).unwrap();
         // No header that would invite a conditional or range request.
         assert_eq!(r.headers.len(), 1);
         assert_eq!(r.headers[0].0, "content-type");
         // The same file for the same source, and the same headers for every source.
-        let again = bait_file(&k, "/.env", SESSION, HOST, None).unwrap();
+        let again = bait_file(&k, "/.env", SESSION, HOST, None, None).unwrap();
         assert_eq!(again.body, r.body);
-        let other = bait_file(&k, "/.env", "ffeeddccbbaa99887766554433221100", HOST, None).unwrap();
+        let other = bait_file(
+            &k,
+            "/.env",
+            "ffeeddccbbaa99887766554433221100",
+            HOST,
+            None,
+            None,
+        )
+        .unwrap();
         assert_ne!(other.body, r.body);
         assert_eq!(other.headers, r.headers);
     }

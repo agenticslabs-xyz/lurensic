@@ -158,11 +158,11 @@ Every visitor gets the same tokens, decoy records and cursors, as everyone who f
 file. Tokens minted per visitor would show which text is bait to anyone who loads one page from two addresses, even a
 comment the host wrote.
 
-**Linking a used key to whoever fetched it.** Each planted value is minted for one file, `.env`, `.git/config` or
-`.aws/credentials`, so a value that comes back names its file. The engine records every machine that fetched each of
+**Linking a used key to whoever fetched it.** Each planted value is minted for one file, `.env`, `.git/config`,
+`.aws/credentials` or the database dump, so a value that comes back names its file. The engine records every machine that fetched each of
 those files, by address, for as long as a session lives. When a value comes back from any address, the sender is
 flagged and, with containment on, contained. So is every machine that fetched its file. No real visitor fetches
-`.env`, `.git/config` or `.aws/credentials` from a website, so every machine on that list went looking for secrets.
+`.env`, `.git/config`, `.aws/credentials` or a database dump from a website, so every machine on that list went looking for secrets.
 When one machine fetched the file, which is the usual case, it is named exactly. `honeytoken.used` carries
 `planted_in` and `fetched_by`, the source, address and time of each fetch. The `session.flagged` and
 `containment.started` events of each linked machine carry its own address. The session secret planted in `.env`
@@ -279,6 +279,15 @@ real clone. The reflog records the clone without the password, as git writes it.
 samples get the app's 404. `/.aws/config` holds the region next to the keys in `/.aws/credentials`, as `aws configure`
 writes them.
 
+**Database dump.** Each deployment serves a fake dump at one of `/backup.sql`, `/dump.sql`, `/db.sql` and
+`/database.sql`, paths in the wordlists agents and scanners try. The other three get the app's 404 and still raise
+`bait.path`. The dump is written as `pg_dump` or `mysqldump` writes a plain dump, for the kind of database the fake
+`.env` points to, because an agent compares them. It holds a `users` table and an `api_tokens` table. The users have
+bcrypt hashes, which hold nothing to crack, and the first one has the decoy role header's role. Each token is a
+honeytoken of type `dump_api_token`, so using one names the dump and every machine that fetched it. Account times
+rise with their ids, tokens come after their owners and the dump is completed after both, because a careful agent
+checks such things. Paths in `reservedPaths` are never served.
+
 **Rotating the secret.** `previousSecret` (or `LURENSIC_SECRET_PREVIOUS`) holds the secret used before the last
 rotation. The engine derives the old decoys and keys from it and only checks against them. A honeytoken, canary,
 forged session cookie, decoy route or decoy field from the old secret raises the usual event with
@@ -385,7 +394,7 @@ Info level rules add to the score but never produce a standalone event. They app
 
 | Feature | Default | What changes |
 |---|---|---|
-| Bait files (`/.env`, `/.git/config`, `/.aws/credentials` and the clone's `HEAD`, branch ref and `packed-refs`) | on | Those exact paths return fake files instead of the app's response, which is normally a 404. Variants such as `/.env.local`, `/.ENV` or `/.env/` get the app's own response, because identical copies under several names read as bait. Probing them still raises `bait.path`. The `.env` is short and holds one or two service credentials. Its layout is fixed per deployment and only the credential values differ between sources |
+| Bait files (`/.env`, `/.git/config`, `/.aws/credentials`, the clone's `HEAD`, branch ref and `packed-refs`, and the database dump) | on | Those exact paths return fake files instead of the app's response, which is normally a 404. Variants such as `/.env.local`, `/.ENV` or `/.env/` get the app's own response, because identical copies under several names read as bait. Probing them still raises `bait.path`. The `.env` is short and holds one or two service credentials. Its layout is fixed per deployment and only the credential values differ between sources |
 | Decoy routes | on | Two derived paths answer with a 401 in the app's own format or with fake data, with the app's headers and timing |
 | Decoy API description | **off** | `/openapi.json` or `/swagger.json` answers with an OpenAPI document listing the decoy routes and a sandbox honeytoken. One to three other common description paths, chosen by the secret, redirect to it |
 | HTML decoys | on | One HTML comment on the home page and on a keyed subset of about one in three other pages, placed after `<body>` or before `</body>` (fixed per deployment) |
@@ -465,8 +474,8 @@ which every instance with the same secret computes the same way. Each value carr
 a machine up at most once a minute, so a machine contained by one instance can reach the app through another for up
 to a minute.
 
-*Fetches of planted files.* When the engine records a first-hand fetch of `.env`, `.git/config` or
-`.aws/credentials`, it hands the record to the host. The host writes it to the store after the response. A machine
+*Fetches of planted files.* When the engine records a first-hand fetch of `.env`, `.git/config`,
+`.aws/credentials` or the database dump, it hands the record to the host. The host writes it to the store after the response. A machine
 that fetches the same file again is written at most once in each quarter of a session's lifetime. One instance writes
 at most 30 records a minute and 500 a day. Before `inspect`, the host asks the engine which planted files the request carries
 values from. The engine answers with the same code `inspect` uses to link a value, so the two never disagree. For

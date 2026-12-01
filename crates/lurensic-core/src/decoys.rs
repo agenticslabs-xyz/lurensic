@@ -33,6 +33,10 @@ const PARAM_A: &[&str] = &[
     "debug", "trace", "verbose", "dev", "legacy", "preview", "internal",
 ];
 const PARAM_B: &[&str] = &["_override", "_mode", "_bypass", "_unlock", "_access"];
+/// Where database dumps are left. Each is in the wordlists agents and
+/// scanners try, and a deployment serves one of them.
+pub const DUMP_PATHS: &[&str] = &["/backup.sql", "/dump.sql", "/db.sql", "/database.sql"];
+
 /// Names for the decoy role header. Each is an override header an internal
 /// gateway might trust, which an app's own pages never send, so an honest
 /// visitor never carries one.
@@ -194,6 +198,10 @@ pub struct Decoys {
     pub role_header: String,
     /// The role that header asks for.
     pub role: String,
+    /// Where the fake database dump is served.
+    pub dump_path: &'static str,
+    /// The role of ordinary accounts in decoy data.
+    pub plain_role: String,
 }
 
 fn collides(route: &str, reserved: &[String]) -> bool {
@@ -277,6 +285,16 @@ pub fn derive(keys: &Keys, reserved_paths: &[String], reserved_names: &[String])
         env: None,
         role_header: pick_role_header(keys, reserved_names),
         role: pick_role(keys, &[]),
+        plain_role: keys
+            .pick("decoy/role/plain", &[], &["customer", "user", "member"])
+            .to_string(),
+        dump_path: {
+            let start = keys.u32("decoy/dump", &[]) as usize;
+            (0..DUMP_PATHS.len())
+                .map(|i| DUMP_PATHS[(start + i) % DUMP_PATHS.len()])
+                .find(|p| !collides(p, reserved_paths))
+                .unwrap_or(DUMP_PATHS[start % DUMP_PATHS.len()])
+        },
     }
 }
 

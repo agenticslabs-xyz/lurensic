@@ -44,7 +44,16 @@ export interface FetchRecord {
 }
 
 /** The planted files whose fetches are shared, with the short names their store keys use. */
-const FETCH_FILES: Record<string, string> = { '/.env': 'env', '/.git/config': 'git-config', '/.aws/credentials': 'aws-credentials' };
+const FETCH_FILES: Record<string, string> = {
+  '/.env': 'env',
+  '/.git/config': 'git-config',
+  '/.aws/credentials': 'aws-credentials',
+  // A deployment serves its database dump at one of these, as the core's DUMP_PATHS.
+  '/backup.sql': 'db-dump',
+  '/dump.sql': 'db-dump',
+  '/db.sql': 'db-dump',
+  '/database.sql': 'db-dump',
+};
 
 /**
  * Where the fetches of one planted file are kept. The deployment id is part

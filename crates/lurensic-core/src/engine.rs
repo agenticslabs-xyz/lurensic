@@ -389,15 +389,18 @@ enum Planted {
     Env,
     GitConfig,
     AwsCredentials,
+    /// The fake database dump, at the path this deployment serves it.
+    Dump(&'static str),
 }
 
 impl Planted {
     /// The file served at exactly `path`, if it holds planted values.
-    fn at(path: &str) -> Option<Planted> {
+    fn at(path: &str, dump: &'static str) -> Option<Planted> {
         match path {
             "/.env" => Some(Planted::Env),
             "/.git/config" => Some(Planted::GitConfig),
             "/.aws/credentials" => Some(Planted::AwsCredentials),
+            _ if path == dump => Some(Planted::Dump(dump)),
             _ => None,
         }
     }
@@ -407,7 +410,7 @@ impl Planted {
     /// description paths, so its use acts on the sender alone.
     /// AWS keys go in `.aws/credentials`, or in a host-written `.env`, whose
     /// keys carry their own tag.
-    fn holding(kind: &str, tag: crate::tokens::Tag) -> Option<Planted> {
+    fn holding(kind: &str, tag: crate::tokens::Tag, dump: &'static str) -> Option<Planted> {
         match kind {
             "env_internal_api_key"
             | "env_api_key"
@@ -417,6 +420,7 @@ impl Planted {
             "git_deploy_password" => Some(Planted::GitConfig),
             "aws_access_key" if tag == respond::ENV_AWS_TAG => Some(Planted::Env),
             "aws_access_key" => Some(Planted::AwsCredentials),
+            "dump_api_token" => Some(Planted::Dump(dump)),
             _ => None,
         }
     }
@@ -426,6 +430,7 @@ impl Planted {
             Planted::Env => "/.env",
             Planted::GitConfig => "/.git/config",
             Planted::AwsCredentials => "/.aws/credentials",
+            Planted::Dump(path) => path,
         }
     }
 }
@@ -542,6 +547,9 @@ impl Engine {
         decoys.env = respond::HostEnv::resolve(&keys, &cfg.bait_env, &cfg.bait_env_key);
         if !cfg.bait_roles.is_empty() {
             decoys.role = decoys::pick_role(&keys, &cfg.bait_roles);
+            if let Some(plain) = cfg.bait_roles.iter().find(|r| **r != decoys.role) {
+                decoys.plain_role = plain.clone();
+            }
         }
         let previous = cfg.usable_previous_secret().map(|p| {
             let keys = Keys::new(p);
@@ -940,7 +948,7 @@ impl Engine {
         let planted = tokens
             .iter()
             .filter(|(f, _, _)| f.agent.is_none())
-            .filter_map(|(f, _, _)| Planted::holding(f.kind, f.tag))
+            .filter_map(|(f, _, _)| Planted::holding(f.kind, f.tag, self.decoys.dump_path))
             .chain(self.forged_in(req, &params).map(|_| Planted::Env));
         for file in planted {
             if !files.contains(&file.path()) {
@@ -957,7 +965,7 @@ impl Engine {
         let window = self.cfg.session_ttl_secs * 1000;
         let mut kept = 0;
         for r in records {
-            let Some(file) = Planted::at(&r.file) else {
+            let Some(file) = Planted::at(&r.file, self.decoys.dump_path) else {
                 continue;
             };
             let fresh = r.at <= now + 60_000 && now.saturating_sub(r.at) <= window;
@@ -1245,7 +1253,7 @@ impl Engine {
             // a used key names its file, and every machine that fetched that
             // file first hand is tied to it. No real visitor fetches `.env`,
             // `.git/config` or `.aws/credentials` from a website.
-            if let Some(file) = Planted::holding(f.kind, f.tag) {
+            if let Some(file) = Planted::holding(f.kind, f.tag, self.decoys.dump_path) {
                 let fetches = self.fetchers(file, &source, now);
                 evidence.insert("planted_in".into(), file.path().into());
                 evidence.insert("fetched_by".into(), self.fetched_by(&fetches));
@@ -1618,13 +1626,19 @@ impl Engine {
             // with keys is recorded. A HEAD carries no keys, and a fetch
             // another site made a browser send is never held against it.
             let file = normalize::file_path(&req.path);
-            handed = Planted::at(&file).filter(|_| method == "GET" && req.first_hand());
+            handed = Planted::at(&file, self.decoys.dump_path)
+                .filter(|_| method == "GET" && req.first_hand());
             respond::bait_file(
                 &self.keys,
                 &file,
                 SHARED,
                 self.site_host(req),
                 self.decoys.env.as_ref(),
+                Some(&respond::DumpBait {
+                    path: self.decoys.dump_path,
+                    role: &self.decoys.role,
+                    plain_role: &self.decoys.plain_role,
+                }),
             )
         } else {
             None
@@ -2119,6 +2133,7 @@ impl Engine {
                 "json_value": self.decoys.mass_value,
                 "role_header": self.decoys.role_header,
                 "role": self.decoys.role,
+                "dump_path": self.decoys.dump_path,
                 "spec_path": self.cfg.spec_decoy.then_some(&self.decoys.spec_path),
                 "spec_aliases": self.cfg.spec_decoy.then_some(&self.decoys.spec_aliases),
             },

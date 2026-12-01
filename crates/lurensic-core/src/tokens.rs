@@ -37,7 +37,7 @@ use crate::crypto::{
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Shape {
     /// The length of each honeytoken variant, indexed by the variant's number.
-    pub mixed: [usize; 9],
+    pub mixed: [usize; 10],
     pub canary: usize,
     /// The length of the random part of a decoy API cursor.
     pub cursor: usize,
@@ -69,14 +69,15 @@ impl Variant {
             | Variant::AdminPassword
             | Variant::GitDeployPassword
             | Variant::SmtpPassword
-            | Variant::EnvSecret => &PASSWORD_LENS,
+            | Variant::EnvSecret
+            | Variant::DumpToken => &PASSWORD_LENS,
         }
     }
 }
 
 impl Shape {
     pub fn derive(keys: &Keys) -> Shape {
-        let mut mixed = [0; 9];
+        let mut mixed = [0; 10];
         for (v, len) in mixed.iter_mut().enumerate().skip(1) {
             let Some(variant) = Variant::from_u8(v as u8) else {
                 continue;
@@ -123,6 +124,8 @@ pub enum Variant {
     /// Any other secret in a host-written `.env`, such as a token for a
     /// service Lurensic has no format for.
     EnvSecret = 8,
+    /// An API token in the fake database dump.
+    DumpToken = 9,
 }
 
 impl Variant {
@@ -136,6 +139,7 @@ impl Variant {
             6 => Variant::SmtpPassword,
             7 => Variant::SpecSandboxKey,
             8 => Variant::EnvSecret,
+            9 => Variant::DumpToken,
             _ => return None,
         })
     }
@@ -150,6 +154,7 @@ impl Variant {
             Variant::SmtpPassword => "env_smtp_password",
             Variant::SpecSandboxKey => "spec_sandbox_key",
             Variant::EnvSecret => "env_secret",
+            Variant::DumpToken => "dump_api_token",
         }
     }
 }

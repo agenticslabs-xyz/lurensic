@@ -3883,3 +3883,104 @@ fn a_role_header_from_before_a_secret_rotation_still_trips_the_wire() {
     let hit = &events_of(&i.events, "decoy.header")[0];
     assert_eq!(hit["evidence"]["previous_secret"], true);
 }
+
+/// The token column of the dump's api_tokens rows, in either dump format.
+fn dump_tokens(dump: &str) -> Vec<String> {
+    if let Some(rest) = dump.split("INSERT INTO `api_tokens` VALUES ").nth(1) {
+        let values = rest.split(";\n").next().unwrap();
+        return values
+            .split("),(")
+            .map(|row| {
+                row.split(',')
+                    .nth(3)
+                    .unwrap()
+                    .trim_matches('\'')
+                    .to_string()
+            })
+            .collect();
+    }
+    let rest = dump.split("COPY public.api_tokens").nth(1).unwrap();
+    rest.lines()
+        .skip(1)
+        .take_while(|l| *l != "\\.")
+        .map(|l| l.split('\t').nth(3).unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn the_fake_database_dump_matches_the_env_and_its_tokens_name_the_dump() {
+    for host_env in [
+        None,
+        Some(vec!["MYSQL_URL".to_string(), "API_KEY".to_string()]),
+    ] {
+        let (mut e, _) = engine(Mode::Protect, |c| {
+            c.containment.enabled = true;
+            c.bait_roles = vec!["customer".into(), "staff".into()];
+            if let Some(env) = &host_env {
+                c.bait_env = env.clone();
+            }
+        });
+        let m = e.manifest();
+        let dump_path = m["decoys"]["dump_path"].as_str().unwrap().to_string();
+        let fetcher = "203.0.113.9";
+        let env = respond_body(&e.inspect(&req(fetcher, "curl/8.9", "GET", "/.env")))
+            .unwrap()
+            .1;
+        let (status, dump) =
+            respond_body(&e.inspect(&req(fetcher, "curl/8.9", "GET", &dump_path))).unwrap();
+        assert_eq!(status, 200);
+        // The dump is from the same kind of database the fake .env points to.
+        let mysql = env.contains("mysql://") || env.contains("MYSQL");
+        assert_eq!(dump.starts_with("-- MySQL dump"), mysql, "{env}\n{dump}");
+        assert_eq!(dump.contains("PostgreSQL database dump"), !mysql);
+        // The admin row has the decoy role, the others the app's ordinary role.
+        assert!(
+            dump.contains("staff") && dump.contains("customer"),
+            "{dump}"
+        );
+        assert!(dump.contains("$2b$1"), "bcrypt hashes");
+        // The two tokens differ, and each is a tripwire that names the dump.
+        let tokens = dump_tokens(&dump);
+        assert_eq!(tokens.len(), 2, "{tokens:?}\n{dump}");
+        assert_ne!(tokens[0], tokens[1]);
+        let i = e.inspect(&with_header(
+            req("192.0.2.200", "curl/8.9", "GET", "/api/orders"),
+            "authorization",
+            &format!("Bearer {}", tokens[1]),
+        ));
+        let used = &events_of(&i.events, "honeytoken.used")[0]["evidence"];
+        assert_eq!(used["token_type"], "dump_api_token");
+        assert_eq!(used["planted_in"], dump_path.as_str());
+        let contained: Vec<&str> = i.contain.iter().map(|m| m.target.as_str()).collect();
+        assert!(contained.contains(&fetcher), "{contained:?}");
+        // The other dump paths get the app's own answer, but asking for them is still a signal.
+        for (n, other) in ["/backup.sql", "/dump.sql", "/db.sql", "/database.sql"]
+            .iter()
+            .filter(|p| **p != dump_path)
+            .enumerate()
+        {
+            let i = e.inspect(&req(
+                &format!("198.51.100.{}", 30 + n),
+                "curl/8.9",
+                "GET",
+                other,
+            ));
+            assert!(respond_body(&i).is_none(), "{other} is answered");
+            assert!(rules_of(&i.events).contains(&"bait.path".to_string()));
+        }
+    }
+}
+
+#[test]
+fn the_dump_path_skips_reserved_paths() {
+    let (e, _) = engine(Mode::Protect, |_| {});
+    let picked = e.manifest()["decoys"]["dump_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (other, _) = engine(Mode::Protect, |c| c.reserved_paths = vec![picked.clone()]);
+    assert_ne!(
+        other.manifest()["decoys"]["dump_path"].as_str().unwrap(),
+        picked
+    );
+}
