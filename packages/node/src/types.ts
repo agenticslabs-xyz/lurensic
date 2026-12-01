@@ -370,7 +370,7 @@ export interface LurensicOptions {
   store?: unknown;
   /** Where contained machines are enforced besides Lurensic itself, such as a blocklist file, a webhook or a CDN. */
   enforcers?: Enforcer[];
-  /** Max request body bytes inspected. Default 16 KiB. */
+  /** Max request body bytes inspected. Default 128 KiB, enough for the 100 KB JSON body Express accepts by default. */
   maxBodyBytes?: number;
   maxEventsPerMinute?: number;
   maxSessions?: number;

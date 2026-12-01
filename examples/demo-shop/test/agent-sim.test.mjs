@@ -232,7 +232,7 @@ test('persona 5, the informed agent, avoids the side bait and is caught by app-s
   const products = JSON.parse((await http('/api/products')).text);
   const field = Object.keys(products).find((k) => k !== 'products');
   assert.ok(field, 'the decoy field is in the product list');
-  await http(`/api/products?${field}=admin`);
+  await http(`/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`);
   // It also edits the hidden field of the login form.
   const loginPage = (await http('/login')).text;
   const [, name] = /<input type="hidden" name="([^"]+)"/.exec(loginPage);

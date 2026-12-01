@@ -72,7 +72,7 @@ test('a visitor lured by another site keeps their account and address, and a scr
   await send('/api/me', '203.0.113.83', AGENT_UA, {
     method: 'PATCH',
     headers: { cookie, 'content-type': 'application/json' },
-    body: JSON.stringify({ [field]: 'admin' }),
+    body: JSON.stringify({ [field]: 'eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9' }),
   });
   await app.lurensic.flush();
   assert.equal((await send('/api/me', '198.51.100.81', BROWSER, { headers: { cookie } })).status, 401, 'the account is locked');

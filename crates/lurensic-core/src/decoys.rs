@@ -144,6 +144,48 @@ fn pick_state_name(keys: &Keys, reserved: &[String]) -> String {
         })
 }
 
+/// Whether `value` is an edited copy of the decoy state `ours`, as an agent
+/// that decoded it and changed a flag sends. It decodes to a JSON object
+/// with at least one of our keys. A link with the field name, an empty value
+/// or `null` is not, so nobody can make a visitor trip the field with one.
+pub fn is_edited_state(value: &str, ours: &str) -> bool {
+    let decode = |s: &str| -> Option<serde_json::Map<String, serde_json::Value>> {
+        let bytes = b64_decode(s.trim())?;
+        match serde_json::from_slice(&bytes).ok()? {
+            serde_json::Value::Object(m) => Some(m),
+            _ => None,
+        }
+    };
+    let (Some(theirs), Some(ours)) = (decode(value), decode(ours)) else {
+        return false;
+    };
+    theirs.keys().any(|k| ours.contains_key(k))
+}
+
+/// Base64 in either alphabet, with or without padding.
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
 /// The decoy state field's value, fixed per deployment.
 fn state_value(keys: &Keys) -> String {
     let pick = |what: &str, from: &[&str]| {

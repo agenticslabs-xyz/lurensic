@@ -141,7 +141,7 @@ impl Default for Containment {
             enabled: false,
             trigger: Trigger::Tripwire,
             action: ContainAction::Shadow,
-            ttl_secs: 24 * 60 * 60,
+            ttl_secs: 60 * 60,
             allow: Vec::new(),
             max_entries: 10_000,
             shadow_cache_bytes: 4 * 1024 * 1024,

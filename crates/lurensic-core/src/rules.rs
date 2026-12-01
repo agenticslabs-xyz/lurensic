@@ -446,7 +446,6 @@ pub const CONTAINMENT_TRIPWIRES: &[&str] = &[
     "honeytoken.used",
     "decoy.param",
     "decoy.route",
-    "decoy.header",
     "tamper.sealed_value",
 ];
 rule!(

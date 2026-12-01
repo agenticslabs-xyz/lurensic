@@ -167,8 +167,56 @@ impl Request {
     /// third party cannot make visitors' browsers fetch it and get them tied to
     /// its keys. The file itself is the same for every request, as a static
     /// server's is.
+    /// Whether a browser sent this as a navigation or for a page element, as
+    /// its Fetch Metadata says. A crafted link, image or frame makes a
+    /// visitor's browser send such a request. Tools send no Fetch Metadata.
+    fn browser_driven(&self) -> bool {
+        if self.cross_site() {
+            return true;
+        }
+        let lower = |h: &str| self.header(h).map(|v| v.trim().to_ascii_lowercase());
+        if lower("sec-fetch-mode")
+            .is_some_and(|m| matches!(m.as_str(), "navigate" | "nested-navigate" | "no-cors"))
+        {
+            return true;
+        }
+        lower("sec-fetch-dest").is_some_and(|d| !matches!(d.as_str(), "" | "empty"))
+    }
+
+    /// Whether a page on another site could have made a visitor's browser
+    /// send this request without the app's consent. That is a cross-site
+    /// `GET`, `HEAD` or form `POST` with no `Authorization` header and no JSON
+    /// body. Anything else needs the app's own CORS approval first.
+    fn forgeable(&self) -> bool {
+        if !self.cross_site() || self.header("authorization").is_some() {
+            return false;
+        }
+        if !matches!(
+            self.method.to_ascii_uppercase().as_str(),
+            "GET" | "HEAD" | "POST"
+        ) {
+            return false;
+        }
+        let ct = self
+            .header("content-type")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        ct.is_empty()
+            || ct.starts_with("application/x-www-form-urlencoded")
+            || ct.starts_with("multipart/form-data")
+            || ct.starts_with("text/plain")
+    }
+
     fn first_hand(&self) -> bool {
         if self.cross_site() {
+            return false;
+        }
+        // A link to a planted file, sent by email or chat, makes whoever opens
+        // it fetch the file. Only a tool's own fetch ties a machine to its keys.
+        if self
+            .header("sec-fetch-mode")
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("navigate"))
+        {
             return false;
         }
         if self.header("sec-fetch-dest").is_some_and(|d| {
@@ -294,6 +342,27 @@ struct Hit {
     /// `canary.used`. Unkeyed rules raise one event per session.
     key: Option<String>,
     evidence: Map<String, Value>,
+}
+
+/// Whether a tripwire hit proves an attack that a real visitor's browser
+/// cannot be made to send. Such a hit contains the machine. Every other hit is
+/// still detected, flagged and handed to `onDetect`. A crafted link, image or
+/// form on another site can put a value in a URL or a form, so those contain
+/// only when a tool sent them. A header, a JSON body or a script's request
+/// needs the app's own consent, so a planted value there always contains.
+fn contains_on(req: &Request, hit: &Hit) -> bool {
+    if !rules::CONTAINMENT_TRIPWIRES.contains(&hit.rule.id) {
+        return false;
+    }
+    let location = hit
+        .evidence
+        .get("location")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match (hit.rule.id, location) {
+        (_, "query" | "path") | ("decoy.route", _) => !req.browser_driven(),
+        _ => !req.forgeable(),
+    }
 }
 
 #[derive(Default)]
@@ -907,6 +976,9 @@ impl Engine {
                 scan(v, "header");
             }
         }
+        // The raw text as well, so padding past the parameter caps hides nothing.
+        scan(&req.query, "query");
+        scan(&req.body, "body");
         found
     }
 
@@ -1195,16 +1267,21 @@ impl Engine {
             if matches!(p.loc, Loc::Query | Loc::Body) {
                 let current = std::iter::once((&self.decoys, false));
                 let old = self.previous.as_ref().map(|o| (&o.decoys, true));
-                for (decoys, previous) in current.chain(old) {
-                    let Some(name) = decoys.match_name(&p.name) else {
-                        continue;
-                    };
-                    // The JSON decoy field is echoed back unchanged by honest
-                    // clients that PUT whole objects; only a changed value is
-                    // a mass-assignment attempt. A client that kept an object
-                    // from before the rotation echoes the old field.
-                    let echoed = name == decoys.mass_field && p.value == decoys.mass_value;
-                    if !echoed {
+                let matched: Vec<(&Decoys, bool, &str)> = current
+                    .chain(old)
+                    .filter_map(|(d, previous)| d.match_name(&p.name).map(|n| (d, previous, n)))
+                    .collect();
+                // Clients that PUT whole objects send the decoy field back
+                // unchanged, and a client that kept an object from before a
+                // rotation sends the old one. Either is an echo.
+                let echoed = matched
+                    .iter()
+                    .any(|(d, _, n)| *n == d.mass_field && p.value == d.mass_value);
+                if let Some((decoys, previous, name)) = matched.first().copied() {
+                    // The state field trips only on an edited copy of the state.
+                    let tampered = name != decoys.mass_field
+                        || decoys::is_edited_state(&p.value, &decoys.mass_value);
+                    if !echoed && tampered {
                         let mut evidence = ev(&[
                             ("location", p.loc.as_str().into()),
                             ("param", sanitize(&p.name, 64).into()),
@@ -1215,7 +1292,6 @@ impl Engine {
                         }
                         hits.add(&rules::DECOY_PARAM, evidence);
                     }
-                    break;
                 }
             }
         }
@@ -1345,6 +1421,11 @@ impl Engine {
         }
         let mut events = Vec::new();
         let rules: Vec<&'static str> = hits.0.iter().map(|h| h.rule.id).collect();
+        let containing = hits
+            .0
+            .iter()
+            .find(|h| contains_on(req, h))
+            .map(|h| h.rule.id);
         let (score, state) = self.apply(&sid, &source, now, hits.0, &ctx, &mut events);
         self.sessions.note_ip(&sid, &req.ip);
         // Events about a linked machine name that machine in `source`, so a
@@ -1374,18 +1455,13 @@ impl Engine {
         // itself is already contained.
         let mut contain = Vec::new();
         if self.cfg.containment.enabled {
-            let tripwire = rules
-                .iter()
-                .copied()
-                .find(|r| rules::CONTAINMENT_TRIPWIRES.contains(r));
-            let reason = tripwire.or_else(|| {
-                (self.cfg.containment.trigger == Trigger::Flagged && state == State::Flagged)
-                    .then_some(rules::SESSION_FLAGGED.id)
+            let reason = containing.or_else(|| {
+                (self.cfg.containment.trigger == Trigger::Flagged
+                    && state == State::Flagged
+                    && !req.browser_driven())
+                .then_some(rules::SESSION_FLAGGED.id)
             });
-            // A cross-site request may be a forgery that makes an innocent
-            // visitor's browser trip the wire. It is still detected and
-            // logged, but it does not contain the visitor's machine.
-            if let Some(reason) = reason.filter(|_| !req.cross_site()) {
+            if let Some(reason) = reason {
                 contain.extend(self.start_containment(
                     &source,
                     &req.ip,
@@ -1422,6 +1498,14 @@ impl Engine {
             && self.contained.is_contained(&source, now)
             && !net::allowed(&self.allow, &req.ip)
             && !self.is_proxy(&req.ip);
+        // A contained machine that keeps attacking stays contained. Its window
+        // starts again with every detection it raises.
+        if contained {
+            if let Some(rule) = rules.first() {
+                let ttl = self.cfg.containment.ttl_secs * 1000;
+                self.contained.contain(&source, "", false, rule, now, ttl);
+            }
+        }
 
         let mut inspection = Inspection {
             session: sid,

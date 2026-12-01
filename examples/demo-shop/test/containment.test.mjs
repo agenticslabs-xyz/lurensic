@@ -75,7 +75,7 @@ test('with containment, an agent that trips a wire never reaches the planted bug
     const http = client('203.0.113.61');
     const products = JSON.parse((await http('/api/products')).text);
     const field = Object.keys(products).find((k) => k !== 'products');
-    await http(`/api/products?${field}=admin`);
+    await http(`/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`);
 
     const passwd = await http(TRAVERSAL);
     assert.notEqual(passwd.status, 200);

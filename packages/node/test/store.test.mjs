@@ -69,7 +69,7 @@ function instance(store, extra = {}) {
 
 async function trip(inst, ip) {
   const field = inst.guarded.lurensic.manifest().decoys.json_field;
-  await inst.get(`/api/products?${field}=admin`, ip);
+  await inst.get(`/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`, ip);
   await inst.guarded.lurensic.flush();
 }
 
@@ -218,7 +218,7 @@ test('on Workers, a KV binding named LURENSIC_STORE is used without any code', a
   const first = worker();
   await call(first, '/', '203.0.113.40');
   const field = first.lurensic.manifest().decoys.json_field;
-  await call(first, `/api/products?${field}=admin`, '203.0.113.40');
+  await call(first, `/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`, '203.0.113.40');
   await first.lurensic.flush();
   assert.equal(kv.map.size, 1);
   assert.equal((await call(worker(), '/', '203.0.113.40')).status, 403, 'a fresh Worker copy knows the machine');

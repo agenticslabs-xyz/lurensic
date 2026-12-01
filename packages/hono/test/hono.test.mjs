@@ -105,7 +105,7 @@ test('a contained machine never reaches the routes', async () => {
   const home = await call(app, '/', {}, '198.51.100.40');
   await call(app, '/nothing-here', {}, '198.51.100.40');
   const field = mw.lurensic.manifest().decoys.json_field;
-  assert.equal((await call(app, `/api/products?${field}=admin`, {}, '203.0.113.77')).status, 404);
+  assert.equal((await call(app, `/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`, {}, '203.0.113.77')).status, 404);
   const before = { ...hits };
   const strip = (s) => s.replace(/<!--[\s\S]*?-->\n?/g, '');
   assert.equal(strip((await call(app, '/', {}, '203.0.113.77')).body), strip(home.body), 'the shadow serves the public page');

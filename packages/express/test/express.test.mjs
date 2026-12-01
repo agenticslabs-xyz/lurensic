@@ -243,7 +243,7 @@ test('form decoys add a hidden field to POST forms and catch an edited value', a
     const post = (body, ua) =>
       fetchRaw(server.base, '/signup', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': ua }, body });
     await post(`${name}=${value}&email=a%40b.c`, 'browser');
-    await post(`${name}=admin&email=a%40b.c`, 'agent');
+    await post(`${name}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9&email=a%40b.c`, 'agent');
     await mw.lurensic.flush();
     const hits = mem.events.filter((e) => e.rule === 'decoy.param');
     assert.deepEqual(hits.map((e) => e.source.user_agent), ['agent'], 'only the edited value is a detection');
@@ -286,7 +286,7 @@ test('a contained machine never reaches the application handlers', async () => {
 
     const attacker = as('203.0.113.77');
     const field = mw.lurensic.manifest().decoys.json_field;
-    const trip = await attacker(`/api/products?${field}=admin`);
+    const trip = await attacker(`/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`);
     assert.equal(trip.status, 404, 'the tripping request is answered by the shadow');
     const before = { ...hits };
 
@@ -313,7 +313,7 @@ test('block containment answers 403 and observe mode never contains', async () =
     const server = await listen(buildApp(mw));
     try {
       const field = mw.lurensic.manifest().decoys.json_field;
-      await fetchRaw(server.base, `/api/me?${field}=admin`);
+      await fetchRaw(server.base, `/api/me?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`);
       const res = await fetchRaw(server.base, '/');
       assert.equal(res.status, expected, mode);
     } finally {
@@ -340,7 +340,7 @@ test('clientAddress lets the core resolve the client address and ignores forged 
     const server = await listen(buildApp(mw));
     try {
       const field = mw.lurensic.manifest().decoys.json_field;
-      await fetchRaw(server.base, `/api/me?${field}=admin`, { headers });
+      await fetchRaw(server.base, `/api/me?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`, { headers });
       assert.deepEqual(mw.lurensic.contained().map((m) => m.target), expected ? [expected] : [], JSON.stringify(clientAddress));
       assert.equal(warnings.some((w) => w.includes('clientAddress does not list')), expected === null, 'the unlisted proxy is named once');
     } finally {
@@ -370,7 +370,7 @@ test('on Render, Lurensic uses the Render setting by itself, and LURENSIC_PROXY 
     const server = await listen(buildApp(mw));
     try {
       const field = mw.lurensic.manifest().decoys.json_field;
-      await fetchRaw(server.base, `/api/me?${field}=admin`, { headers });
+      await fetchRaw(server.base, `/api/me?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`, { headers });
       assert.deepEqual(mw.lurensic.contained().map((m) => m.target), expected ? [expected] : [], JSON.stringify(options));
     } finally {
       await server.close();
@@ -402,7 +402,7 @@ test('with a store, a machine contained by one instance is blocked by another', 
   const as = (ip) => ({ headers: { 'x-forwarded-for': ip } });
   try {
     const field = firstMw.lurensic.manifest().decoys.json_field;
-    await fetchRaw(first.base, `/api/products?${field}=admin`, as('203.0.113.60'));
+    await fetchRaw(first.base, `/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`, as('203.0.113.60'));
     await firstMw.lurensic.flush();
     assert.equal(map.size, 1);
     assert.equal((await fetchRaw(second.base, '/', as('203.0.113.60'))).status, 403);

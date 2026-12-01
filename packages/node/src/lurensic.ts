@@ -335,7 +335,7 @@ export class Lurensic {
     const env = options.env ?? processEnv();
     const envMode = env.LURENSIC_MODE;
     this.mode = options.mode ?? (envMode === 'protect' || envMode === 'observe' ? envMode : 'observe');
-    this.maxBodyBytes = options.maxBodyBytes ?? 16 * 1024;
+    this.maxBodyBytes = options.maxBodyBytes ?? 128 * 1024;
     this.instanceId = options.instanceId ?? randomHex(6);
     // `sinks` is the name before 0.4.0.
     const destinations = [...(options.destinations ?? options.sinks ?? [consoleDestination()])];
