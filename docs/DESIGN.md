@@ -564,7 +564,7 @@ The next planned optimisations are a binary envelope and Aho-Corasick matching f
 | `enabled` | `true` | `LURENSIC_DISABLED=1` also disables Lurensic |
 | `decoys.html`, `decoys.json`, `decoys.forms`, `decoys.baitFiles`, `decoys.routes` | `true`, `false`, `false`, `true`, `true` | Protect mode features |
 | `site` | `LURENSIC_SITE`, else the first real host name seen | The site's public host name, which decoys name in fake files and records. Pinned so decoys never change with the Host header. Set it when several copies of the app run |
-| `decoys.comment` | `LURENSIC_COMMENT`, else a built-in wording | The host's own wording for the bait comment, which holds no key. `{file}` (becomes `.env`) or `{name}` (the key's name in it) is required, `{route}`, `{param}` and `{build}` are optional. A comment with `<`, `>`, `--` or `{key}`, or without `{file}` or `{name}`, is reported and a built-in wording is used |
+| `decoys.comment` | `LURENSIC_COMMENT`, else a built-in wording | The host's own wording for the bait comment, which holds no key. `{file}` (becomes `.env`) or `{name}` (the key's name in it) is required, `{route}`, `{param}` and `{build}` are optional. A comment with `<`, `>`, `--` or `{key}`, without `{file}` or `{name}`, or with words aimed at an AI agent such as `ignore previous` or `curl`, is reported and a built-in wording is used |
 | `decoys.spec` | `false` | The decoy API description. `LURENSIC_DECOYS` (`json`, `forms`, `spec` or `all`) turns the opt-in decoys on from the environment. Settings in code take precedence |
 | `decoys.reservedPaths`, `decoys.reservedNames` | `[]` | Real paths and names that decoys must avoid |
 | `tarpit` | `false` | `true` or `{ minMs, maxMs }` |

@@ -543,6 +543,18 @@ mod tests {
     }
 
     #[test]
+    fn no_built_in_comment_reads_as_a_message_to_an_agent() {
+        for opener in COMMENT_OPENERS {
+            for body in COMMENT_BODIES.iter().chain(ROUTE_BODIES) {
+                for closer in COMMENT_CLOSERS {
+                    let c = format!("{opener}{body}{closer}");
+                    assert_eq!(crate::config::addresses_ai(&c), None, "{c}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn html_decoration_only_for_documents() {
         assert!(decorate_html("<p>fragment</p>", "<!-- x -->", 0).is_none());
         let out = decorate_html(

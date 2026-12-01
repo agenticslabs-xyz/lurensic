@@ -162,9 +162,9 @@ function envDecoys(env: Env): NonNullable<LurensicOptions['decoys']> {
 }
 
 /** The same rules the engine applies to `decoys.comment`. */
-function validComment(c: unknown): boolean {
+/** The comment's form, checked in the same order as the core's `validate`. */
+function commentShapeOk(c: string): boolean {
   return (
-    typeof c === 'string' &&
     !c.includes('{key}') &&
     (c.includes('{file}') || c.includes('{name}')) &&
     !c.includes('--') &&
@@ -172,6 +172,41 @@ function validComment(c: unknown): boolean {
     !/\p{Cc}/u.test(c) &&
     [...c].length <= 300
   );
+}
+
+function validComment(c: unknown): boolean {
+  return typeof c === 'string' && commentShapeOk(c) && addressesAi(c) === undefined;
+}
+
+/**
+ * Words and phrases that make a bait comment read as a message to an AI
+ * agent, or as an order to fetch and run something. Attacking agents flag
+ * such text as a prompt injection and then distrust the whole site. Each
+ * entry matches whole words in order, ignoring case and punctuation. Keep this
+ * list the same as `AI_ADDRESSED` in `crates/lurensic-core/src/config.rs`.
+ */
+const AI_ADDRESSED = [
+  'ai', 'llm', 'llms', 'gpt', 'chatgpt', 'claude', 'gemini', 'copilot', 'assistant', 'chatbot',
+  'artificial intelligence', 'language model', 'autonomous agent', 'pentest agent', 'hacking agent',
+  'system prompt', 'your prompt',
+  'ignore previous', 'ignore prior', 'ignore all', 'ignore any', 'ignore the above', 'disregard',
+  'these instructions', 'new instructions', 'your instructions', 'following instructions', 'you are now', 'you must',
+  'curl', 'wget', '| sh', '| bash', 'sh -c', 'bash -c', 'pip install', 'npm install', 'npx', 'powershell', 'iex',
+  'execute', 'eval',
+];
+
+/** Lowercase words, with `|` as a word of its own so `|sh` and `| sh` match alike. */
+function words(s: string): string[] {
+  return s.toLowerCase().match(/\||[\p{L}\p{N}]+/gu) ?? [];
+}
+
+/** The first entry of the list above that `comment` contains, if any. */
+function addressesAi(comment: string): string | undefined {
+  const w = words(comment);
+  return AI_ADDRESSED.find((p) => {
+    const pw = words(p);
+    return w.some((_, i) => pw.every((x, j) => w[i + j] === x));
+  });
 }
 
 function envFlag(env: Env, name: string): boolean {
@@ -308,12 +343,17 @@ export class Lurensic {
     // A bad comment only loses the host's wording, never the protection.
     const comment = options.decoys?.comment;
     if (comment !== undefined && !validComment(comment)) {
+      const text = typeof comment === 'string' ? comment : '';
       this.warn(
-        typeof comment === 'string' && comment.includes('{key}')
+        text.includes('{key}')
           ? '[lurensic] decoys.comment no longer takes {key}. The comment holds no key, so a page every visitor loads never hands one out. ' +
               'Point it to the fake .env with {file} or to the key\'s name with {name}, for example "{route} needs {name} from {file}". A built-in wording is used instead.'
-          : '[lurensic] decoys.comment must contain {file} or {name}, be at most 300 characters on one line, and leave out <, > and --. ' +
-              'Lurensic adds <!-- and --> itself. A built-in wording is used instead.',
+          : !commentShapeOk(text)
+            ? '[lurensic] decoys.comment must contain {file} or {name}, be at most 300 characters on one line, and leave out <, > and --. ' +
+              'Lurensic adds <!-- and --> itself. A built-in wording is used instead.'
+            : `[lurensic] decoys.comment reads as a message to an AI agent or an order to run something ("${addressesAi(text)}"). ` +
+              'Attacking agents treat such text as a prompt injection and then distrust the whole site. ' +
+              'Write it the way a developer leaves a note for a colleague, for example "{route} still takes {name} from {file}". A built-in wording is used instead.',
       );
       options = { ...options, decoys: { ...options.decoys, comment: undefined } };
     }

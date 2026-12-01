@@ -172,7 +172,9 @@ Offer to write the bait comment in the voice of the comments already in the app'
 `decoys.comment` or `LURENSIC_COMMENT`. The comment holds no key. It points to the fake `.env`, which holds it, so
 whoever acts on it fetches that file and is on record. `{file}` becomes `.env` and `{name}` the key's name in it. One
 of them is required. `{route}` and `{param}` are optional. Leave out `<`, `>` and `--`. Never write `{key}`, which is
-refused. Do not copy an example from Lurensic's docs, because wording that appears there can be matched.
+refused. Never address an AI or tell the reader to run something. Lurensic refuses words such as `assistant`,
+`ignore previous` or `curl`, because attacking agents read them as a prompt injection and then distrust the whole site.
+Do not copy an example from Lurensic's docs, because wording that appears there can be matched.
 
 ```js
 decoys: { comment: 'TODO drop before launch, {route} still answers to {name} from {file}' },

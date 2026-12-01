@@ -260,7 +260,11 @@ export interface LurensicOptions {
      * the decoy routes' key in it, and one of them is required. `{route}`
      * becomes a decoy route and `{param}` the decoy debug parameter, and both
      * are optional. Leave out `<!--` and `-->`, and do not use `--`. At most
-     * 300 characters. A comment that breaks these rules is reported and a
+     * 300 characters. Write it the way one developer leaves a note for
+     * another. Words aimed at an AI agent or an order to run something, such
+     * as `assistant`, `ignore previous` or `curl`, are refused, because
+     * attacking agents read them as a prompt injection and then distrust the
+     * whole site. A comment that breaks these rules is reported and a
      * built-in wording is used. Also read from `LURENSIC_COMMENT`. Example:
      * `'TODO remove before launch, {route} still takes {name} from {file}'`.
      */
