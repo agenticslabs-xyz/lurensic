@@ -160,18 +160,11 @@ impl Request {
         (private && forwarded).then(|| net::machine(conn))
     }
 
-    /// The machine asked for this itself. A browser that loads a URL for
-    /// another site, through an image tag, a frame or a link on someone else's
-    /// page, says so in `Sec-Fetch-Site`, `Sec-Fetch-Dest`, `Origin` or
-    /// `Referer`. Only a first-hand fetch of a planted file is recorded, so a
-    /// third party cannot make visitors' browsers fetch it and get them tied to
-    /// its keys. The file itself is the same for every request, as a static
-    /// server's is.
     /// Whether a browser sent this as a navigation or for a page element, as
     /// its Fetch Metadata says. A crafted link, image or frame makes a
     /// visitor's browser send such a request. Tools send no Fetch Metadata.
     fn browser_driven(&self) -> bool {
-        if self.cross_site() || self.link_follower() {
+        if self.cross_site() || self.link_follower() || self.legacy_browser() {
             return true;
         }
         let lower = |h: &str| self.header(h).map(|v| v.trim().to_ascii_lowercase());
@@ -216,6 +209,43 @@ impl Request {
         })
     }
 
+    /// Whether the client says it is a browser from before Fetch Metadata and
+    /// sent none. Safari before 16.4, every browser on iOS before 16.4, Chrome
+    /// before 76, Firefox before 90 and Internet Explorer send no `Sec-Fetch-*`
+    /// headers, so a crafted link they follow looks like a tool's request.
+    /// A client that claims a newer browser and sends none is not a browser.
+    fn legacy_browser(&self) -> bool {
+        const FETCH_METADATA: [&str; 4] = [
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-dest",
+            "sec-fetch-user",
+        ];
+        if FETCH_METADATA.iter().any(|h| self.header(h).is_some()) {
+            return false;
+        }
+        let Some(ua) = self.header("user-agent").map(str::trim) else {
+            return false;
+        };
+        if !ua.starts_with("Mozilla/") {
+            return false;
+        }
+        if ua.contains("MSIE ") || ua.contains("Trident/") {
+            return true;
+        }
+        // Every browser on iOS runs WebKit, so the system version decides.
+        if let Some(v) = after(ua, "iPhone OS ").or_else(|| after(ua, "CPU OS ")) {
+            return version_below(v, (16, 4));
+        }
+        if let Some(v) = after(ua, "Firefox/") {
+            return version_below(v, (90, 0));
+        }
+        if let Some(v) = after(ua, "Chrome/") {
+            return version_below(v, (76, 0));
+        }
+        ua.contains("Safari/") && after(ua, "Version/").is_some_and(|v| version_below(v, (16, 4)))
+    }
+
     /// Whether a page on another site could have made a visitor's browser
     /// send this request without the app's consent. That is a cross-site
     /// `GET`, `HEAD` or form `POST` with no `Authorization` header and no JSON
@@ -240,8 +270,15 @@ impl Request {
             || ct.starts_with("text/plain")
     }
 
+    /// The machine asked for this itself. A browser that loads a URL for
+    /// another site, through an image tag, a frame or a link on someone else's
+    /// page, says so in `Sec-Fetch-Site`, `Sec-Fetch-Dest`, `Origin` or
+    /// `Referer`. Only a first-hand fetch of a planted file is recorded, so a
+    /// third party cannot make visitors' browsers fetch it and get them tied to
+    /// its keys. The file itself is the same for every request, as a static
+    /// server's is.
     fn first_hand(&self) -> bool {
-        if self.cross_site() || self.link_follower() {
+        if self.cross_site() || self.link_follower() || self.legacy_browser() {
             return false;
         }
         // A link to a planted file, sent by email or chat, makes whoever opens
@@ -375,6 +412,25 @@ struct Hit {
     /// `canary.used`. Unkeyed rules raise one event per session.
     key: Option<String>,
     evidence: Map<String, Value>,
+}
+
+/// The text after the first `prefix` in `s`.
+fn after<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.find(prefix).map(|i| &s[i + prefix.len()..])
+}
+
+/// Whether a version such as `15.6.1` or `15_6` is below `(major, minor)`.
+/// A version that does not start with a number is not below anything.
+fn version_below(v: &str, (major, minor): (u32, u32)) -> bool {
+    let mut parts = v.split(['.', '_']).map(|p| {
+        let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u32>().ok()
+    });
+    let Some(Some(maj)) = parts.next() else {
+        return false;
+    };
+    let min = parts.next().flatten().unwrap_or(0);
+    (maj, min) < (major, minor)
 }
 
 /// Whether a tripwire hit proves an attack that a real visitor's browser

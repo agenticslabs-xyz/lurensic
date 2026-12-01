@@ -206,7 +206,7 @@ resolving.
 **Decoy parameters.** Each deployment has two decoy names. One is a debug parameter mentioned in bait comments. The
 other is a field added to JSON object responses and, as a hidden input, to POST forms (both opt-in). Its value is
 unsigned state, JSON in base64url holding a role, an MFA flag and a plan. The name reads as state a framework keeps,
-such as `_state` or `_view_state`. Real forms never use such a name for user data, as they use `state` in an
+such as `_state` or `_view_state`. It never matches a field real forms use for user data, such as `state` in an
 address. The field goes first or last in a JSON object, as the secret chooses. Only an edited copy of the state trips
 the wire. It has to decode to the deployment's own state with a value changed. Real clients that send whole objects
 back with PUT send the value unchanged, as do browsers that submit a form. An empty or `null` value is ignored. The
@@ -230,8 +230,8 @@ their id. Only the bait comment can be written by the host, with `decoys.comment
 wording appears nowhere in this code. The host can also give the fake `.env` the app's own variable names, with
 `decoys.bait` (or `LURENSIC_BAIT`), as `lurensic bait init` writes them from `.env.example`. Each name gets a value in
 the format real values of that name have, such as a Postgres URL for `DATABASE_URL` or `sk_live_` and a key for
-`STRIPE_SECRET_KEY`. A name with no such value is left out, such as a key for a service whose key format Lurensic
-does not make. Every secret gets its own value, because two names sharing one would mark the file. One name holds the
+`STRIPE_SECRET_KEY`. Names without a recognisable format stay out of the fake file. `lurensic bait preview` lists
+them. Every secret gets its own value, because two names sharing one would mark the file. One name holds the
 decoy routes' key and one the session secret. When the list has no name for either, Lurensic adds one. Records and
 the decoy description are always assembled from the secret's choices.
 
@@ -295,9 +295,8 @@ rise with their ids, tokens come after their owners and the dump is completed af
 checks such things. Paths in `reservedPaths` are never served.
 
 **Package registry token.** `/.npmrc` points the app's package scope at a private registry on a subdomain of the
-site, as a self-hosted Verdaccio is set up. Its token is a honeytoken of type `npmrc_registry_token`. An npm token in
-npm's own format would carry a checksum Lurensic cannot make. It would also be used against npm's registry, where
-Lurensic never sees it. A token tried anywhere on the app names the `.npmrc` and every machine that fetched it.
+site, as a self-hosted Verdaccio is set up. Its token is a honeytoken of type `npmrc_registry_token`. A token tried
+anywhere on the app names the `.npmrc` and every machine that fetched it.
 
 **Rotating the secret.** `previousSecret` (or `LURENSIC_SECRET_PREVIOUS`) holds the secret used before the last
 rotation. The engine derives the old decoys and keys from it and only checks against them. A honeytoken, canary,
@@ -428,7 +427,7 @@ detection. It is off by default and enforced in protect mode only. In observe mo
 `decoy.route` and `tamper.sealed_value`, which real visitors never touch. Each one contains only when it arrives in
 a place that a link, a form or an image tag on another site cannot put it. A decoy route, or a planted key or edited
 state in a URL, contains the sender unless a browser fetched it for a page, a link or an image, or a link preview or
-search crawler fetched it. A planted key or edited state in a header or a JSON body contains the sender unless another
+search crawler fetched it. A browser from before Fetch Metadata, such as Safari before 16.4, counts as a browser. A browser from before Fetch Metadata, such as Safari before 16.4, counts as a browser. A planted key or edited state in a header or a JSON body contains the sender unless another
 site could have made a browser send that request without a preflight. `decoy.header` raises an event but never
 contains on its own. With `trigger: 'flagged'`, a session that reaches the flagged state through accumulated signals
 from a client other than a browser also starts containment. The request that trips the wire is already contained,

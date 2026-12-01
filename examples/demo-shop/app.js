@@ -131,6 +131,8 @@ function redactQuery(q) {
  * @param demo.respond act on tripwires through `onDetect`, blocking the
  *   sender's address and locking the account when that is safe. Blocked
  *   requests carry `blocked` in the access log with the rule that caused it.
+ * @param demo.received optional function that receives the method, path and
+ *   parsed body of each request as the app's handlers see it, after Lurensic.
  */
 export function createApp(lurensicOptions = {}, demo = {}) {
   const app = express();
@@ -223,6 +225,12 @@ export function createApp(lurensicOptions = {}, demo = {}) {
     }),
   });
   app.use(guard);
+  if (demo.received) {
+    app.use((req, _res, next) => {
+      demo.received({ method: req.method, path: req.path, body: req.body });
+      next();
+    });
+  }
 
   app.get('/healthz', (_req, res) => res.json({ ok: true }));
 

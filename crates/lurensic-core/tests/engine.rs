@@ -4339,6 +4339,63 @@ fn link_previews_and_crawlers_following_a_crafted_link_are_never_contained() {
 }
 
 #[test]
+fn browsers_from_before_fetch_metadata_are_never_contained_by_a_crafted_link() {
+    let (mut e, _, route) = contain_engine(Mode::Protect, |_| {});
+    let env = respond_body(&e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let key = env_credential(&env).to_string();
+    let links = [
+        "/.env".to_string(),
+        route.clone(),
+        format!("/search?q={key}"),
+    ];
+    let old = [
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6.1 Safari/605.1.15",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 15_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Mobile/15E148 Safari/604.1",
+        "Mozilla/5.0 (iPad; CPU OS 16_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/119.0 Mobile/15E148 Safari/604.1",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/70.0.3538.102 Safari/537.36 Edge/18.19045",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:85.0) Gecko/20100101 Firefox/85.0",
+        "Mozilla/5.0 (Windows NT 10.0; WOW64; Trident/7.0; rv:11.0) like Gecko",
+    ];
+    for (n, ua) in old.iter().enumerate() {
+        let ip = format!("198.51.100.{}", 80 + n);
+        for link in &links {
+            let i = e.inspect(&req(&ip, ua, "GET", link));
+            assert!(!i.contain.iter().any(|m| m.target == ip), "{ua} {link}");
+        }
+    }
+    // A tool that claims a current browser and sends no Fetch Metadata is
+    // not a browser, so the decoy route contains it.
+    let new = [
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+        "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
+    ];
+    for (n, ua) in new.iter().enumerate() {
+        let ip = format!("203.0.113.{}", 90 + n);
+        let i = e.inspect(&req(&ip, ua, "GET", &route));
+        assert!(i.contain.iter().any(|m| m.target == ip), "{ua}");
+    }
+    // The old browsers that opened the planted file are not tied to its key.
+    let r = with_header(
+        req("203.0.113.99", "curl/8.9", "GET", "/api/orders"),
+        "authorization",
+        &format!("Bearer {key}"),
+    );
+    e.inspect(&r);
+    let contained: Vec<String> = e.contained_list(T0).into_iter().map(|m| m.target).collect();
+    assert!(
+        contained.iter().any(|t| t == "203.0.113.20"),
+        "{contained:?}"
+    );
+    assert!(
+        !contained.iter().any(|t| t.starts_with("198.51.100.")),
+        "{contained:?}"
+    );
+}
+
+#[test]
 fn an_empty_or_null_state_field_is_not_a_trip() {
     let (mut e, _) = engine(Mode::Protect, |c| c.json_decoys = true);
     let field = e.manifest()["decoys"]["json_field"]

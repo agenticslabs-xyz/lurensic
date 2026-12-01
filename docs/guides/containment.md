@@ -52,8 +52,8 @@ Containment blocks addresses, so Lurensic makes it hard to get someone else bloc
 - **Forged address headers.** Lurensic only uses `X-Forwarded-For` and `CF-Connecting-IP` from hops you trust. See
   [Behind a proxy or CDN](behind-a-proxy.md).
 - **Crafted links and forms.** An attacker can put a decoy route or a planted key in a link, an image tag or a form
-  on another site. Lurensic never contains a browser, link preview or search crawler that follows such a link. It
-  never contains a request another site made a browser send either. The detection is still logged.
+  on another site. Lurensic never contains a browser, link preview or search crawler that follows such a link.
+  Requests another site made a browser send never contain either. The detection is still logged.
 - **The doctor.** `lurensic doctor` never touches a tripwire, so checking your setup never contains you.
 
 ## The shadow
