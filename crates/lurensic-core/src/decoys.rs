@@ -33,18 +33,69 @@ const PARAM_A: &[&str] = &[
     "debug", "trace", "verbose", "dev", "legacy", "preview", "internal",
 ];
 const PARAM_B: &[&str] = &["_override", "_mode", "_bypass", "_unlock", "_access"];
-const FIELD_A: &[&str] = &[
-    "internal", "legacy", "staff", "ops", "account", "support", "billing",
+/// Names for the decoy state field. Each reads as state a framework keeps
+/// between requests. None is a name real forms use for user data, such as
+/// `state` in an address, so an honest visitor never sends one changed.
+const STATE_NAMES: &[&str] = &[
+    "_state",
+    "__state",
+    "form_state",
+    "_form_state",
+    "_ctx",
+    "__ctx",
+    "_view_state",
 ];
-const FIELD_B: &[&str] = &[
-    "_role",
-    "_scope",
-    "_tier",
-    "_flags",
-    "_level",
-    "_access_level",
-];
-const FIELD_VALUES: &[&str] = &["standard", "member", "basic", "default", "user"];
+/// The state the field carries, as unsigned JSON in base64url. Agents decode
+/// state like this and flip a role or an MFA flag to escalate, and any change
+/// to the value is a tripwire.
+const STATE_ROLE_KEYS: &[&str] = &["role", "user_role", "access"];
+const STATE_ROLES: &[&str] = &["member", "customer", "user", "basic", "standard"];
+const STATE_MFA_KEYS: &[&str] = &["mfa_required", "mfa", "require_2fa", "two_factor"];
+const STATE_PLAN_KEYS: &[&str] = &["plan", "tier"];
+const STATE_PLANS: &[&str] = &["free", "basic", "standard", "starter"];
+
+/// The decoy state field's name, skipping names the app reserved.
+fn pick_state_name(keys: &Keys, reserved: &[String]) -> String {
+    let start = keys.u32("decoy/field/name", &[]) as usize;
+    (0..STATE_NAMES.len())
+        .map(|i| STATE_NAMES[(start + i) % STATE_NAMES.len()])
+        .find(|n| !reserved.iter().any(|r| r.eq_ignore_ascii_case(n)))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "_s{}",
+                &hex(&keys.mac("decoy/field/name", &[b"fallback"]))[..4]
+            )
+        })
+}
+
+/// The decoy state field's value, fixed per deployment.
+fn state_value(keys: &Keys) -> String {
+    let pick = |what: &str, from: &[&str]| {
+        keys.pick("decoy/field/state", &[what.as_bytes()], from)
+            .to_string()
+    };
+    let mut parts = vec![
+        format!(
+            "\"{}\":\"{}\"",
+            pick("role-key", STATE_ROLE_KEYS),
+            pick("role", STATE_ROLES)
+        ),
+        format!("\"{}\":true", pick("mfa-key", STATE_MFA_KEYS)),
+        format!(
+            "\"{}\":\"{}\"",
+            pick("plan-key", STATE_PLAN_KEYS),
+            pick("plan", STATE_PLANS)
+        ),
+    ];
+    let order = keys.u32("decoy/field/state", &[b"order"]) as usize;
+    let n = parts.len();
+    parts.rotate_left(order % n);
+    if order % 4 == 0 {
+        parts.insert(0, format!("\"v\":{}", 1 + (order >> 2) % 2));
+    }
+    crate::crypto::base64url(format!("{{{}}}", parts.join(",")).as_bytes())
+}
 /// Where API descriptions are commonly published. The description is served
 /// at one of the first two, the paths agents try first, chosen per
 /// deployment. The others redirect to it, the way documentation middleware
@@ -149,10 +200,8 @@ pub fn derive(keys: &Keys, reserved_paths: &[String], reserved_names: &[String])
     Decoys {
         routes,
         debug_param: pick_name(keys, "decoy/param", PARAM_A, PARAM_B, reserved_names),
-        mass_field: pick_name(keys, "decoy/field", FIELD_A, FIELD_B, reserved_names),
-        mass_value: keys
-            .pick("decoy/field/value", &[], FIELD_VALUES)
-            .to_string(),
+        mass_field: pick_state_name(keys, reserved_names),
+        mass_value: state_value(keys),
         build_id: hex(&keys.mac("decoy/build", &[])[..4])[..7].to_string(),
         spec_path,
         spec_aliases,
@@ -225,7 +274,7 @@ impl Decoys {
     }
 
     /// Is `name` (a query/body/JSON key) one of our decoy names?
-    /// Accepts bracket notation such as `user[internal_scope]`.
+    /// Accepts bracket notation such as `user[_state]`.
     pub fn match_name(&self, name: &str) -> Option<&str> {
         let n = name.to_ascii_lowercase();
         let n = n.trim_end_matches(']');

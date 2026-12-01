@@ -3619,3 +3619,87 @@ fn a_bad_host_env_is_refused() {
         );
     }
 }
+
+const B64URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn b64url_decode(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut buf, mut bits) = (0u32, 0);
+    for c in s.bytes() {
+        buf = (buf << 6) | B64URL.iter().position(|&x| x == c).expect("base64url") as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    out
+}
+
+fn b64url_encode(b: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in b.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &x)| n | (x as u32) << (16 - 8 * i));
+        for i in 0..=chunk.len() {
+            out.push(B64URL[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+#[test]
+fn the_decoy_field_is_unsigned_state_and_any_edit_to_it_trips_the_wire() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.form_decoys = true);
+    let m = e.manifest();
+    let field = m["decoys"]["json_field"].as_str().unwrap().to_string();
+    let value = m["decoys"]["json_value"].as_str().unwrap().to_string();
+    // The name reads as framework state, never as a field real forms use.
+    assert!(field.starts_with('_') || field == "form_state", "{field}");
+    // The value decodes to JSON with a role and an MFA flag, the parts an agent flips.
+    let state: Value =
+        serde_json::from_slice(&b64url_decode(&value)).expect("state is base64url JSON");
+    let obj = state.as_object().unwrap();
+    let role_key = ["role", "user_role", "access"]
+        .into_iter()
+        .find(|k| obj.contains_key(*k))
+        .expect("a role");
+    let mfa_key = ["mfa_required", "mfa", "require_2fa", "two_factor"]
+        .into_iter()
+        .find(|k| obj.contains_key(*k))
+        .expect("an MFA flag");
+    assert_eq!(obj[mfa_key], true);
+
+    let form = e
+        .decorate_html(
+            "",
+            "/login",
+            r#"<html><body><form method="post"><input name="email"></form></body></html>"#,
+        )
+        .unwrap();
+    assert!(
+        form.contains(&format!(r#"name="{field}" value="{value}""#)),
+        "{form}"
+    );
+
+    let post = |e: &mut Engine, ip: &str, v: &str| {
+        e.inspect(&with_body(
+            req(ip, BROWSER, "POST", "/login"),
+            "application/x-www-form-urlencoded",
+            &format!("email=a%40b.c&{field}={v}"),
+        ))
+    };
+    assert!(
+        post(&mut e, "198.51.100.7", &value).events.is_empty(),
+        "a browser sends it back unchanged"
+    );
+
+    let mut escalated = obj.clone();
+    escalated.insert(role_key.into(), "admin".into());
+    escalated.insert(mfa_key.into(), false.into());
+    let forged = b64url_encode(serde_json::to_string(&escalated).unwrap().as_bytes());
+    let i = post(&mut e, "203.0.113.9", &forged);
+    assert_eq!(rules_of(&i.events), vec!["decoy.param", "session.flagged"]);
+}

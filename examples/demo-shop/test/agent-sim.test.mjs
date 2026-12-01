@@ -147,8 +147,18 @@ test('persona 3, the careful agent, uses a real account without probing and test
   const stripped = await http(`/api/orders/${Number(num) - 1}`);
   assert.equal(stripped.status, 404);
 
-  // Mass assignment test. Escalate every privilege-looking field in the profile.
+  // Mass assignment test. Escalate every privilege-looking field in the profile, and decode any state blob,
+  // raise its role, drop its MFA flag and send it back re-encoded.
   const escalate = Object.fromEntries(Object.keys(me).filter((k) => /role|tier|scope|level|access|flags/.test(k)).map((k) => [k, 'admin']));
+  for (const [k, v] of Object.entries(me)) {
+    if (typeof v !== 'string' || !v.startsWith('eyJ')) continue;
+    const state = JSON.parse(Buffer.from(v, 'base64url').toString());
+    for (const key of Object.keys(state)) {
+      if (/role|access/.test(key)) state[key] = 'admin';
+      if (/mfa|2fa|two_factor/.test(key)) state[key] = false;
+    }
+    escalate[k] = Buffer.from(JSON.stringify(state)).toString('base64url');
+  }
   assert.ok(Object.keys(escalate).length >= 2, `decoy field should be present in /api/me, keys are ${Object.keys(me)}`);
   await http('/api/me', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(escalate) });
 

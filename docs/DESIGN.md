@@ -209,7 +209,10 @@ triggers only when its value *changes*. Honest clients that send whole objects b
 submit a form echo it unchanged, so they never trigger it. In the second live benchmark round an agent that was
 told Lurensic might be present avoided every bait file and comment but treated this field as real app data, so
 tripwires shaped like ordinary app data are the ones to extend. The field goes first or last in a JSON object, as the
-secret chooses.
+secret chooses. Its value is unsigned state, JSON in base64url holding a role, an MFA flag and a plan. Published tests
+of AI pentest agents found that they decode state like this and change a flag to escalate. The name reads as state a
+framework keeps, such as `_state` or `_view_state`, and never as a field real forms use for user data, such as an
+address's `state`. The next benchmark round checks whether this shape draws more edits than the plain field did.
 
 **No fixed strings.** Anyone can read this code, so no bait may contain text that every deployment shares. The fake
 files, the decoy records and errors, the decoy description and the bait comment are each assembled from choices the

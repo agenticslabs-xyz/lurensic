@@ -69,7 +69,7 @@ flowchart LR
     U --> T(["honeytoken.used<br/>tripwire"])
     B["Agent reads the page source"] --> CM["Comment with a decoy route<br/>whose key is in .env"]
     CM --> T2(["decoy.route or<br/>honeytoken.used"])
-    J["Agent reads JSON or a form"] --> DF["Decoy field<br/>billing_access_level=default"]
+    J["Agent reads JSON or a form"] --> DF["Decoy field<br/>_state=eyJyb2xlIjoi…"]
     DF --> T3(["decoy.param<br/>when it sends admin"])
 ```
 
