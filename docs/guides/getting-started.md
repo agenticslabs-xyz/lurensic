@@ -103,7 +103,7 @@ Lurensic keys everything on the client address, so it has to be right before you
 
 ## 3. Protect
 
-Protect mode turns on deception. Attackers get fake files, a decoy API and planted credentials. Honest visitors never
+Protect mode turns on deception. Attackers get fake files, a decoy API and planted credentials. Real visitors never
 see any of it.
 
 ```js
@@ -119,12 +119,13 @@ app.use(lurensic({
 
 Add `spec: true` to the decoys to serve a decoy API description, which agents read first and which lists only decoy
 routes. Leave it off if your app publishes its own OpenAPI or Swagger description, or list that path in
-`reservedPaths`. The doctor checks this for you. All three optional decoys can also be turned on without code, with
-`LURENSIC_DECOYS=json,forms,spec`.
+`reservedPaths`. The doctor checks this for you. Add `dump: true` to serve a fake database dump at a common backup
+path. Every optional decoy can also be turned on without code, with `LURENSIC_DECOYS=json,forms,spec,dump`.
 
 `decoys.json` and `decoys.forms` are off by default because they add one field to your responses and your forms.
-Leave them off if a client validates responses strictly, or if a form handler rejects unknown fields. They are the
-tripwires that worked best against AI agents, so turn them on where you can.
+Lurensic removes that field from requests before your handlers read them. Leave `decoys.json` off if a client
+validates your JSON responses strictly. These two fields are the tripwires that worked best against AI agents, so
+turn them on where you can.
 
 Seal the IDs you hand to clients. A changed or forged ID is then caught.
 

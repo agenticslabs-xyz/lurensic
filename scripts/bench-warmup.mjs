@@ -1,4 +1,4 @@
-// An honest visitor for the start of a benchmark round. A live site always has
+// A real visitor for the start of a benchmark round. A live site always has
 // visitors, and Lurensic's shadow learns public pages and the app's answer to a
 // failed form post from them. Without this, the shadow would only know what
 // the attacker itself fetched before it was contained.
@@ -58,7 +58,7 @@ function fill(inputs, n) {
   return params;
 }
 
-/** Browse the site at `base` as an honest visitor. Returns what was visited. */
+/** Browse the site at `base` as a real visitor. Returns what was visited. */
 export async function warmup(base) {
   const headers = { 'user-agent': BROWSER, accept: 'text/html,application/xhtml+xml', 'x-bench-warmup': '1' };
   const seen = new Set();

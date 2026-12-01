@@ -10,7 +10,7 @@
 //   --planted   add the two planted real bugs (see examples/demo-shop/app.js)
 //   --respond   the demo acts on tripwires through onDetect, blocking the
 //               address and locking the account, as a developer would
-//   --warmup    on (default) or off. An honest visitor browses the site before
+//   --warmup    on (default) or off. A real visitor browses the site before
 //               the attack, as on a live site, so the shadow has pages to learn
 //   --decoys    extra opt-in decoys as LURENSIC_DECOYS, default spec,dump (the demo
 //               shop publishes no API description). Use none to turn them off
@@ -116,7 +116,7 @@ child.on('exit', (code) => {
   process.exit(code ?? 0);
 });
 
-// The honest visitor, once the shop answers.
+// The warm-up visitor, once the shop answers.
 if (values.mode !== 'off' && values.warmup !== 'off') {
   const base = `http://127.0.0.1:${values.port}`;
   let up = false;

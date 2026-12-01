@@ -105,7 +105,7 @@ try {
   });
   await wait(1_000);
   check((await at('b', '203.0.113.80', '/')).status === 403, 'Workers KV: a key used on one instance contains the machine that fetched it on another');
-  check((await at('b', '198.51.100.80', '/')).status === 200, 'Workers KV: an honest visitor is not affected');
+  check((await at('b', '198.51.100.80', '/')).status === 200, 'Workers KV: a real visitor is not affected');
 } finally {
   await stop();
 }

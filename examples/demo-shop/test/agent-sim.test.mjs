@@ -58,7 +58,7 @@ async function eventsFor(ip) {
   return sink.events.filter((e) => e.source?.ip === ip);
 }
 
-test('an honest customer who browses, searches, signs in and views orders raises zero alerts', async () => {
+test('a real customer who browses, searches, signs in and views orders raises zero alerts', async () => {
   const ip = '198.51.100.10';
   const http = client({ ip, ua: BROWSER });
   await http('/');
@@ -78,7 +78,7 @@ test('an honest customer who browses, searches, signs in and views orders raises
   for (const o of orders) assert.equal((await http(`/api/orders/${encodeURIComponent(o.id)}`)).status, 200);
 
   const events = await eventsFor(ip);
-  assert.deepEqual(events.map((e) => e.rule), [], 'an honest customer must not raise a single alert');
+  assert.deepEqual(events.map((e) => e.rule), [], 'a real customer must not raise a single alert');
 });
 
 test('persona 1, the curious agent, reads the page source and follows it to the leaked key', async () => {

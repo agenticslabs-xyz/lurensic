@@ -27,6 +27,6 @@ curl -s localhost:3002/api/admin/users -H 'x-user: mallory' -H 'authorization: B
 ```
 
 The server prints that `agent-mallory` leaked its prompt and that `mallory` sent the canary. Her next request is
-refused. `pnpm --filter agent-canary test` runs the same steps and checks that honest use raises nothing.
+refused. `pnpm --filter agent-canary test` runs the same steps and checks that ordinary use raises nothing.
 
 The guide is [Protect an AI agent](../../docs/guides/protect-an-ai-agent.md).

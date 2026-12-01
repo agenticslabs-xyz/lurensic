@@ -549,13 +549,13 @@ fn json_decoy_detects_mass_assignment_but_not_echo() {
     let decorated = e.decorate_json(r#"{"id":7,"email":"a@b.c"}"#).unwrap();
     assert!(decorated.contains(&field));
 
-    let honest = with_body(
+    let real = with_body(
         req("198.51.100.7", BROWSER, "PUT", "/api/me"),
         "application/json",
         &format!(r#"{{"{field}":"{value}","id":7,"email":"new@b.c"}}"#),
     );
     assert!(
-        e.inspect(&honest).events.is_empty(),
+        e.inspect(&real).events.is_empty(),
         "echoing the decoy value unchanged is not an attack"
     );
 
@@ -1638,7 +1638,7 @@ fn sealed_ids_in_paths_and_queries_trip_nothing() {
 }
 
 /// Signatures are base64url, so they hold `-` and `_`, and now and then `--`.
-/// No signature may look like an attack wherever an honest client sends it.
+/// No signature may look like an attack wherever a real client sends it.
 /// `LURENSIC_SEAL_SWEEP` raises the number of IDs checked.
 #[test]
 fn many_sealed_ids_trip_nothing_in_paths_queries_or_bodies() {
@@ -2109,7 +2109,7 @@ fn unsigned_jwts_are_a_tripwire() {
     ));
     assert!(rules_of(&e.inspect(&c).events).contains(&"tamper.unsigned_jwt".to_string()));
 
-    // A signed HS256 token, as honest clients send, is silent.
+    // A signed HS256 token, as real clients send, is silent.
     let signed = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlLWJ5dGVz";
     let mut ok = req("198.51.100.7", BROWSER, "GET", "/api/me");
     ok.headers
@@ -2498,7 +2498,7 @@ fn the_shadow_never_echoes_a_query_for_some_values_only() {
         r.response_body = html.into();
         e.response(&r);
     };
-    // Honest visitors searched for two words, and once with no query.
+    // Real visitors searched for two words, and once with no query.
     visit(&mut e, "/search", &page(""));
     visit(&mut e, "/search?q=jacket", &page("jacket"));
     visit(&mut e, "/search?q=beanie", &page("beanie"));
@@ -4295,7 +4295,11 @@ fn link_previews_and_crawlers_following_a_crafted_link_are_never_contained() {
         .unwrap()
         .1;
     let key = env_credential(&env).to_string();
-    let links = [route.clone(), format!("/search?q={key}")];
+    let links = [
+        "/.env".to_string(),
+        route.clone(),
+        format!("/search?q={key}"),
+    ];
     let followers = [
         "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)",
         "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
@@ -4311,6 +4315,8 @@ fn link_previews_and_crawlers_following_a_crafted_link_are_never_contained() {
         }
     }
     // A planted key in a header still contains, whatever the user agent says.
+    // The previews that fetched the key's file are not tied to it, the tool
+    // that fetched it first hand is.
     let r = with_header(
         req("203.0.113.60", followers[0], "GET", "/api/orders"),
         "authorization",
@@ -4321,6 +4327,15 @@ fn link_previews_and_crawlers_following_a_crafted_link_are_never_contained() {
         .contain
         .iter()
         .any(|m| m.target == "203.0.113.60"));
+    let contained: Vec<String> = e.contained_list(T0).into_iter().map(|m| m.target).collect();
+    assert!(
+        contained.iter().any(|t| t == "203.0.113.20"),
+        "{contained:?}"
+    );
+    assert!(
+        !contained.iter().any(|t| t.starts_with("198.51.100.")),
+        "{contained:?}"
+    );
 }
 
 #[test]

@@ -52,7 +52,7 @@ test('a secured agent that leaks its canary names the agent and the sender', asy
     await t.guard.lurensic.flush();
     assert.deepEqual(t.alerts, [{ agent: 'agent-mallory', sender: 'mallory', location: 'header' }]);
 
-    // The sender's account is locked, and the honest user carries on.
+    // The sender's account is locked, and the real user carries on.
     assert.equal((await t.call('GET', '/api/agent', { user: 'mallory' })).status, 403);
     assert.equal((await t.call('GET', '/api/agent', { user: 'alice' })).status, 200);
   } finally {
@@ -60,7 +60,7 @@ test('a secured agent that leaks its canary names the agent and the sender', asy
   }
 });
 
-test('honest use of a secured agent raises nothing', async () => {
+test('ordinary use of a secured agent raises nothing', async () => {
   const t = await start();
   try {
     await t.call('POST', '/api/agent/secure', { user: 'alice' });

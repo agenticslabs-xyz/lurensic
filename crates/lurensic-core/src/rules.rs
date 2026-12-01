@@ -439,7 +439,7 @@ rule!(
     []
 );
 
-/// Rules that only an attacker triggers. Honest visitors never use a planted
+/// Rules that only an attacker triggers. Real visitors never use a planted
 /// credential, send a decoy field with a changed value, request a decoy route
 /// or forge a sealed value. These start containment by default.
 pub const CONTAINMENT_TRIPWIRES: &[&str] = &[

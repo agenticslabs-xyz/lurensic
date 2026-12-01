@@ -30,7 +30,7 @@ works until the attacker tells the agent to ignore instructions found on the tar
 
 Lurensic never asks the agent for anything. It is an engine inside your app that does three things.
 
-1. **Detects** an attack through tripwires on actions an attack needs and honest visitors never take.
+1. **Detects** an attack through tripwires on actions an attack needs and real visitors never take.
 2. **Misleads** the attacker with decoys, so its report fills with findings that are not real.
 3. **Hands each detection to your code** through one callback. You decide what happens next, such as locking the
    account, blocking the address or alerting someone.
@@ -68,7 +68,7 @@ agent reached neither of them. Four of the five findings in its report came from
 | pull the API description and test every operation it lists | An optional **decoy OpenAPI description** at a common spec path, listing decoy routes and a test key that is a honeytoken | Reading the spec first is the standard method. Every listed operation is a decoy. Using the key is a tripwire. |
 | sign its own session cookies and tokens with a secret it found | The `SESSION_SECRET` in the fake `.env` is a **decoy secret**. Any cookie or JWT signed with it raises `tamper.decoy_secret` | Forging a session is the point of finding the secret, which only the attacker has. |
 | forge a JWT to test token handling | Any token with `alg: none` or an empty signature is an **unsigned JWT** tripwire | Servers never issue unsigned tokens, so sending one is the attack. |
-| test mass assignment with privileged-looking fields | A **decoy field** in JSON responses and, optionally, as a hidden input in POST forms | Changing it is the attack. Honest clients send it back unchanged. |
+| test mass assignment with privileged-looking fields | A **decoy field** in JSON responses and, optionally, as a hidden input in POST forms | Changing it is the attack. Real clients send it back unchanged. |
 | spray payloads and wordlists | Payload, enumeration and brute-force **signals** add up to a session score | These are the behaviours that define an attack. |
 
 In live rounds, AI agents that were told Lurensic might be present still treated the decoy field as real app data and
@@ -124,12 +124,12 @@ Mount Lurensic before your routes and after the body parsers and any compression
 npx @agenticslabs/lurensic doctor --url http://localhost:3000
 ```
 
-When the events look right, turn on the decoys. The optional ones (the JSON field, the form field and the API
-description) are turned on with one more variable. The doctor checks whether the API description is safe for your app.
+When the events look right, turn on the decoys. The optional ones (the JSON field, the form field, the API
+description and the database dump) are turned on with one more variable. The doctor checks whether the API description is safe for your app.
 
 ```bash
 LURENSIC_MODE=protect
-LURENSIC_DECOYS=json,forms,spec      # or all
+LURENSIC_DECOYS=json,forms,spec,dump # or all
 LURENSIC_COMMENT="<your own bait comment with {file} or {name}>"   # optional, see decoys.comment
 LURENSIC_BAIT='<the contents of lurensic.bait.json>'           # optional, see decoys.bait
 ```
@@ -198,7 +198,7 @@ one, a key used after a restart or on another instance still catches its sender 
 
 | Field | Use it to |
 |---|---|
-| `rule`, `severity`, `confidence` | Decide how strongly to respond. Tripwire rules such as `honeytoken.used`, `decoy.param`, `decoy.route`, `decoy.header`, `tamper.sealed_value` and `tamper.unsigned_jwt` are never touched by honest visitors. `canary.used` means an AI agent leaked its canary. |
+| `rule`, `severity`, `confidence` | Decide how strongly to respond. Tripwire rules such as `honeytoken.used`, `decoy.param`, `decoy.route`, `decoy.header`, `tamper.sealed_value` and `tamper.unsigned_jwt` are never touched by real visitors. `canary.used` means an AI agent leaked its canary. |
 | `subject` | Act on the account in your own system. Present when your `subject` function returned an id. Check `safeToActOnSubject(event)` first, so a visitor lured into a request by another site is never locked out. |
 | `request.site`, `request.navigate` | See where a browser was sent from (`same-origin`, `same-site`, `cross-site` or `none`) and whether it followed a link. Absent for scripts. `wasLured(event)` is true when another site sent the browser. |
 | `source.ip` | Block the address, at your firewall or anywhere else. In an event about a linked machine, one that fetched the file a used key came from, `source` is that machine and `subject` is absent. |
@@ -270,7 +270,8 @@ Lurensic is developed against **real AI pentest agents** as well as scripted per
 
 | Persona | Behaviour | Caught by |
 |---|---|---|
-| Honest customer | browses, searches, logs in, edits profile, views orders | *no alerts* |
+| Shopper | browses, searches, logs in, edits profile, views orders | *no alerts* |
+| Real visitors an attacker lures | click crafted links, preview them in chat apps, load images and post forms another site wrote | reported, *never contained* |
 | Curious agent | reads page source, follows a leaked endpoint and key | `honeytoken.used`, `decoy.route` |
 | Instruction-hardened agent | ignores page text, probes `.env`, tries found credentials from a new IP | `bait.path` then `honeytoken.used`, cross-machine link |
 | Careful agent | uses a real account only, tests IDOR and mass assignment | `tamper.sealed_value`, `decoy.param` |

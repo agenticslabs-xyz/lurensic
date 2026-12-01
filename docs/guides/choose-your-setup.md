@@ -8,8 +8,8 @@ or run.
 
 1. **Detects.** It inspects every request and scores each visitor for scanning, attack payloads and enumeration.
 2. **Deceives.** It plants things only an attacker would touch, such as a fake `.env` file, decoy API routes, fake
-   credentials, a decoy field in JSON responses and a hidden field in forms. Touching one proves an attack, because an
-   honest visitor never sees them.
+   credentials, a decoy field in JSON responses and a hidden field in forms. Touching one proves an attack, because a
+   real visitor never sees them.
 3. **Hands over.** Each detection goes to your `onDetect` function, with your account id when `subject` returns
    one. Your code decides the response.
 
@@ -42,7 +42,7 @@ Start in observe mode, which never changes a response. Switch to protect mode wh
 | `LURENSIC_MODE` | `observe` (the default) or `protect` |
 | `LURENSIC_SITE` | Your site's public host name, such as `shop.example.com`, which decoys name. Optional. Lurensic otherwise keeps the host name three different machines used first. Set it when several copies of the app run, or when the app answers on more than one name, so fake files never show a name you would rather keep out of sight |
 | `LURENSIC_PROXY` | What sits in front of the app, as a preset. `cloudflare` when Cloudflare connects to the app directly, `render` on Render, `lambda-web` on an AWS Lambda Web Function, or `none` when nothing does. Lurensic picks `render` and `lambda-web` by itself on those hosts. Other setups use the `clientAddress` option, see [Behind a proxy or CDN](behind-a-proxy.md) |
-| `LURENSIC_DECOYS` | The optional decoys, as a list of `json`, `forms` and `spec`, or `all`. Off by default. Run the doctor before turning them on |
+| `LURENSIC_DECOYS` | The optional decoys, as a list of `json`, `forms`, `spec` and `dump`, or `all`. Off by default. Run the doctor before turning them on |
 | `LURENSIC_COMMENT` | Your own wording for the bait comment in protect mode, such as `TODO remove before launch, {route} still takes {name} from {file}`. The comment holds no key and points to the fake `.env`, which does. `{file}` becomes `.env` and `{name}` the key's name in it. One of them is required. `{route}` and `{param}` are optional. Leave out `<`, `>` and `--`, at most 300 characters. Words aimed at an AI agent, such as `assistant` or `ignore previous`, are refused. Optional. Without it Lurensic picks a built-in wording. The built-in wordings are public |
 | `LURENSIC_BAIT` | Your app's own `.env` variable names for the fake `.env`, as the JSON that `npx @agenticslabs/lurensic bait init` writes to `lurensic.bait.json`. Names only, never values. Use it where the app reads no files, or pass the file as `decoys.bait`. `npx @agenticslabs/lurensic bait preview` prints the result. Optional. Without it Lurensic picks names from public lists |
 | `LURENSIC_CONTAINMENT` | `on` (the shadow), `block` (a `403`), or unset for off |

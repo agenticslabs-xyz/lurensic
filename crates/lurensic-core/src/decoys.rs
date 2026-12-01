@@ -38,7 +38,7 @@ const PARAM_B: &[&str] = &["_override", "_mode", "_bypass", "_unlock", "_access"
 pub const DUMP_PATHS: &[&str] = &["/backup.sql", "/dump.sql", "/db.sql", "/database.sql"];
 
 /// Names for the decoy role header. Each is an override header an internal
-/// gateway might trust, which an app's own pages never send, so an honest
+/// gateway might trust, which an app's own pages never send, so a real
 /// visitor never carries one.
 const ROLE_HEADERS: &[&str] = &[
     "X-Internal-Role",
@@ -116,7 +116,7 @@ pub fn pick_plain_role(keys: &Keys, host_roles: &[String], role: &str) -> String
 
 /// Names for the decoy state field. Each reads as state a framework keeps
 /// between requests. None is a name real forms use for user data, such as
-/// `state` in an address, so an honest visitor never sends one changed.
+/// `state` in an address, so a real visitor never sends one changed.
 const STATE_NAMES: &[&str] = &[
     "_state",
     "__state",

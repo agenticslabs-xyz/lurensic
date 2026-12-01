@@ -2,7 +2,7 @@
 //!
 //! The fake `.env` carries a `SESSION_SECRET`. An agent that believes it is
 //! real signs its own session cookies and tokens with it, to log in as another
-//! user or raise its own privileges. No honest client knows that secret, so
+//! user or raise its own privileges. No real client knows that secret, so
 //! anything signed with it was forged by whoever read the fake file.
 //!
 //! Agents try many signing recipes, because they do not know which library

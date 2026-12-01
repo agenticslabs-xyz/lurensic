@@ -7,7 +7,7 @@ import type { LurensicEvent } from './types.js';
  * True when a browser was sent to the request from another site, or from
  * another origin on the same site, as when a visitor is lured into clicking
  * a link or submitting a form there. Browsers set this themselves, so for an
- * honest visitor it is reliable. Scripts send nothing and are never lured.
+ * real visitor it is reliable. Scripts send nothing and are never lured.
  */
 export function wasLured(event: LurensicEvent): boolean {
   const site = event.request?.site;

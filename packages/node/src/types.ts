@@ -198,7 +198,7 @@ export interface Enforcer {
 
 export interface ContainmentOptions {
   /**
-   * `tripwire` (default) contains only on tripwires honest visitors never
+   * `tripwire` (default) contains only on tripwires real visitors never
    * touch. `flagged` also contains sessions flagged by accumulated signals.
    */
   trigger?: 'tripwire' | 'flagged';
@@ -207,7 +207,7 @@ export interface ContainmentOptions {
    * and never the live application. `block` answers `403 Forbidden`.
    */
   action?: 'shadow' | 'block';
-  /** How long a machine stays contained after its last trigger. Default 86400 (one day). */
+  /** How long a machine stays contained after its last detection. Each new detection restarts the window. Default 3600 (one hour). */
   ttlSeconds?: number;
   /** Addresses and CIDR ranges that are never contained, such as offices, monitoring and authorised testers. */
   allow?: string[];

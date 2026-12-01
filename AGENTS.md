@@ -40,8 +40,9 @@ better. Containment, the store and the enforcers are optional extras that stay o
 4. **No hack-back.** Nothing may attack or instruct the attacker's systems.
 5. **One implementation.** Decisions live in `lurensic-core`. Adapters and runtimes only move data.
 6. **One package to install.** Users install one package per framework. Do not add components they must install or run separately.
-7. **Tripwires must not be easy to turn against visitors.** New tripwires must be actions honest visitors cannot
-   take and cross-site requests must never contain.
+7. **Tripwires must not be easy to turn against visitors.** New tripwires must be actions real visitors cannot
+   take. A link, form or image tag another site wrote must never contain the visitor who follows it.
+   `examples/demo-shop/test/real-visitors.test.mjs` must keep passing.
 8. **Logs are safe against hostile input.** New fields with attacker text are sanitised and listed in `untrusted`.
 9. **Every fix comes with a regression test**, ideally reproduced from benchmark traffic.
 10. **Plain writing.** Docs, comments and messages use plain, direct sentences without figures of speech.

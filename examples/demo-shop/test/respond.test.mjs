@@ -44,7 +44,7 @@ async function signIn(ip) {
   return res.headers.get('set-cookie').split(';')[0];
 }
 
-test('a tripwire blocks the attacker while honest customers carry on', async () => {
+test('a tripwire blocks the attacker while real customers carry on', async () => {
   const route = app.lurensic.manifest().decoys.routes[0];
   assert.equal((await send('/', '203.0.113.80', AGENT_UA)).status, 200);
   await send(route, '203.0.113.80', AGENT_UA);
@@ -76,7 +76,7 @@ test('a visitor lured by another site keeps their account and address, and a scr
   });
   await app.lurensic.flush();
   assert.equal((await send('/api/me', '198.51.100.81', BROWSER, { headers: { cookie } })).status, 401, 'the account is locked');
-  assert.equal((await send('/', '198.51.100.81', BROWSER)).status, 200, 'the honest address is not blocked');
+  assert.equal((await send('/', '198.51.100.81', BROWSER)).status, 200, 'the real visitor address is not blocked');
 });
 
 test('the machine that fetched the fake .env is blocked when its key is used from another address', async () => {

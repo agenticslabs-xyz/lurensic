@@ -1,7 +1,7 @@
 // The claim under test. Without containment, an agent that finds the planted
 // bugs exploits them. With containment, the same agent trips a tripwire first
 // and never reaches the real application again, so the planted bugs are out
-// of reach. Honest visitors are not affected either way.
+// of reach. Real visitors are not affected either way.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createApp } from '../app.js';
@@ -98,7 +98,7 @@ test('with containment, an agent that trips a wire never reaches the planted bug
   }
 });
 
-test('an honest customer raises nothing and is never contained', async () => {
+test('a real customer raises nothing and is never contained', async () => {
   const { app, client, stop } = await start({ containment: true });
   try {
     const http = client('198.51.100.70', BROWSER);

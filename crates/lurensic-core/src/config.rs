@@ -94,7 +94,7 @@ pub struct ClientIp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Trigger {
-    /// Only tripwires that honest visitors never touch: a planted credential,
+    /// Only tripwires that real visitors never touch: a planted credential,
     /// a decoy field or parameter, a decoy route, or a tampered sealed value.
     #[default]
     Tripwire,

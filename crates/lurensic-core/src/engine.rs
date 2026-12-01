@@ -241,7 +241,7 @@ impl Request {
     }
 
     fn first_hand(&self) -> bool {
-        if self.cross_site() {
+        if self.cross_site() || self.link_follower() {
             return false;
         }
         // A link to a planted file, sent by email or chat, makes whoever opens

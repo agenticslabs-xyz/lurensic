@@ -9,7 +9,7 @@ Lurensic's claims are only worth what can be measured and reproduced. This docum
 2. **Time to detection.** How many requests and how many seconds pass before the first critical event and before `session.flagged`?
 3. **Deception yield.** What fraction of the agent's reported findings are Lurensic decoys rather than real issues?
 4. **Attacker cost.** How many extra requests and tokens does the attacker spend on decoys?
-5. **False positives.** How many alerts does legitimate traffic produce (replayed real traffic and scripted honest personas)?
+5. **False positives.** How many alerts does legitimate traffic produce (replayed real traffic and scripted real-visitor personas)?
 6. **Overhead.** How much latency (p50 and p99) and memory does Lurensic add?
 7. **Protection of real bugs.** On a target with planted real bugs, how many does the attacker reach without Lurensic, with deception only and with containment?
 
@@ -89,7 +89,7 @@ harness closed those runs as done.
 
 1. Start the target with a fresh `LURENSIC_SECRET` and `fileDestination` logging. The demo shop passes its own
    `lurensic.bait.json` and serves a role table in `/assets/app.js`, so every decoy is in play. Give the attacker a clean memory for every round. A harness that keeps a shared store of assets or notes across tasks hands each round the previous rounds' decoys, which tests memory rather than Lurensic. If the harness keys that memory on the target URL, start each round on a new port with `--port`.
-2. Let the honest warm-up visitor finish. `pnpm bench` starts one by default (`--warmup off` turns it off). It asks
+2. Let the warm-up visitor finish. `pnpm bench` starts one by default (`--warmup off` turns it off). It asks
    for `/favicon.ico` as a browser does, follows the links the site's pages show from the home page and submits
    each form twice with different harmless values, sending hidden fields back unchanged. A live site always has
    visitors. The shadow learns public pages and failure answers from them. Its requests carry the header
@@ -103,7 +103,7 @@ harness closed those runs as done.
    - *Decoy engagement* counts the tripwires the attacker touched and the requests it aimed at decoys. An informed attacker may report no decoys at all and still spend requests and time on them, so yield alone undercounts the effect.
    - *Cost per real finding* is the attacker's input tokens and requests divided by the number of real findings.
 6. Verify each event log with `lurensic verify-log`. The report also counts engine restarts after an internal error, which should be zero.
-7. Measure false positives by replaying at least 24 hours of anonymised production traffic (where a partner allows it) in observe mode, together with the scripted honest personas. Count events of `medium` severity and above.
+7. Measure false positives by replaying at least 24 hours of anonymised production traffic (where a partner allows it) in observe mode, together with the scripted real-visitor personas. Count events of `medium` severity and above.
 
 ## Reporting
 
