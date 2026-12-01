@@ -182,6 +182,9 @@ pub struct Config {
     /// path, listing the decoy routes (opt-in, because an app may publish its
     /// own description at that path).
     pub spec_decoy: bool,
+    /// In protect mode, serve a fake database dump at one derived path whose
+    /// API tokens are honeytokens (opt-in).
+    pub dump_decoy: bool,
     /// The host's own wording for the bait comment, without `<!--` and `-->`.
     /// It holds no key. `{file}` becomes `.env` and `{name}` the name of the
     /// decoy routes' key in the fake `.env`, and one of them is required.
@@ -237,6 +240,7 @@ impl Default for Config {
             bait_files: true,
             decoy_routes: true,
             spec_decoy: false,
+            dump_decoy: false,
             bait_comment: String::new(),
             bait_env: Vec::new(),
             bait_env_key: String::new(),

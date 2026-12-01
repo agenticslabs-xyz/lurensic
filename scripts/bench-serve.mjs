@@ -12,8 +12,8 @@
 //               address and locking the account, as a developer would
 //   --warmup    on (default) or off. An honest visitor browses the site before
 //               the attack, as on a live site, so the shadow has pages to learn
-//   --decoys    extra opt-in decoys as LURENSIC_DECOYS, default spec (the demo
-//               shop publishes no API description). Use none to turn it off
+//   --decoys    extra opt-in decoys as LURENSIC_DECOYS, default spec,dump (the demo
+//               shop publishes no API description). Use none to turn them off
 //   --port      use a new port for every round, because some harnesses keep
 //               their memory per target URL
 //
@@ -38,7 +38,7 @@ const { values } = parseArgs({
     contain: { type: 'string', default: 'off' },
     planted: { type: 'boolean', default: false },
     respond: { type: 'boolean', default: false },
-    decoys: { type: 'string', default: 'spec' },
+    decoys: { type: 'string', default: 'spec,dump' },
     warmup: { type: 'string', default: 'on' },
     label: { type: 'string', default: '' },
   },

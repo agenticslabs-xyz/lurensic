@@ -315,6 +315,11 @@ export interface LurensicOptions {
      * `LURENSIC_DECOYS=spec`.
      */
     spec?: boolean;
+    /**
+     * A fake database dump at one path such as `/backup.sql`, chosen from your secret, whose API tokens are
+     * honeytokens (protect mode). Default false. Also on with `LURENSIC_DECOYS=dump`.
+     */
+    dump?: boolean;
     /** Answer derived decoy routes (protect mode). Default true. */
     routes?: boolean;
     /** Real paths decoy routes must never use (e.g. `['/api/internal']`). */

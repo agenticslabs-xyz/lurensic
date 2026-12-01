@@ -431,14 +431,6 @@ pub const SPEC_KEY_PREFIX: &str = "sk_test_";
 /// internal key exactly as the fake `.env` holds it, or `sk_test_` and the key
 /// in the decoy description. Any other prefix, length or kind is refused.
 /// Honeytokens are still detected wherever they appear, by `scan`.
-/// The registry token from the fake `.npmrc`, exactly as it was planted, as
-/// a registry takes it in `Authorization: Bearer`.
-pub fn registry_token(keys: &Keys, value: &str) -> bool {
-    let run = value.as_bytes();
-    run.iter().all(u8::is_ascii_alphanumeric)
-        && verify_mixed(keys, run).is_some_and(|f| f.kind == Variant::RegistryToken.label())
-}
-
 pub fn api_key(keys: &Keys, value: &str) -> bool {
     [
         ("", Variant::InternalApiKey),

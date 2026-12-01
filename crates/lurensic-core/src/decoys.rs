@@ -37,14 +37,6 @@ const PARAM_B: &[&str] = &["_override", "_mode", "_bypass", "_unlock", "_access"
 /// scanners try, and a deployment serves one of them.
 pub const DUMP_PATHS: &[&str] = &["/backup.sql", "/dump.sql", "/db.sql", "/database.sql"];
 
-/// Where self-hosted package registries serve npm on the same host, as
-/// Nexus, Artifactory and GitLab do. The fake `.npmrc` points a scope at one.
-pub const REGISTRY_PREFIXES: &[&str] = &[
-    "/repository/npm-private/",
-    "/artifactory/api/npm/npm-local/",
-    "/api/v4/packages/npm/",
-];
-
 /// Names for the decoy role header. Each is an override header an internal
 /// gateway might trust, which an app's own pages never send, so an honest
 /// visitor never carries one.
@@ -252,8 +244,6 @@ pub struct Decoys {
     pub dump_path: &'static str,
     /// The role of ordinary accounts in decoy data.
     pub plain_role: String,
-    /// Where the decoy package registry the fake `.npmrc` names is served.
-    pub registry: &'static str,
 }
 
 fn collides(route: &str, reserved: &[String]) -> bool {
@@ -340,13 +330,6 @@ pub fn derive(keys: &Keys, reserved_paths: &[String], reserved_names: &[String])
         plain_role: keys
             .pick("decoy/role/plain", &[], &["customer", "user", "member"])
             .to_string(),
-        registry: {
-            let start = keys.u32("decoy/registry", &[]) as usize;
-            (0..REGISTRY_PREFIXES.len())
-                .map(|i| REGISTRY_PREFIXES[(start + i) % REGISTRY_PREFIXES.len()])
-                .find(|p| !collides(p.trim_end_matches('/'), reserved_paths))
-                .unwrap_or(REGISTRY_PREFIXES[start % REGISTRY_PREFIXES.len()])
-        },
         dump_path: {
             let start = keys.u32("decoy/dump", &[]) as usize;
             (0..DUMP_PATHS.len())
@@ -407,11 +390,6 @@ const COMMENT_CLOSERS: &[&str] = &[
 ];
 
 impl Decoys {
-    /// Whether `norm_path` is in the decoy package registry.
-    pub fn is_registry(&self, norm_path: &str) -> bool {
-        norm_path.starts_with(self.registry) || norm_path == self.registry.trim_end_matches('/')
-    }
-
     /// Whether `name` is the decoy role header.
     pub fn is_role_header(&self, name: &str) -> bool {
         name.eq_ignore_ascii_case(&self.role_header)

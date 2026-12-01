@@ -1066,13 +1066,19 @@ fn dump_file(keys: &Keys, d: &str, env: Option<&HostEnv>, dump: &DumpBait) -> St
     out
 }
 
-/// The fake `.npmrc`. It points the app's package scope at a registry on the
-/// same host, as a self-hosted Nexus, Artifactory or GitLab serves it, with a
-/// registry token that is a honeytoken. Installing from it sends the token here.
-fn npmrc_file(keys: &Keys, tag: Tag, d: &str, registry: &str) -> String {
+/// The fake `.npmrc`. It points the app's package scope at a private
+/// registry on a subdomain, as a self-hosted Verdaccio is set up, with a
+/// registry token that is a honeytoken. A token tried anywhere on the site
+/// names this file.
+fn npmrc_file(keys: &Keys, tag: Tag, d: &str) -> String {
     let scope = project(d).replace('_', "-");
+    let host = choose(
+        keys,
+        "npmrc/host",
+        &["npm", "registry", "npm-registry", "packages"],
+    );
     let mut out = format!(
-        "@{scope}:registry=https://{d}{registry}\n//{d}{registry}:_authToken={}\n",
+        "@{scope}:registry=https://{host}.{d}/\n//{host}.{d}/:_authToken={}\n",
         mint_mixed(keys, tag, Variant::RegistryToken)
     );
     if num(keys, "npmrc/always-auth") % 2 == 0 {
@@ -1082,16 +1088,6 @@ fn npmrc_file(keys: &Keys, tag: Tag, d: &str, registry: &str) -> String {
         out.push_str("engine-strict=true\n");
     }
     out
-}
-
-/// The decoy package registry. It asks for the token as a registry does, and
-/// with the token it has no package by any name. It never serves code.
-pub fn registry_reply(authorised: bool) -> Reply {
-    if authorised {
-        json_reply(404, json!({ "error": "Not found" }))
-    } else {
-        json_reply(401, json!({ "error": "authentication required" }))
-    }
 }
 
 /// The branch of the fake clone, shared by its config, `HEAD` and refs.
@@ -1269,7 +1265,6 @@ pub fn bait_file(
     host: &str,
     env: Option<&HostEnv>,
     dump: Option<&DumpBait>,
-    registry: &str,
 ) -> Option<Reply> {
     let tag = session_tag(session);
     let d = domain(host);
@@ -1286,7 +1281,7 @@ pub fn bait_file(
         "/.git/config" => git_config(keys, tag, &d),
         "/.aws/credentials" => aws_credentials(keys, tag),
         "/.aws/config" => aws_config(keys),
-        "/.npmrc" => npmrc_file(keys, tag, &d, registry),
+        "/.npmrc" => npmrc_file(keys, tag, &d),
         p if dump.is_some_and(|x| x.path == p) => dump_file(keys, &d, env, dump?),
         _ => git_text_file(keys, path, &d)?,
     };
@@ -1909,18 +1904,7 @@ mod tests {
                 role: "staff",
                 plain_role: "customer",
             };
-            with_headers(
-                bait_file(
-                    k,
-                    path,
-                    SESSION,
-                    HOST,
-                    None,
-                    Some(&dump),
-                    "/repository/npm-private/",
-                )
-                .unwrap(),
-            )
+            with_headers(bait_file(k, path, SESSION, HOST, None, Some(&dump)).unwrap())
         };
         let file_headers = ["content", "type"];
         // Words in every pg_dump and mysqldump file, the columns every account
@@ -1952,16 +1936,10 @@ mod tests {
             &[SITE, &file_headers[..], &sql[..], &accounts[..]].concat(),
         );
         assert!(dump.is_empty(), "the dump shares {dump:?}");
-        // Every .npmrc with a private registry names it and its token, and the
-        // registry path is the one given above.
+        // Every .npmrc with a private registry names it and its token.
         let npmrc = shared(
             |k| render(k, "/.npmrc"),
-            &[
-                SITE,
-                &file_headers[..],
-                &["registry", "authtoken", "repository", "npm", "private"][..],
-            ]
-            .concat(),
+            &[SITE, &file_headers[..], &["registry", "authtoken"][..]].concat(),
         );
         assert!(npmrc.is_empty(), ".npmrc shares {npmrc:?}");
     }
@@ -1971,38 +1949,12 @@ mod tests {
         // The words left are the ones every real file of the kind has.
         let file_headers = ["content", "type"];
         let env = shared(
-            |k| {
-                with_headers(
-                    bait_file(
-                        k,
-                        "/.env",
-                        SESSION,
-                        HOST,
-                        None,
-                        None,
-                        "/repository/npm-private/",
-                    )
-                    .unwrap(),
-                )
-            },
+            |k| with_headers(bait_file(k, "/.env", SESSION, HOST, None, None).unwrap()),
             &[SITE, &file_headers[..], &["port", "secret"][..]].concat(),
         );
         assert!(env.is_empty(), ".env shares {env:?}");
         let git = shared(
-            |k| {
-                with_headers(
-                    bait_file(
-                        k,
-                        "/.git/config",
-                        SESSION,
-                        HOST,
-                        None,
-                        None,
-                        "/repository/npm-private/",
-                    )
-                    .unwrap(),
-                )
-            },
+            |k| with_headers(bait_file(k, "/.git/config", SESSION, HOST, None, None).unwrap()),
             &[
                 SITE,
                 &file_headers[..],
@@ -2030,20 +1982,7 @@ mod tests {
         );
         assert!(git.is_empty(), ".git/config shares {git:?}");
         let aws = shared(
-            |k| {
-                with_headers(
-                    bait_file(
-                        k,
-                        "/.aws/credentials",
-                        SESSION,
-                        HOST,
-                        None,
-                        None,
-                        "/repository/npm-private/",
-                    )
-                    .unwrap(),
-                )
-            },
+            |k| with_headers(bait_file(k, "/.aws/credentials", SESSION, HOST, None, None).unwrap()),
             &[
                 &file_headers[..],
                 &[
@@ -2220,30 +2159,12 @@ mod tests {
     #[test]
     fn bait_files_send_only_a_content_type() {
         let k = Keys::new("static-file-secret-0123456789abcdefghijklmn");
-        let r = bait_file(
-            &k,
-            "/.env",
-            SESSION,
-            HOST,
-            None,
-            None,
-            "/repository/npm-private/",
-        )
-        .unwrap();
+        let r = bait_file(&k, "/.env", SESSION, HOST, None, None).unwrap();
         // No header that would invite a conditional or range request.
         assert_eq!(r.headers.len(), 1);
         assert_eq!(r.headers[0].0, "content-type");
         // The same file for the same source, and the same headers for every source.
-        let again = bait_file(
-            &k,
-            "/.env",
-            SESSION,
-            HOST,
-            None,
-            None,
-            "/repository/npm-private/",
-        )
-        .unwrap();
+        let again = bait_file(&k, "/.env", SESSION, HOST, None, None).unwrap();
         assert_eq!(again.body, r.body);
         let other = bait_file(
             &k,
@@ -2252,7 +2173,6 @@ mod tests {
             HOST,
             None,
             None,
-            "/repository/npm-private/",
         )
         .unwrap();
         assert_ne!(other.body, r.body);

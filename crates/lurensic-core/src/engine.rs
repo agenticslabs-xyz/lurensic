@@ -1041,7 +1041,7 @@ impl Engine {
         let window = self.cfg.session_ttl_secs * 1000;
         let mut kept = 0;
         for r in records {
-            let Some(file) = Planted::at(&r.file, self.decoys.dump_path) else {
+            let Some(file) = Planted::at(&r.file, self.dump_path()) else {
                 continue;
             };
             let fresh = r.at <= now + 60_000 && now.saturating_sub(r.at) <= window;
@@ -1222,9 +1222,6 @@ impl Engine {
         let decoy_route = self.decoys.is_route(&path);
         if decoy_route {
             hits.add(&rules::DECOY_ROUTE, Map::new());
-        } else if self.decoys.is_registry(&path) {
-            // Only the fake .npmrc names this registry.
-            hits.add(&rules::DECOY_ROUTE, ev(&[("registry", true.into())]));
         } else if self
             .previous
             .as_ref()
@@ -1701,15 +1698,6 @@ impl Engine {
             });
             json = true;
             Some(r)
-        } else if get && self.cfg.bait_files && self.decoys.is_registry(path) {
-            let authorised = req.headers.iter().any(|(k, v)| {
-                k.eq_ignore_ascii_case("authorization")
-                    && v.trim()
-                        .strip_prefix("Bearer ")
-                        .is_some_and(|t| crate::tokens::registry_token(&self.keys, t.trim()))
-            });
-            json = true;
-            Some(respond::registry_reply(authorised))
         } else if get && self.is_spec_path(path) && self.routed(req, path) {
             json = true;
             Some(respond::decoy_spec(
@@ -1726,7 +1714,7 @@ impl Engine {
             // with keys is recorded. A HEAD carries no keys, and a fetch
             // another site made a browser send is never held against it.
             let file = normalize::file_path(&req.path);
-            handed = Planted::at(&file, self.decoys.dump_path)
+            handed = Planted::at(&file, self.dump_path())
                 .filter(|_| method == "GET" && req.first_hand());
             respond::bait_file(
                 &self.keys,
@@ -1734,12 +1722,11 @@ impl Engine {
                 SHARED,
                 self.site_host(req),
                 self.decoys.env.as_ref(),
-                Some(&respond::DumpBait {
+                self.cfg.dump_decoy.then_some(&respond::DumpBait {
                     path: self.decoys.dump_path,
                     role: &self.decoys.role,
                     plain_role: &self.decoys.plain_role,
                 }),
-                self.decoys.registry,
             )
         } else {
             None
@@ -2219,6 +2206,15 @@ impl Engine {
         out
     }
 
+    /// Where the fake database dump is served, or nowhere when it is off.
+    fn dump_path(&self) -> &'static str {
+        if self.cfg.dump_decoy {
+            self.decoys.dump_path
+        } else {
+            "\0"
+        }
+    }
+
     /// Deployment manifest for the host (dashboard, self-test). Contains decoy
     /// names, so hosts must never expose it publicly.
     pub fn manifest(&self) -> Value {
@@ -2248,8 +2244,7 @@ impl Engine {
                 "own_fields": own_fields,
                 "role_header": self.decoys.role_header,
                 "role": self.decoys.role,
-                "dump_path": self.decoys.dump_path,
-                "registry": self.decoys.registry,
+                "dump_path": self.cfg.dump_decoy.then_some(self.decoys.dump_path),
                 "spec_path": self.cfg.spec_decoy.then_some(&self.decoys.spec_path),
                 "spec_aliases": self.cfg.spec_decoy.then_some(&self.decoys.spec_aliases),
             },

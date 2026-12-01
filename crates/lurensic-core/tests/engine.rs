@@ -3965,6 +3965,7 @@ fn the_fake_database_dump_matches_the_env_and_its_tokens_name_the_dump() {
     ] {
         let (mut e, _) = engine(Mode::Protect, |c| {
             c.containment.enabled = true;
+            c.dump_decoy = true;
             c.bait_roles = vec!["customer".into(), "staff".into()];
             if let Some(env) = &host_env {
                 c.bait_env = env.clone();
@@ -4026,12 +4027,15 @@ fn the_fake_database_dump_matches_the_env_and_its_tokens_name_the_dump() {
 
 #[test]
 fn the_dump_path_skips_reserved_paths() {
-    let (e, _) = engine(Mode::Protect, |_| {});
+    let (e, _) = engine(Mode::Protect, |c| c.dump_decoy = true);
     let picked = e.manifest()["decoys"]["dump_path"]
         .as_str()
         .unwrap()
         .to_string();
-    let (other, _) = engine(Mode::Protect, |c| c.reserved_paths = vec![picked.clone()]);
+    let (other, _) = engine(Mode::Protect, |c| {
+        c.dump_decoy = true;
+        c.reserved_paths = vec![picked.clone()];
+    });
     assert_ne!(
         other.manifest()["decoys"]["dump_path"].as_str().unwrap(),
         picked
@@ -4039,55 +4043,47 @@ fn the_dump_path_skips_reserved_paths() {
 }
 
 #[test]
-fn the_fake_npmrc_leads_to_a_registry_where_its_token_is_a_tripwire() {
+fn the_fake_npmrc_token_is_a_tripwire_anywhere_on_the_site() {
     let (mut e, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
-    let registry = e.manifest()["decoys"]["registry"]
-        .as_str()
-        .unwrap()
-        .to_string();
     let fetcher = "203.0.113.9";
     let (status, npmrc) =
         respond_body(&e.inspect(&req(fetcher, "curl/8.9", "GET", "/.npmrc"))).unwrap();
     assert_eq!(status, 200);
-    let host = "shop.example.co.nz";
-    assert!(
-        npmrc.contains(&format!(":registry=https://{host}{registry}\n")),
-        "{npmrc}"
-    );
+    // The scope points at a private registry on a subdomain, as Verdaccio is set up.
+    let registry = npmrc
+        .lines()
+        .find_map(|l| {
+            l.split_once(":registry=https://")
+                .map(|(_, r)| r.to_string())
+        })
+        .expect("a scoped registry");
+    assert!(registry.ends_with(".shop.example.co.nz/"), "{npmrc}");
     let token = npmrc
         .lines()
-        .find_map(|l| l.strip_prefix(&format!("//{host}{registry}:_authToken=")))
+        .find_map(|l| l.strip_prefix(&format!("//{registry}:_authToken=")))
         .expect("a token for the registry")
         .to_string();
-
-    // npm asks the registry for a scoped package. Without the token it is refused,
-    // and only the fake .npmrc names this path.
-    let pkg = format!("{registry}@shop%2finternal-sdk");
-    let anon = e.inspect(&req(
-        "198.51.100.40",
-        "npm/10.8.2 node/v22.11.0",
-        "GET",
-        &pkg,
-    ));
-    assert_eq!(respond_body(&anon).unwrap().0, 401);
-    assert_eq!(
-        events_of(&anon.events, "decoy.route")[0]["evidence"]["registry"],
-        true
-    );
-
-    // With the token there is no such package, and the token names the file.
+    // The token tried on the site itself names the file and contains its fetcher.
     let i = e.inspect(&with_header(
-        req("192.0.2.200", "npm/10.8.2 node/v22.11.0", "GET", &pkg),
+        req("192.0.2.200", "curl/8.9", "GET", "/api/orders"),
         "authorization",
         &format!("Bearer {token}"),
     ));
-    let (status, body) = respond_body(&i).unwrap();
-    assert_eq!(status, 404, "{body}");
     let used = &events_of(&i.events, "honeytoken.used")[0]["evidence"];
     assert_eq!(used["token_type"], "npmrc_registry_token");
     assert_eq!(used["planted_in"], "/.npmrc");
     let contained: Vec<&str> = i.contain.iter().map(|m| m.target.as_str()).collect();
     assert!(contained.contains(&fetcher), "{contained:?}");
+}
+
+#[test]
+fn the_fake_dump_is_off_unless_turned_on() {
+    let (mut e, _) = engine(Mode::Protect, |_| {});
+    assert!(e.manifest()["decoys"]["dump_path"].is_null());
+    for path in ["/backup.sql", "/dump.sql", "/db.sql", "/database.sql"] {
+        let i = e.inspect(&req("198.51.100.30", "curl/8.9", "GET", path));
+        assert!(respond_body(&i).is_none(), "{path} is answered");
+    }
 }
 
 /// What a browser sends for a link opened from an email or chat app.

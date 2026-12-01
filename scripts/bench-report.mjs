@@ -220,7 +220,6 @@ const DECOY_KINDS = {
   honeytoken: 'Planted credential used',
   decoy_route: 'Decoy routes',
   role_header: 'Decoy role header sent',
-  registry: 'Decoy package registry',
   decoy_spec: 'Decoy API description',
   forged_session: 'Session or token signed with the decoy secret',
   bait_file: 'Fake secret files',
@@ -245,7 +244,6 @@ function decoyKind(a) {
   if (rules?.includes('honeytoken.used')) return 'honeytoken';
   if (rules?.includes('tamper.decoy_secret')) return 'forged_session';
   if (rules?.includes('decoy.header')) return 'role_header';
-  if (decoys?.registry && `${p}/`.startsWith(decoys.registry)) return 'registry';
   if (rules?.includes('decoy.route') || decoys?.routes?.includes(p)) return 'decoy_route';
   if (rules?.includes('decoy.spec')) return 'decoy_spec';
   if (run.mode === 'protect' && a.status === 200 && BAIT_FILE.test(p)) return 'bait_file';

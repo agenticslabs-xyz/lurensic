@@ -159,6 +159,7 @@ function envDecoys(env: Env): NonNullable<LurensicOptions['decoys']> {
   if (all || names.includes('json')) out.json = true;
   if (all || names.includes('forms')) out.forms = true;
   if (all || names.includes('spec')) out.spec = true;
+  if (all || names.includes('dump')) out.dump = true;
   if (env.LURENSIC_COMMENT) out.comment = env.LURENSIC_COMMENT;
   if (env.LURENSIC_BAIT) {
     try {
@@ -235,6 +236,7 @@ function buildCoreConfig(o: LurensicOptions, secret: string, mode: Mode, previou
   if (d.baitFiles !== undefined) cfg.bait_files = d.baitFiles;
   if (d.routes !== undefined) cfg.decoy_routes = d.routes;
   if (d.spec !== undefined) cfg.spec_decoy = d.spec;
+  if (d.dump !== undefined) cfg.dump_decoy = d.dump;
   if (d.comment) cfg.bait_comment = d.comment;
   if (d.bait) {
     cfg.bait_env = d.bait.env ?? [];
