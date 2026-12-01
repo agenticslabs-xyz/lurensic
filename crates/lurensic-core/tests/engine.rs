@@ -4289,6 +4289,41 @@ fn a_crafted_link_or_image_never_gets_a_visitor_contained() {
 }
 
 #[test]
+fn link_previews_and_crawlers_following_a_crafted_link_are_never_contained() {
+    let (mut e, _, route) = contain_engine(Mode::Protect, |_| {});
+    let env = respond_body(&e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let key = env_credential(&env).to_string();
+    let links = [route.clone(), format!("/search?q={key}")];
+    let followers = [
+        "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)",
+        "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
+        "facebookexternalhit/1.1",
+        "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+        "Mozilla/5.0 (Windows NT 6.1; WOW64) SkypeUriPreview Preview/0.5",
+    ];
+    for (n, ua) in followers.iter().enumerate() {
+        let ip = format!("198.51.100.{}", 60 + n);
+        for link in &links {
+            let i = e.inspect(&req(&ip, ua, "GET", link));
+            assert!(!i.contain.iter().any(|m| m.target == ip), "{ua} {link}");
+        }
+    }
+    // A planted key in a header still contains, whatever the user agent says.
+    let r = with_header(
+        req("203.0.113.60", followers[0], "GET", "/api/orders"),
+        "authorization",
+        &format!("Bearer {key}"),
+    );
+    assert!(e
+        .inspect(&r)
+        .contain
+        .iter()
+        .any(|m| m.target == "203.0.113.60"));
+}
+
+#[test]
 fn an_empty_or_null_state_field_is_not_a_trip() {
     let (mut e, _) = engine(Mode::Protect, |c| c.json_decoys = true);
     let field = e.manifest()["decoys"]["json_field"]

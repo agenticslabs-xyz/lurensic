@@ -171,7 +171,7 @@ impl Request {
     /// its Fetch Metadata says. A crafted link, image or frame makes a
     /// visitor's browser send such a request. Tools send no Fetch Metadata.
     fn browser_driven(&self) -> bool {
-        if self.cross_site() {
+        if self.cross_site() || self.link_follower() {
             return true;
         }
         let lower = |h: &str| self.header(h).map(|v| v.trim().to_ascii_lowercase());
@@ -181,6 +181,39 @@ impl Request {
             return true;
         }
         lower("sec-fetch-dest").is_some_and(|d| !matches!(d.as_str(), "" | "empty"))
+    }
+
+    /// Whether the client says it is a link preview or a search crawler. They
+    /// fetch every link that is posted or found, so a crafted link reaches
+    /// them as it reaches a browser. Their URL hits are detected but contain
+    /// nobody, so a crafted link in a chat never breaks the site's previews.
+    fn link_follower(&self) -> bool {
+        const FOLLOWERS: &[&str] = &[
+            "slackbot",
+            "twitterbot",
+            "facebookexternalhit",
+            "discordbot",
+            "linkedinbot",
+            "telegrambot",
+            "whatsapp",
+            "skypeuripreview",
+            "microsoftpreview",
+            "googlebot",
+            "bingbot",
+            "applebot",
+            "duckduckbot",
+            "yandexbot",
+            "baiduspider",
+            "embedly",
+            "iframely",
+            "pinterestbot",
+            "redditbot",
+            "mastodon",
+        ];
+        self.header("user-agent").is_some_and(|ua| {
+            let ua = ua.to_ascii_lowercase();
+            FOLLOWERS.iter().any(|f| ua.contains(f))
+        })
     }
 
     /// Whether a page on another site could have made a visitor's browser
