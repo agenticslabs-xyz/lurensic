@@ -204,6 +204,19 @@ function bodyError(err: unknown): { type: string; body: string } | null {
  * parser rejected before the middleware ran, so malformed bodies are still
  * inspected. Attackers send them on purpose.
  */
+/** Removes the fields Lurensic adds to forms and JSON responses, so the app only ever receives its own fields. */
+function withoutOwnFields(req: Request, fields: string[]): void {
+  try {
+    const body: unknown = req.body;
+    if (!fields.length || !body || typeof body !== 'object' || Array.isArray(body)) return;
+    for (const f of fields) {
+      if (Object.prototype.hasOwnProperty.call(body, f)) delete (body as Record<string, unknown>)[f];
+    }
+  } catch {
+    /* fail open */
+  }
+}
+
 export function lurensic(options: LurensicExpressOptions = {}): LurensicMiddleware {
   // Express routes match any case and an optional trailing slash by default.
   const k = options.instance ?? new Lurensic({ router: 'lenient', ...options });
@@ -298,7 +311,9 @@ export function lurensic(options: LurensicExpressOptions = {}): LurensicMiddlewa
         return;
       }
       const proceed = (): void => {
-        if (!apply(req, res, info, verdict, true)) next();
+        if (apply(req, res, info, verdict, true)) return;
+        withoutOwnFields(req, k.ownFields());
+        next();
       };
       if (verdict.delayMs > 0) setTimeout(proceed, verdict.delayMs);
       else proceed();

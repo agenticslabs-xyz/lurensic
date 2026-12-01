@@ -442,3 +442,30 @@ test('the previous secret, the bait comment and host bait also arrive as Workers
   assert.ok(used, 'the old key was caught');
   assert.equal(used.evidence.previous_secret, true);
 });
+
+test('the app never receives the decoy field, so a strict validator accepts a real visitor\'s form and JSON', async () => {
+  const mem = memoryDestination();
+  const received = [];
+  const handler = async (request) => {
+    const url = new URL(request.url);
+    if (request.method === 'GET') {
+      return new Response('<!doctype html><html><body><form method="post"><input name="email"></form></body></html>', { headers: { 'content-type': 'text/html' } });
+    }
+    const type = request.headers.get('content-type') ?? '';
+    const body = type.includes('json') ? await request.json() : Object.fromEntries(new URLSearchParams(await request.text()));
+    received.push(body);
+    const unknown = Object.keys(body).filter((k) => !['email', 'name'].includes(k));
+    return Response.json(unknown.length ? { unknown } : body, { status: unknown.length ? 400 : 201 });
+  };
+  const app = lurensic(handler, { secret: SECRET, mode: 'protect', decoys: { forms: true, json: true }, destinations: [mem], logger: quiet });
+  const html = (await call(app, '/signup')).body;
+  const [, name, value] = /<input type="hidden" name="([^"]+)" value="([^"]+)">/.exec(html);
+  const form = await call(app, '/signup', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: `${name}=${value}&email=a%40b.c` });
+  assert.equal(form.status, 201, form.body);
+  const json = await call(app, '/api/me', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ [name]: value, name: 'Sam' }) });
+  assert.equal(json.status, 201, json.body);
+  assert.deepEqual(received, [{ email: 'a@b.c' }, { name: 'Sam' }]);
+  await call(app, '/signup', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: `${name}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9&email=a%40b.c` }, '203.0.113.90');
+  await app.lurensic.flush();
+  assert.equal(mem.events.filter((e) => e.rule === 'decoy.param').length, 1);
+});

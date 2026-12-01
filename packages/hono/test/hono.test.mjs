@@ -191,3 +191,26 @@ test('LURENSIC_PROXY=none turns off the automatic Render setting, and an unknown
   await buildApp(mw).request('/', {}, { incoming: { socket: { remoteAddress: '::1' } } });
   assert.ok(warnings.some((m) => m.includes('"rendr" is not a client address preset')), warnings.join('\n'));
 });
+
+test('the app never receives the decoy field, so a strict validator accepts a real visitor\'s form and JSON', async () => {
+  const mem = memoryDestination();
+  const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { forms: true, json: true }, destinations: [mem], logger: quiet });
+  const app = new Hono();
+  app.use(mw);
+  app.get('/signup', (c) => c.html('<!doctype html><html><body><form method="post"><input name="email"></form></body></html>'));
+  const strict = async (c) => {
+    const body = (c.req.header('content-type') ?? '').includes('json') ? await c.req.json() : await c.req.parseBody();
+    const unknown = Object.keys(body).filter((k) => !['email', 'name'].includes(k));
+    return unknown.length ? c.json({ unknown }, 400) : c.json(body, 201);
+  };
+  app.post('/signup', strict);
+  app.patch('/api/me', strict);
+  const html = (await call(app, '/signup')).body;
+  const [, name, value] = /<input type="hidden" name="([^"]+)" value="([^"]+)">/.exec(html);
+  const form = await call(app, '/signup', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: `${name}=${value}&email=a%40b.c` });
+  assert.equal(form.status, 201, form.body);
+  assert.deepEqual(JSON.parse(form.body), { email: 'a@b.c' });
+  const json = await call(app, '/api/me', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ [name]: value, name: 'Sam' }) });
+  assert.equal(json.status, 201, json.body);
+  assert.deepEqual(JSON.parse(json.body), { name: 'Sam' });
+});

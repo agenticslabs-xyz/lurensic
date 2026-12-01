@@ -501,3 +501,51 @@ test("on Vercel, delivery after the response goes to the request context's waitU
     await mw.lurensic.close();
   }
 });
+
+test('the app never receives the decoy field, so a strict validator accepts a real visitor\'s form and JSON', async () => {
+  const mem = memoryDestination();
+  const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { forms: true, json: true }, destinations: [mem], logger: quiet });
+  const app = express();
+  app.use(express.urlencoded({ extended: false }));
+  app.use(express.json());
+  app.use(mw);
+  const page = '<!doctype html><html><body><form method="post" action="/signup"><input name="email"></form></body></html>';
+  app.get('/signup', (_req, res) => res.type('html').send(page));
+  // A strict validator, which refuses any field it does not know.
+  const strict = (req, res) => {
+    const unknown = Object.keys(req.body).filter((k) => !['email', 'name'].includes(k));
+    if (unknown.length) return res.status(400).json({ unknown });
+    res.status(201).json(req.body);
+  };
+  app.post('/signup', strict);
+  app.patch('/api/me', strict);
+  const server = await listen(app);
+  try {
+    const html = (await fetchRaw(server.base, '/signup')).body;
+    const [, name, value] = /<input type="hidden" name="([^"]+)" value="([^"]+)">/.exec(html);
+    const form = await fetchRaw(server.base, '/signup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'browser' },
+      body: `${name}=${value}&email=a%40b.c`,
+    });
+    assert.equal(form.status, 201, form.body);
+    assert.deepEqual(JSON.parse(form.body), { email: 'a@b.c' });
+    const json = await fetchRaw(server.base, '/api/me', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', 'user-agent': 'browser' },
+      body: JSON.stringify({ [name]: value, name: 'Sam' }),
+    });
+    assert.equal(json.status, 201, json.body);
+    assert.deepEqual(JSON.parse(json.body), { name: 'Sam' });
+    // An edited copy is still caught before the field is removed.
+    await fetchRaw(server.base, '/signup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'agent' },
+      body: `${name}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9&email=a%40b.c`,
+    });
+    await mw.lurensic.flush();
+    assert.deepEqual(mem.events.filter((e) => e.rule === 'decoy.param').map((e) => e.source.user_agent), ['agent']);
+  } finally {
+    await server.close();
+  }
+});

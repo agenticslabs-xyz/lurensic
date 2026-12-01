@@ -2222,6 +2222,19 @@ impl Engine {
     /// Deployment manifest for the host (dashboard, self-test). Contains decoy
     /// names, so hosts must never expose it publicly.
     pub fn manifest(&self) -> Value {
+        // The fields Lurensic adds to responses, which the adapters remove from
+        // requests before the app sees them, the previous secret's as well.
+        let mut own_fields: Vec<&str> = Vec::new();
+        if self.cfg.json_decoys || self.cfg.form_decoys {
+            own_fields.push(&self.decoys.mass_field);
+            if let Some(p) = self
+                .previous
+                .as_ref()
+                .filter(|p| p.decoys.mass_field != self.decoys.mass_field)
+            {
+                own_fields.push(&p.decoys.mass_field);
+            }
+        }
         json!({
             "version": crate::VERSION,
             "abi": crate::ABI_VERSION,
@@ -2232,6 +2245,7 @@ impl Engine {
                 "debug_param": self.decoys.debug_param,
                 "json_field": self.decoys.mass_field,
                 "json_value": self.decoys.mass_value,
+                "own_fields": own_fields,
                 "role_header": self.decoys.role_header,
                 "role": self.decoys.role,
                 "dump_path": self.decoys.dump_path,

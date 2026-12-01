@@ -917,6 +917,21 @@ export class Lurensic {
    * Deployment manifest including decoy names. It is for local tooling and
    * tests only and must never be exposed over HTTP.
    */
+  #ownFields: string[] | undefined;
+
+  /**
+   * The field names Lurensic adds to JSON responses and forms. The adapters
+   * remove them from requests, so the app only ever receives its own fields.
+   */
+  ownFields(): string[] {
+    if (this.#ownFields === undefined) {
+      const fields = (this.manifest()?.decoys as { own_fields?: unknown } | undefined)?.own_fields;
+      if (!Array.isArray(fields)) return [];
+      this.#ownFields = fields.filter((f): f is string => typeof f === 'string');
+    }
+    return this.#ownFields;
+  }
+
   manifest(): Record<string, unknown> | null {
     const core = this.live();
     if (!core) return null;
