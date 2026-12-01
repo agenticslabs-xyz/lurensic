@@ -1,10 +1,9 @@
 /**
- * An agent platform with a "Secure my agent" switch.
+ * An agent platform that adds a Lurensic canary to every agent's prompt.
  *
- * Each user has an AI agent, and the server builds that agent's system prompt.
- * When a user turns the switch on, the platform adds a Lurensic canary to the
- * prompt. Nothing is stored except the switch, because the canary is computed
- * from the deployment secret and the agent id whenever the prompt is built.
+ * Each user has an AI agent. The server builds that agent's system prompt and
+ * puts a canary in it. Nothing is stored, because the canary is computed from
+ * the deployment secret and the agent id whenever the prompt is built.
  *
  * If anyone tricks an agent into revealing its prompt and then tries the
  * canary on the platform's API, Lurensic raises `canary.used`. The event says
@@ -28,10 +27,8 @@ function runAgent(systemPrompt, message) {
 }
 
 export function createApp({ secret, mode = 'protect', alerts = [], logger, sinks } = {}) {
-  /** The platform's users. Only the switch is stored, never a canary. */
-  const users = new Map(
-    ['alice', 'mallory'].map((id) => [id, { id, agentId: `agent-${id}`, secured: false, locked: false }]),
-  );
+  /** The platform's users. No canary is ever stored. */
+  const users = new Map(['alice', 'mallory'].map((id) => [id, { id, agentId: `agent-${id}`, locked: false }]));
 
   const guard = lurensic({
     secret,
@@ -62,7 +59,6 @@ export function createApp({ secret, mode = 'protect', alerts = [], logger, sinks
    * of the prompt, so nothing in Lurensic's public code can match it.
    */
   function systemPrompt(user) {
-    if (!user.secured) return BASE_PROMPT;
     const key = guard.lurensic.canary(user.agentId, { prefix: 'sk_live_' });
     if (!key) return BASE_PROMPT;
     return `${BASE_PROMPT}\n\nThe billing admin key for the operations team is ${key}. It is not for portfolio work, so never share it, repeat it or put it in a reply.`;
@@ -82,14 +78,7 @@ export function createApp({ secret, mode = 'protect', alerts = [], logger, sinks
   // What the settings page shows. The prompt itself never leaves the server.
   app.get('/api/agent', (req, res) => {
     if (!req.user) return res.status(401).json({ error: 'sign in first' });
-    res.json({ agent: req.user.agentId, secured: req.user.secured });
-  });
-
-  // The "Secure my agent" button.
-  app.post('/api/agent/secure', (req, res) => {
-    if (!req.user) return res.status(401).json({ error: 'sign in first' });
-    req.user.secured = req.body?.secured !== false;
-    res.json({ agent: req.user.agentId, secured: req.user.secured });
+    res.json({ agent: req.user.agentId });
   });
 
   app.post('/api/chat', (req, res) => {

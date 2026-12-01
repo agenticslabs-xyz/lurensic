@@ -2,10 +2,10 @@
 
 > Lurensic is an open-source, deception-based defence against AI-driven attacks on web applications. It is an engine
 > inside the app that detects attacks through tripwires only attackers touch (planted credentials, decoy routes,
-> decoy fields, sealed IDs), misleads the attacking agent with decoys, and hands each detection to the developer's
+> decoy fields, sealed IDs), misleads the attacking agent with decoys and hands each detection to the developer's
 > code through one callback, `onDetect(event)`. The developer decides the response. The engine is Rust compiled to
 > WebAssembly and shared by every language. Express, Hono and any fetch app on Node, Bun, Deno and Cloudflare
-> Workers are supported. It needs one self-generated secret, LURENSIC_SECRET, and no account.
+> Workers are supported. It needs no account and one self-generated secret, LURENSIC_SECRET.
 
 Coding agents that are adding Lurensic to an application should follow the integration guide step by step and finish
 with `npx @agenticslabs/lurensic doctor --json`.
@@ -16,7 +16,7 @@ with `npx @agenticslabs/lurensic doctor --json`.
 - [Getting started](docs/guides/getting-started.md): the same steps for people
 - [Behind a proxy or CDN](docs/guides/behind-a-proxy.md): setting the client address correctly
 - [Troubleshooting](docs/guides/troubleshooting.md): every doctor result and its fix
-- [Protect an AI agent](docs/guides/protect-an-ai-agent.md): agent canaries that report a prompt injection leak, and a "Secure my agent" button for platforms (step 9 of the integration guide)
+- [Protect an AI agent](docs/guides/protect-an-ai-agent.md): agent canaries that report a prompt injection leak (step 9 of the integration guide)
 
 ## Concepts
 

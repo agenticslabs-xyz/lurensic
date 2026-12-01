@@ -2,7 +2,7 @@
 
 ## One request
 
-Lurensic sees every request before your application does, and every response after.
+Lurensic sees every request before your application does and every response after.
 
 ```mermaid
 sequenceDiagram
@@ -30,7 +30,7 @@ sequenceDiagram
 ```
 
 The engine is the same in every language. It is Rust compiled to WebAssembly with no imports, so it has no clock, no
-network and no file access. The adapter passes in the time and the request, and gets back a decision and events.
+network and no file access. The adapter passes in the time and the request. It gets back a decision and events.
 
 ## Sessions and machines
 
@@ -74,19 +74,19 @@ flowchart LR
 ```
 
 Every visitor gets the same planted credentials, as everyone who finds a real leaked file sees the same file. Only
-your server can tell they are planted, and each one says which fake file it came from. When one is used, even from
-another address, Lurensic flags the sender and every machine that fetched that file, and names each of them by address.
-No real visitor fetches `.env` from a website, and a fetch another site made a browser send is never recorded, so
-nobody else is tied to the key.
+your server can tell they are planted. Each one says which fake file it came from. When one is used, even from another
+address, Lurensic flags the sender and every machine that fetched that file. It names each of them by address. Nobody
+else is tied to the key, because no real visitor fetches `.env` from a website and a fetch another site made a browser
+send is never recorded.
 
 Names and values are derived from your secret. Two Lurensic deployments use different decoy routes, fields and
-credentials, and their fake files, records and comments are worded and laid out differently, so no single string marks
+credentials. Their fake files, records and comments are worded and laid out differently, so no single string marks
 every deployment. The choices themselves are in the public code, so the strongest bait is wording only you wrote.
 Write your own comment with `decoys.comment`.
 
 An agent can also compare a decoy with your app's own answers. Lurensic learns from your app's real responses how long
-they take and which headers they carry, and its decoys answer the same way. Bait files exist only at their exact
-spelling, as on a real server, and the fake git clone's files agree with each other.
+they take and which headers they carry. Its decoys answer the same way. Bait files exist only at their exact spelling,
+as on a real server. The fake git clone's files agree with each other.
 
 The optional decoy API description lists only decoy routes and carries an `sk_test_` key that is a honeytoken. An
 agent that reads the description first, as most do, tests decoys and uses a planted credential. The session secret

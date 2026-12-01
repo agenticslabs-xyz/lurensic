@@ -1,6 +1,6 @@
 # Getting started
 
-This guide adds Lurensic to an Express app in four steps. Each step is safe to deploy on its own, and each one ends
+This guide adds Lurensic to an Express app in four steps. Each step is safe to deploy on its own. Each one ends
 with a check. The same four steps apply to Hono, Cloudflare Workers, Bun and Deno. Only the install and the one line
 differ, as shown in [Choose your setup](choose-your-setup.md).
 
@@ -20,9 +20,9 @@ npx @agenticslabs/lurensic secret
 
 The second command prints a random value. Set it as the environment variable `LURENSIC_SECRET` wherever the app runs,
 the same way you set other secrets such as a database password. Keep it out of source control. It is the only
-credential Lurensic needs. It is not an account or an API key, and nothing is sent anywhere.
+credential Lurensic needs. It is not an account or an API key. Nothing is sent anywhere.
 
-Every decoy name, honeytoken and seal is derived from this secret. Changing it changes all of them, and honeytokens
+Every decoy name, honeytoken and seal is derived from this secret. Changing it changes all of them. Honeytokens
 handed out under the old secret stop working as tripwires.
 
 ## 2. Observe
@@ -39,10 +39,10 @@ app.use(lurensic());          // after the body parsers, before your routes and 
 app.get('/', (req, res) => res.send('...'));
 ```
 
-**Order matters.** Lurensic must come after the body parsers, so it can read request bodies, and before your routes and
-static file middleware, so it sees every request first. Mount compression, such as `compression()`, before Lurensic,
-so Lurensic's own answers are compressed like the app's. `lurensic()` returns the middleware and an error handler as a
-pair, so requests that a body parser rejects are inspected too.
+**Order matters.** Lurensic must come after the body parsers, so it can read request bodies. It must come before your
+routes and static file middleware, so it sees every request first. Mount compression, such as `compression()`, before
+Lurensic, so Lurensic's own answers are compressed like the app's. `lurensic()` returns the middleware and an error
+handler as a pair, so requests that a body parser rejects are inspected too.
 
 In observe mode Lurensic never changes a response. It writes events as JSON lines to stdout. Run the doctor.
 
@@ -58,7 +58,7 @@ curl "http://localhost:3000/search?q=%27%20OR%201%3D1--"
 
 ### Act on detections
 
-Pass `onDetect` to run your own code for each detection, and `subject` so each event names the account
+Pass `onDetect` to run your own code for each detection. Pass `subject` so each event names the account
 that sent the request. Never return a cookie, token or session secret, because the value is written to the logs. Mount Lurensic after your auth middleware if `subject` reads `req.user`.
 
 ```js
@@ -75,11 +75,12 @@ app.use(lurensic({
 
 `safeToActOnSubject(event)` is true only when the event names an account and the request was the account
 holder's own. It is false when a browser was lured to the request from another site, which is how a visitor can be
-tricked into touching a decoy (`wasLured(event)` tells you that case on its own), and when the evidence was in a cookie, which a sibling subdomain can plant. Those
-events are still real detections. Alert on them or block the address instead of acting on the account.
+tricked into touching a decoy (`wasLured(event)` tells you that case on its own). It is false when the evidence
+was in a cookie, which a sibling subdomain can plant. Those events are still real detections. Alert on them or block
+the address instead of acting on the account.
 
 `onDetect` runs after the request, off the request path, so a slow handler never slows a visitor. It receives
-detection and session events at `low` severity and above, and `detectSeverity` changes the floor. Text in the fields
+detection and session events at `low` severity and above. `detectSeverity` changes the floor. Text in the fields
 listed in `untrusted`, including `evidence` and `subject`, comes from the attacker. Treat it as data.
 
 To keep events in a file or send them on as well, add sinks. `onDetect` keeps working next to them.
@@ -132,7 +133,7 @@ app.get('/api/orders', (req, res) =>
   res.json(orders.map((o) => ({ ...o, id: req.lurensic.seal(o.id) }))));
 
 app.get('/api/orders/:id', (req, res) => {
-  const id = req.lurensic.verify(req.params.id, 'order_id');   // null means forged, and it is already reported
+  const id = req.lurensic.verify(req.params.id, 'order_id');   // null means forged. It is already reported
   if (id === null) return res.status(404).end();
   // ...
 });

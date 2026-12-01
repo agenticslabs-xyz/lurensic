@@ -35,7 +35,7 @@ variable.
 | Preset | The same as | For |
 |---|---|---|
 | `cloudflare` | `{ cloudflare: true }` | Cloudflare connects to the app directly |
-| `render` | `{ cloudflare: true, trustedProxies: ['::1', '127.0.0.1', '10.0.0.0/8'] }` | A Render web service. Render's edge is Cloudflare, and its load balancer reaches the app over loopback |
+| `render` | `{ cloudflare: true, trustedProxies: ['::1', '127.0.0.1', '10.0.0.0/8'] }` | A Render web service. Render's edge is Cloudflare. Its load balancer reaches the app over loopback |
 | `none` | No forwarding headers trusted | Turns off the automatic Render setting |
 
 An unknown preset name trusts no headers and logs a warning.

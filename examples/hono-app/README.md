@@ -10,7 +10,7 @@ Cloudflare Workers (`worker.mjs`).
 | `LURENSIC_SECRET` | From `npx @agenticslabs/lurensic secret`. Required. |
 | `LURENSIC_MODE` | `protect` for testing |
 | `LURENSIC_CONTAINMENT` | `on` or `block`. `block` makes containment easy to see, because the contained machine gets a `403`. |
-| `ECHO_PATH` | Optional. A random word. The app then answers `/<ECHO_PATH>` with the request headers, the address the runtime reported, and the contained machines. Leave it unset outside of testing. |
+| `ECHO_PATH` | Optional. A random word. The app then answers `/<ECHO_PATH>` with the request headers, the address the runtime reported and the contained machines. Leave it unset outside of testing. |
 
 ## Run it on Node
 
@@ -48,5 +48,5 @@ Locally, `wrangler dev` keeps its KV store on disk between runs, so stopping and
 
 ## See how the host passes the visitor's address
 
-Set `ECHO_PATH`, open `/<ECHO_PATH>` through your own domain and through the host's own address, and compare `peer` and
+Set `ECHO_PATH` and open `/<ECHO_PATH>` through your own domain and through the host's own address. Compare `peer` and
 the forwarding headers. That shows which `clientAddress` setting the host needs.

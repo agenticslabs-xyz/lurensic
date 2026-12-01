@@ -41,6 +41,27 @@ try {
   const contained = guarded.lurensic.contained().map((m) => m.target);
   check(contained.length === 1 && contained[0] === '127.0.0.1', `contains the real connection address (${contained.join(', ')})`);
   check((await fetch(`${base}/`)).status === 403, 'blocks the contained machine');
+
+  // On Deno, two instances share a real Deno KV, as two copies of an app do.
+  // One sees a machine fetch the fake .env, the other sees its key used.
+  if (runtime === 'deno' && typeof Deno.openKv === 'function') {
+    const kv = await Deno.openKv(':memory:');
+    try {
+      const make = () => lurensic(app, { secret: SECRET, mode: 'protect', containment: { action: 'block' }, store: kv, sinks: [], logger: { warn() {} } });
+      const call = (g, path, ip, init) => g.fetch(new Request(`https://shop.example.com${path}`, init), { remoteAddr: { hostname: ip } });
+      const a = make();
+      const b = make();
+      const env = await (await call(a, '/.env', '203.0.113.80')).text();
+      await a.lurensic.flush();
+      const key = env.split(/[^A-Za-z0-9]+/).find((w) => w.length >= 24 && w.length <= 48 && !/^[0-9a-f]+$/.test(w));
+      await call(b, '/login', '192.0.2.80', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: `password=${key}` });
+      await b.lurensic.flush();
+      check((await call(b, '/', '203.0.113.80')).status === 403, 'Deno KV: a key used on one instance contains the machine that fetched it on another');
+      check((await call(make(), '/', '192.0.2.80')).status === 403, 'Deno KV: a containment is shared');
+    } finally {
+      kv.close();
+    }
+  }
 } finally {
   await stop();
   await guarded.lurensic.close();

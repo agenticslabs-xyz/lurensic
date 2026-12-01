@@ -1,7 +1,7 @@
 # @agenticslabs/lurensic
 
 The runtime for [Lurensic](https://lurensic.com), a deception-based defence against AI-driven
-attacks. It runs on Node, Bun, Deno and Cloudflare Workers, and includes the WebAssembly engine, the `onDetect`
+attacks. It runs on Node, Bun, Deno and Cloudflare Workers. It includes the WebAssembly engine, the `onDetect`
 callback, event sinks and the CLI.
 
 With Express, install [`@agenticslabs/lurensic-express`](https://www.npmjs.com/package/@agenticslabs/lurensic-express).
@@ -31,7 +31,7 @@ export default lurensic(handler, {
 `onDetect` receives detection and session events at `low` severity and above (`detectSeverity` changes the floor),
 off the request path. An error it throws is counted and never reaches a request.
 
-The visitor's address comes from the runtime. On Cloudflare Workers, settings come from the Worker's bindings, and the
+The visitor's address comes from the runtime. On Cloudflare Workers, settings come from the Worker's bindings. The
 package's `workerd` entry loads the engine the way Workers require. Wrangler picks it by itself.
 
 ## Building another adapter
@@ -68,9 +68,9 @@ Adapters should also pass response headers and bodies to `lurensic.response()` w
 so contained machines can be served copies of public pages.
 
 For every response the app made itself, pass `facts` as the fourth argument, with `elapsedMs` (from when the app got
-the request) and `headers`. Send the content type always, and every header when `verdict.profile` is true. Decoy
+the request) and `headers`. Always send the content type. Send every header when `verdict.profile` is true. Decoy
 answers take their timing and headers from these, so an attacker cannot tell them apart from the app's own answers.
-Never pass `facts` for a response Lurensic made, and wait `verdict.delayMs` before sending Lurensic's answer.
+Never pass `facts` for a response Lurensic made. Wait `verdict.delayMs` before sending Lurensic's answer.
 
 Enforcers receive each newly contained machine, off the request path. The package includes
 `blocklistFile` (plain, nginx or JSON, written atomically, kept across restarts), `webhookEnforcer`

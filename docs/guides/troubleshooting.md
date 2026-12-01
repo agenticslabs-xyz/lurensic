@@ -24,9 +24,9 @@ mode, which is expected.
 | `protect` | INFO | Lurensic did not answer the probe. Expected in observe mode. In protect mode, Lurensic is mounted after your routes or static files, or bait files are off. |
 | `protect` | WARN | The app answers `/.env`, but the doctor has no valid `LURENSIC_SECRET`, so it cannot tell Lurensic's fake file from a real one. Run the doctor with the same secret as the app. |
 | `protect` | FAIL | Your app serves a `/.env` that Lurensic did not make. First check that the doctor runs with the same `LURENSIC_SECRET` as the app. If it does, the file is real. That is a leak. Stop serving dotfiles, rotate every secret in the file, then mount Lurensic before your routes. |
-| `spec` | PASS | The decoy API description is served at this deployment's spec path, and the other common description paths redirect to it. |
+| `spec` | PASS | The decoy API description is served at this deployment's spec path. The other common description paths redirect to it. |
 | `spec` | WARN | Your app publishes its own API description at one of the paths the decoy would use or redirect. Leave `decoys.spec` off, or add the paths the doctor names to `decoys.reservedPaths` so Lurensic leaves them alone. |
-| `spec` | INFO | The decoy description is off or Lurensic is in observe mode, and the app has no description at any of those paths, so `LURENSIC_DECOYS=spec` is safe to turn on. |
+| `spec` | INFO | The decoy description is off or Lurensic is in observe mode. The app has no description at any of those paths, so `LURENSIC_DECOYS=spec` is safe to turn on. |
 | `events` | PASS | The event log holds a `system.started` event, with the mode and features the engine started with. |
 | `client_address` | WARN | Lurensic saw your requests as coming from a private address. You are behind a proxy that Lurensic does not know about. See [Behind a proxy or CDN](behind-a-proxy.md). |
 | `blocklist` | WARN | The file is not a JSON blocklist. The doctor only checks `blocklistFile({ format: 'json' })` files. |
@@ -66,7 +66,7 @@ report it. Pass `clientIp` as shown in [Choose your setup](choose-your-setup.md#
 `npx wrangler secret put LURENSIC_SECRET`, or in `.dev.vars` for local development.
 
 **"The Lurensic engine was not loaded".** A bundler dropped the package entry that loads the engine. Import Lurensic from
-`@agenticslabs/lurensic` or an adapter package, not from a file inside it, and keep the bundler from removing modules the
+`@agenticslabs/lurensic` or an adapter package, not from a file inside it. Keep the bundler from removing modules the
 package marks as having side effects.
 
 **A contained machine reaches another copy of the app.** Each copy keeps its own memory. Add a store, see
@@ -78,7 +78,7 @@ memory only. Check the store's credentials and limits. Failures are counted in `
 **"The store is not used".** The `store` option got something Lurensic does not recognise. Pass Workers KV, Deno KV,
 Netlify Blobs, a Redis client, or an object with `get`, `put` and `delete`.
 
-**A colleague was contained.** Release them with `lurensic.release('<address>')`, and add your office to
+**A colleague was contained.** Release them with `lurensic.release('<address>')` and add your office to
 `containment.allow`. Check the `containment.started` event to see which tripwire fired.
 
 **The page and JSON decoys are missing for some visitors.** Compression runs inside Lurensic, so Lurensic only sees
@@ -87,7 +87,7 @@ compressed bodies, which it never changes. Register compression middleware befor
 **A client breaks after turning on `decoys.json` or `decoys.forms`.** The client rejects unknown JSON fields, or a form
 handler rejects unknown form fields. Turn that decoy off, or list the field's route in `ignorePaths`.
 
-**A firewall or CDN list does not change.** Check that containment is on and the mode is protect, and look at
+**A firewall or CDN list does not change.** Check that containment is on and the mode is protect. Look at
 `lurensic.stats().enforcerErrors` and the `[lurensic]` warnings in the log. Private and loopback addresses are never sent to
 enforcers, so a local test produces no entries. Test from a public network you can afford to have blocked.
 

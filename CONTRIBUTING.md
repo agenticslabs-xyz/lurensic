@@ -23,8 +23,8 @@ pnpm smoke:workers     # runs the example app on the Cloudflare Workers runtime
 ```
 
 `pnpm compat` checks Express 4 and 5, Hono, the CLI, `require()` from CommonJS, the TypeScript types under
-`nodenext` and `bundler` resolution, an esbuild bundle, and Bun and Deno when they are installed. CI runs it on
-Node 20, 22 and 24.
+`nodenext` and `bundler` resolution and an esbuild bundle. It checks Bun and Deno when they are installed. CI
+runs it on Node 20, 22 and 24.
 
 ## Releasing
 
@@ -34,12 +34,12 @@ The three packages always share one version and are published together by the re
 2. Commit, merge to `main` and wait for CI to pass.
 3. Tag the commit and push the tag with `git tag v0.2.0 && git push origin v0.2.0`.
 
-The workflow checks that the tag matches every package, runs the tests and the compatibility checks, publishes with
-pnpm, which puts out the core before the adapters, and creates a GitHub release with notes for the tag. Never publish
-with plain `npm publish`, which would ship the `workspace:^` ranges as they are.
+The workflow checks that the tag matches every package, runs the tests and the compatibility checks and publishes
+with pnpm, which puts out the core before the adapters. It creates a GitHub release with notes for the tag. Never
+publish with plain `npm publish`, which would ship the `workspace:^` ranges as they are.
 
 npm trusts `release.yml` in this repository as the publisher of all three packages, so the workflow needs no
-npm token, and every release carries provenance. Only repository admins can push `v*` tags.
+npm token. Every release carries provenance. Only repository admins can push `v*` tags.
 
 ## Adding a detection rule
 
@@ -50,14 +50,14 @@ npm token, and every release carries provenance. Only repository admins can push
 ## Adding a language adapter
 
 Follow [Writing an adapter](docs/guides/new-adapter.md). It describes the contract with the engine, the requests a
-framework rejects, the JSON blocklist every adapter writes, and the test suites every adapter must pass.
+framework rejects, the JSON blocklist every adapter writes and the test suites every adapter must pass.
 
 ## Adding an enforcer
 
 Lurensic ships only provider-neutral enforcers, in `packages/node/src/enforce.ts`. Integrations with a particular
 firewall, CDN or WAF belong in the recipes in `docs/guides/firewall.md`, not in the package. A new built-in enforcer
 receives contained machines through the `Enforcer` interface, runs off the request path, must never push private
-addresses unless asked, keeps any credentials out of logs and errors, and comes with tests.
+addresses unless asked and keeps any credentials out of logs and errors. It comes with tests.
 
 ## Commits
 

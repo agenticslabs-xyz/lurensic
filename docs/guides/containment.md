@@ -1,7 +1,7 @@
 # Containment and enforcement
 
 Deception tells you who the attacker is. Containment acts on it. The first tripwire cuts the attacker's machine off
-from your application, and enforcers can block it in front of your application too.
+from your application. Enforcers can block it in front of your application too.
 
 ## Turning it on
 
@@ -13,7 +13,7 @@ app.use(lurensic({
 ```
 
 With `mode: 'observe'`, containment is a dry run. Lurensic emits a `containment.started` event with
-`"enforced": false` for every machine it would have contained, and changes nothing. Run it like that for a while
+`"enforced": false` for every machine it would have contained and changes nothing. Run it like that for a while
 before you enforce it.
 
 ## Options
@@ -42,7 +42,7 @@ An IPv4 address, or an IPv6 /64. Every tool and user agent on that machine is co
 credential used from a new address contains the new address and the machine it was originally handed to.
 
 Several people can share one address, for example in an office or behind a VPN. They are contained together with an
-attacker among them. Only tripwires contain by default, containment expires, and `allow` covers known shared
+attacker among them. Only tripwires contain by default, containment expires and `allow` covers known shared
 addresses.
 
 ## Protection against misuse
@@ -52,7 +52,7 @@ Containment blocks addresses, so Lurensic makes it hard to get someone else bloc
 - **Forged address headers.** Lurensic only uses `X-Forwarded-For` and `CF-Connecting-IP` from hops you trust. See
   [Behind a proxy or CDN](behind-a-proxy.md).
 - **Cross-site forgery.** An attacker's web page could make a visitor's browser submit a changed decoy field to your
-  site. Browsers mark such requests with `Sec-Fetch-Site: cross-site` or a foreign `Origin`, and Lurensic never
+  site. Browsers mark such requests with `Sec-Fetch-Site: cross-site` or a foreign `Origin`. Lurensic never
   contains on them. The detection is still logged.
 - **The doctor.** `lurensic doctor` never touches a tripwire, so checking your setup never contains you.
 
@@ -78,10 +78,10 @@ flowchart TB
 Lurensic stores a response only if a shared HTTP cache could store it. The one exception is the app's answer to a
 failed form post, such as its wrong password page, so a contained attacker's login looks like any other failed
 login. That answer is kept only after two anonymous submissions with different bodies received byte-identical
-responses, so it never repeats what a visitor typed, and Lurensic keeps only a hash of each request body.
+responses, so it never repeats what a visitor typed. Lurensic keeps only a hash of each request body.
 
 - The request was a GET without a cookie or an `Authorization` header.
-- The response has no `Set-Cookie`, no `Cache-Control: private` or `no-store`, is at most 64 KiB, and has a
+- The response has no `Set-Cookie`, no `Cache-Control: private` or `no-store`, is at most 64 KiB and has a
   replayable status (200, a same-origin redirect, 401, 404 or 410).
 
 So a contained attacker only ever sees what any anonymous visitor could see. Copies are refreshed from live traffic
@@ -89,7 +89,7 @@ every five minutes.
 
 ## Enforcers
 
-Enforcers receive each newly contained machine, off the request path, and push it somewhere else.
+Enforcers receive each newly contained machine off the request path and push it somewhere else.
 
 | Enforcer | Writes to | Use it with |
 |---|---|---|
@@ -127,7 +127,7 @@ Recipes for nginx, host firewalls, Cloudflare and cloud WAFs are in [Blocking at
 
 ## Across restarts and instances
 
-Contained machines are kept in the memory of each running copy of the app. A restart or a deploy clears it, and on
+Contained machines are kept in the memory of each running copy of the app. A restart or a deploy clears it. On
 Cloudflare Workers or serverless hosts each copy has its own memory. Add a store to share containment between copies
 and keep it through restarts.
 
@@ -136,15 +136,15 @@ app.use(lurensic({ containment: true, store: redis }));   // Workers KV, Deno KV
 ```
 
 On Cloudflare Workers a KV binding named `LURENSIC_STORE` is used without any code. Each new containment is written to
-the store off the request path, and each copy reads a machine from the store before its first request there. A slow or
-broken store never holds up a request. The details, and what each store costs, are in
+the store off the request path. Each copy reads a machine from the store before its first request there. A slow or
+broken store never holds up a request. The details and what each store costs are in
 [Choose your setup](choose-your-setup.md#the-store).
 
 ## Managing contained machines
 
 ```js
 lurensic.contained();             // the current list, soonest expiry first
-lurensic.release('198.51.100.4'); // end it early, and tell every enforcer
+lurensic.release('198.51.100.4'); // end it early and tell every enforcer
 ```
 
 With Express, keep the value `lurensic()` returns and use its `lurensic` property.

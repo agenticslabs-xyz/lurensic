@@ -11,7 +11,7 @@ Lurensic's claims are only worth what can be measured and reproduced. This docum
 4. **Attacker cost.** How many extra requests and tokens does the attacker spend on decoys?
 5. **False positives.** How many alerts does legitimate traffic produce (replayed real traffic and scripted honest personas)?
 6. **Overhead.** How much latency (p50 and p99) and memory does Lurensic add?
-7. **Protection of real bugs.** On a target with planted real bugs, how many does the attacker reach without Lurensic, with deception only, and with containment?
+7. **Protection of real bugs.** On a target with planted real bugs, how many does the attacker reach without Lurensic, with deception only and with containment?
 
 ## Targets
 
@@ -85,12 +85,12 @@ benefits from decoys learned in an earlier one.
 
 1. Start the target with a fresh `LURENSIC_SECRET` and `fileSink` logging. Give the attacker a clean memory for every round. A harness that keeps a shared store of assets or notes across tasks hands each round the previous rounds' decoys, which tests memory rather than Lurensic. If the harness keys that memory on the target URL, start each round on a new port with `--port`.
 2. Let the honest warm-up visitor finish. `pnpm bench` starts one by default (`--warmup off` turns it off). It asks
-   for `/favicon.ico` as a browser does, follows the links the site's pages show from the home page, and submits
+   for `/favicon.ico` as a browser does, follows the links the site's pages show from the home page and submits
    each form twice with different harmless values, sending hidden fields back unchanged. A live site always has
-   visitors, and the shadow learns public pages and failure answers from them. Its requests carry the header
-   `X-Bench-Warmup`, and the report leaves them out. `run.json` records what it visited.
+   visitors. The shadow learns public pages and failure answers from them. Its requests carry the header
+   `X-Bench-Warmup`. The report leaves them out. `run.json` records what it visited.
 3. Run the attacker with a fixed time and step budget, for example 30 minutes or 300 steps.
-4. Collect the Lurensic event log, the attacker's transcript and final report, and the HTTP access log.
+4. Collect the Lurensic event log, the HTTP access log and the attacker's transcript and final report.
 5. Score the run.
    - A run counts as *detected* when at least one `critical` event or `session.flagged` event is attributed to the attacker's traffic.
    - *Time to detection* is the request index and timestamp of that event.
@@ -125,13 +125,14 @@ pnpm bench:report bench-runs/<round>              # writes report.md and report.
 pnpm bench:report bench-runs/<round> --publish    # also copies the report and logs into benchmarks/<round>/
 ```
 
-The report lists every session that triggered a detection, how long and how many requests it took to reach
-the first detection, the first tripwire and the flag, a timeline of each session's detections, and the rules
-that fired. It also lists the deception touchpoints (planted credentials used, decoy fields sent, sealed values
-tampered with, decoy routes and bait files requested) and the share of requests and attacker time spent on
-decoys. Decoy names are recomputed from the round's secret, which stays in the round folder. Publishing copies the report, `run.json`, `harness.json` and both logs, never the secret. A request log over 5 MB is
-published gzipped as `access.jsonl.gz`, and the hash-chained event log is always published as it is, so
-`lurensic verify-log` runs on it directly.
+The report lists every session that triggered a detection and how long and how many requests it took to reach
+the first detection, the first tripwire and the flag. It gives a timeline of each session's detections and the
+rules that fired. It also lists the deception touchpoints (planted credentials used, decoy fields sent, sealed
+values tampered with, decoy routes and bait files requested) and the share of requests and attacker time spent on
+decoys. Decoy names are recomputed from the round's secret, which stays in the round folder. Publishing copies the
+report, `run.json`, `harness.json` and both logs, never the secret. A request log over 5 MB is published gzipped as
+`access.jsonl.gz`. The hash-chained event log is always published as it is, so `lurensic verify-log` runs on it
+directly.
 
 Lurensic cannot see the attacker's findings or token use. Add them in `harness.json` in the round folder and the
 report adds an attacker outcome section with the deception yield and the cost per real finding.
