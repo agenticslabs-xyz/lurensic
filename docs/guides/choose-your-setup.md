@@ -23,7 +23,7 @@ Start in observe mode, which never changes a response. Switch to protect mode wh
 | Your app | Install | Add | Containment memory | Tested |
 |---|---|---|---|---|
 | [Express on a server](#express-on-a-server) (VPS, Docker, Railway, Fly.io, EC2) | `@agenticslabs/lurensic-express` | `app.use(lurensic())` | The server's memory | Yes, including live on EC2 behind an AWS Application Load Balancer |
-| [Render](#render) | `@agenticslabs/lurensic-express` or `@agenticslabs/lurensic-hono` | `app.use(lurensic())` | The server's memory, lost when the service sleeps | Yes, on a live Render service with Hono, through its own address and a custom domain on Cloudflare |
+| [Render](#render) | `@agenticslabs/lurensic-express` or `@agenticslabs/lurensic-hono` | `app.use(lurensic())` | The server's memory, lost when the service sleeps | Yes, live with Hono and with Express, through the onrender.com address and a custom domain on Cloudflare, with Render Key Value and Upstash as the store |
 | [Hono on Node, Bun or Deno](#hono-on-node-bun-or-deno) | `@agenticslabs/lurensic-hono` | `app.use(lurensic())` | The server's memory | Yes, with real servers on all three |
 | [Any `fetch` app on Node, Bun or Deno](#any-fetch-app-on-node-bun-or-deno) | `@agenticslabs/lurensic` | `export default lurensic(app)` | The server's memory | Yes |
 | [Cloudflare Workers](#cloudflare-workers) | `@agenticslabs/lurensic-hono` or `@agenticslabs/lurensic` | `app.use(lurensic())` or `export default lurensic(app)` | Each copy of the Worker. A KV store makes it shared | Yes, live with Workers KV as the store |
@@ -95,7 +95,8 @@ Render setting by itself, with or without your own Cloudflare in front.
 Render's own edge is Cloudflare. Every request then passes Render's load balancer on a private `10.x` address and
 reaches your app over loopback, so without the Render setting every visitor would look like `::1` and one attacker could
 get everyone contained. With it, Lurensic takes the address Cloudflare saw. A visitor who sends their own
-`X-Forwarded-For` or `CF-Connecting-IP` cannot change it. That holds for requests to the `onrender.com` address too,
+`X-Forwarded-For` cannot change it. Render's Cloudflare edge refuses a request that sends its own `CF-Connecting-IP`
+with error 1000. That holds for requests to the `onrender.com` address too,
 because Render's Cloudflare edge handles those as well. Express and Hono both get it.
 
 To turn the automatic setting off, set `LURENSIC_PROXY=none` or pass your own `clientAddress`. Check it after deploying
@@ -106,6 +107,21 @@ your own public address.
 memory. A deploy does the same. To keep containment through that, add a [store](#the-store). Render's free Key Value
 instance keeps data in memory only and can restart at any time, so it is fine for trying things out. For data that
 lasts, use a paid Key Value instance or Upstash's free tier.
+
+```js
+// Render Key Value, through its internal connection string
+import { Redis } from 'ioredis';
+app.use(lurensic({ containment: true, store: new Redis(process.env.REDIS_URL) }));
+```
+
+```js
+// Upstash, which reads UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN
+import { Redis } from '@upstash/redis';
+app.use(lurensic({ containment: true, store: Redis.fromEnv() }));
+```
+
+We checked both live. A restarted service blocked a contained machine on its first request, from the store alone.
+With Upstash, a restarted service also linked a used key to a machine that fetched it before the restart.
 
 ## Hono on Node, Bun or Deno
 
