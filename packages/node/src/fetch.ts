@@ -10,7 +10,7 @@
  * request goes to the app untouched.
  */
 import { Lurensic } from './lurensic.js';
-import { processEnv, unref, type Env } from './platform.js';
+import { processEnv, type Env } from './platform.js';
 import type { HttpRequest, LurensicOptions, ResponseFacts, Verdict } from './types.js';
 
 export interface FetchAdapterOptions extends LurensicOptions {
@@ -498,9 +498,12 @@ export class FetchGuard {
       // A delivery that hit the limit is still running. Waiting for it again
       // would hold every later response on this copy, events or not.
       if (this.stalled) return;
+      // The timer keeps the process alive on purpose. A delivery that hangs
+      // without open sockets leaves nothing else running, and Node would exit
+      // before the limit. It is cleared as soon as the race settles.
       let timer: ReturnType<typeof setTimeout> | undefined;
       const flushed = k.flush();
-      const done = await Promise.race([flushed.then(() => true), new Promise<false>((r) => (timer = unref(setTimeout(() => r(false), FREEZE_FLUSH_MS))))]);
+      const done = await Promise.race([flushed.then(() => true), new Promise<false>((r) => (timer = setTimeout(() => r(false), FREEZE_FLUSH_MS)))]);
       clearTimeout(timer);
       if (!done) {
         const clear = (): void => {
