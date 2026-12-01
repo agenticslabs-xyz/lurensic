@@ -113,3 +113,36 @@ test('the doctor reports the decoy description, a real spec in its place, or tha
     }
   }
 });
+
+test('the doctor reports host bait, and warns when the app does not use it', async () => {
+  const bait = { env: ['DATABASE_URL', 'SHOP_API_KEY'] };
+  const run = async (appBait, doctorEnv) => {
+    const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: appBait ? { bait: appBait } : {}, destinations: [], logger: { warn() {} } });
+    const app = express();
+    app.use(mw);
+    app.get('/', (_req, res) => res.send('ok'));
+    const { url, close } = await serve(app);
+    try {
+      return byId(await runDoctor({ url, cwd: dir, env: { LURENSIC_SECRET: SECRET, ...doctorEnv } }));
+    } finally {
+      await close();
+      await mw.lurensic.close();
+    }
+  };
+  const none = await run(null, {});
+  assert.equal(none.bait.status, 'info');
+  assert.match(none.bait.fix, /bait init/);
+  assert.equal(none.bait_served, undefined);
+
+  const used = await run(bait, { LURENSIC_BAIT: JSON.stringify(bait) });
+  assert.equal(used.bait.status, 'pass', used.bait.message);
+  assert.equal(used.protect.status, 'pass', used.protect.message);
+  assert.equal(used.bait_served, undefined, 'the app serves the names it was given');
+
+  const ignored = await run(null, { LURENSIC_BAIT: JSON.stringify(bait) });
+  assert.equal(ignored.bait_served?.status, 'warn');
+  assert.match(ignored.bait_served.fix, /decoys\.bait/);
+
+  const broken = await run(null, { LURENSIC_BAIT: '{"env":["A=1"]}' });
+  assert.equal(broken.bait.status, 'warn');
+});

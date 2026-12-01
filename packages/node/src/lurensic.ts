@@ -12,6 +12,7 @@ import { describeClientAddress, resolveClientAddress, type ClientAddressSetting 
 import { BUILD_ID, PACKAGE_VERSION } from './build-info.js';
 import { processEnv, hasProcess, randomHex, runsManyCopies, type Env } from './platform.js';
 import { consoleDestination, detectDestination, Pipeline } from './destinations.js';
+import { baitProblem } from './bait-rules.js';
 import { fetchIndex, parseFetch, parseStored, storeDriver, storeEnforcer, storeKey, withTimeout, type FetchRecord, type StoreDriver } from './store.js';
 
 /** How long a machine's store lookup is remembered before it is checked again. */
@@ -44,6 +45,7 @@ const FETCH_CACHE_MS = 5_000;
 const FETCH_WRITES_PER_MINUTE = 30;
 const FETCH_WRITES_PER_DAY = 500;
 import type {
+  Bait,
   CanaryOptions,
   CanaryPromptOptions,
   ContainedMachine,
@@ -158,10 +160,17 @@ function envDecoys(env: Env): NonNullable<LurensicOptions['decoys']> {
   if (all || names.includes('forms')) out.forms = true;
   if (all || names.includes('spec')) out.spec = true;
   if (env.LURENSIC_COMMENT) out.comment = env.LURENSIC_COMMENT;
+  if (env.LURENSIC_BAIT) {
+    try {
+      out.bait = JSON.parse(env.LURENSIC_BAIT);
+    } catch {
+      // Kept as text, so the check below reports it.
+      out.bait = env.LURENSIC_BAIT as unknown as Bait;
+    }
+  }
   return out;
 }
 
-/** The same rules the engine applies to `decoys.comment`. */
 /** The comment's form, checked in the same order as the core's `validate`. */
 function commentShapeOk(c: string): boolean {
   return (
@@ -174,6 +183,7 @@ function commentShapeOk(c: string): boolean {
   );
 }
 
+/** The same rules the engine applies to `decoys.comment`. */
 function validComment(c: unknown): boolean {
   return typeof c === 'string' && commentShapeOk(c) && addressesAi(c) === undefined;
 }
@@ -226,6 +236,10 @@ function buildCoreConfig(o: LurensicOptions, secret: string, mode: Mode, previou
   if (d.routes !== undefined) cfg.decoy_routes = d.routes;
   if (d.spec !== undefined) cfg.spec_decoy = d.spec;
   if (d.comment) cfg.bait_comment = d.comment;
+  if (d.bait) {
+    cfg.bait_env = d.bait.env ?? [];
+    if (d.bait.key) cfg.bait_env_key = d.bait.key;
+  }
   if (o.site) cfg.site = o.site;
   if (d.reservedPaths) cfg.reserved_paths = d.reservedPaths;
   if (d.reservedNames) cfg.reserved_names = d.reservedNames;
@@ -356,6 +370,12 @@ export class Lurensic {
               'Write it the way a developer leaves a note for a colleague, for example "{route} still takes {name} from {file}". A built-in wording is used instead.',
       );
       options = { ...options, decoys: { ...options.decoys, comment: undefined } };
+    }
+    // A bad bait list only loses the host's names, never the protection.
+    const baitIssue = options.decoys?.bait === undefined ? null : baitProblem(options.decoys.bait);
+    if (baitIssue) {
+      this.warn(`[lurensic] ${baitIssue} The built-in names are used instead.`);
+      options = { ...options, decoys: { ...options.decoys, bait: undefined } };
     }
     if (options.store !== undefined && options.store !== null) {
       try {

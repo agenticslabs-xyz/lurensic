@@ -176,6 +176,18 @@ refused. Never address an AI or tell the reader to run something. Lurensic refus
 `ignore previous` or `curl`, because attacking agents read them as a prompt injection and then distrust the whole site.
 Do not copy an example from Lurensic's docs, because wording that appears there can be matched.
 
+Give the fake `.env` the app's own variable names. Run `npx @agenticslabs/lurensic bait init` in the project root. It
+reads `.env.example`, or `.env` when there is no example, and writes only the names to `lurensic.bait.json`. It never
+reads a value. Import that file and pass it as `decoys.bait`. On a host where the app reads no files, set
+`LURENSIC_BAIT` to the file's contents instead. Then run `npx @agenticslabs/lurensic bait preview` and show the owner
+the fake `.env` it prints, with the names it left out. Commit `lurensic.bait.json`, because it holds no secrets.
+
+```js
+import bait from './lurensic.bait.json' with { type: 'json' };
+
+app.use(lurensic({ decoys: { bait } }));
+```
+
 ```js
 decoys: { comment: 'TODO drop before launch, {route} still answers to {name} from {file}' },
 ```

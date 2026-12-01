@@ -405,13 +405,17 @@ impl Planted {
     /// The file a honeytoken of this kind was planted in. The decoy
     /// description's key is not here. API tools and crawlers fetch
     /// description paths, so its use acts on the sender alone.
-    fn holding(kind: &str) -> Option<Planted> {
+    /// AWS keys go in `.aws/credentials`, or in a host-written `.env`, whose
+    /// keys carry their own tag.
+    fn holding(kind: &str, tag: crate::tokens::Tag) -> Option<Planted> {
         match kind {
             "env_internal_api_key"
             | "env_api_key"
             | "env_database_password"
-            | "env_smtp_password" => Some(Planted::Env),
+            | "env_smtp_password"
+            | "env_secret" => Some(Planted::Env),
             "git_deploy_password" => Some(Planted::GitConfig),
+            "aws_access_key" if tag == respond::ENV_AWS_TAG => Some(Planted::Env),
             "aws_access_key" => Some(Planted::AwsCredentials),
             _ => None,
         }
@@ -535,6 +539,7 @@ impl Engine {
         let deployment = hex(&keys.mac("deployment", &[])[..6]);
         let mut decoys = decoys::derive(&keys, &cfg.reserved_paths, &cfg.reserved_names);
         decoys.custom_comment = cfg.bait_comment.clone();
+        decoys.env = respond::HostEnv::resolve(&keys, &cfg.bait_env, &cfg.bait_env_key);
         let previous = cfg.usable_previous_secret().map(|p| {
             let keys = Keys::new(p);
             let decoys = decoys::derive(&keys, &cfg.reserved_paths, &cfg.reserved_names);
@@ -932,7 +937,7 @@ impl Engine {
         let planted = tokens
             .iter()
             .filter(|(f, _, _)| f.agent.is_none())
-            .filter_map(|(f, _, _)| Planted::holding(f.kind))
+            .filter_map(|(f, _, _)| Planted::holding(f.kind, f.tag))
             .chain(self.forged_in(req, &params).map(|_| Planted::Env));
         for file in planted {
             if !files.contains(&file.path()) {
@@ -1217,7 +1222,7 @@ impl Engine {
             // a used key names its file, and every machine that fetched that
             // file first hand is tied to it. No real visitor fetches `.env`,
             // `.git/config` or `.aws/credentials` from a website.
-            if let Some(file) = Planted::holding(f.kind) {
+            if let Some(file) = Planted::holding(f.kind, f.tag) {
                 let fetches = self.fetchers(file, &source, now);
                 evidence.insert("planted_in".into(), file.path().into());
                 evidence.insert("fetched_by".into(), self.fetched_by(&fetches));
@@ -1581,7 +1586,13 @@ impl Engine {
             // another site made a browser send is never held against it.
             let file = normalize::file_path(&req.path);
             handed = Planted::at(&file).filter(|_| method == "GET" && req.first_hand());
-            respond::bait_file(&self.keys, &file, SHARED, self.site_host(req))
+            respond::bait_file(
+                &self.keys,
+                &file,
+                SHARED,
+                self.site_host(req),
+                self.decoys.env.as_ref(),
+            )
         } else {
             None
         };

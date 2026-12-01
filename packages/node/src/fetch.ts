@@ -69,7 +69,7 @@ type Next = (request: Request) => Promise<Response>;
 const MAX_DECORATE = 1024 * 1024;
 /** The largest body kept for the shadow, as in the Express adapter. */
 const MAX_CAPTURE = 64 * 1024;
-const ENV_KEYS = ['LURENSIC_SECRET', 'LURENSIC_MODE', 'LURENSIC_DECOYS', 'LURENSIC_SITE', 'LURENSIC_CONTAINMENT', 'LURENSIC_PROXY', 'LURENSIC_DISABLED', 'NODE_ENV', 'RENDER'] as const;
+const ENV_KEYS = ['LURENSIC_SECRET', 'LURENSIC_SECRET_PREVIOUS', 'LURENSIC_MODE', 'LURENSIC_COMMENT', 'LURENSIC_BAIT', 'LURENSIC_DECOYS', 'LURENSIC_SITE', 'LURENSIC_CONTAINMENT', 'LURENSIC_PROXY', 'LURENSIC_DISABLED', 'NODE_ENV', 'RENDER'] as const;
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 const contexts = new WeakMap<Request, LurensicContext>();
@@ -172,6 +172,8 @@ function bindingsEnv(platform: unknown): Env {
   for (const key of ENV_KEYS) {
     const v = (platform as Record<string, unknown>)[key];
     if (typeof v === 'string') out[key] = v;
+    // Wrangler can bind a var as a JSON object, which suits LURENSIC_BAIT.
+    else if (key === 'LURENSIC_BAIT' && v && typeof v === 'object') out[key] = JSON.stringify(v);
   }
   return out;
 }

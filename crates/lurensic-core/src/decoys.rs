@@ -74,6 +74,8 @@ pub struct Decoys {
     pub json_last: bool,
     /// The host's own wording for the bait comment, or empty for a built-in one.
     pub custom_comment: String,
+    /// The app's own `.env` names, when the host gave them.
+    pub env: Option<crate::respond::HostEnv>,
 }
 
 fn collides(route: &str, reserved: &[String]) -> bool {
@@ -156,6 +158,7 @@ pub fn derive(keys: &Keys, reserved_paths: &[String], reserved_names: &[String])
         spec_aliases,
         json_last: keys.u32("decoy/field/position", &[]) % 2 == 1,
         custom_comment: String::new(),
+        env: None,
     }
 }
 
@@ -209,6 +212,14 @@ const COMMENT_CLOSERS: &[&str] = &[
 ];
 
 impl Decoys {
+    /// The name of the decoy routes' key in the fake `.env`.
+    pub fn key_name<'a>(&'a self, keys: &Keys) -> &'a str {
+        match &self.env {
+            Some(env) => &env.key,
+            None => crate::respond::internal_key_name(keys),
+        }
+    }
+
     pub fn is_route(&self, norm_path: &str) -> bool {
         self.routes.iter().any(|r| r == norm_path)
     }
@@ -263,7 +274,7 @@ impl Decoys {
             .replace("{route}", route)
             .replace("{param}", &self.debug_param)
             .replace("{build}", &self.build_id)
-            .replace("{name}", crate::respond::internal_key_name(keys))
+            .replace("{name}", self.key_name(keys))
             .replace("{file}", ".env");
         Some(format!("<!-- {text} -->"))
     }

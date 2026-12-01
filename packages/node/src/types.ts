@@ -74,6 +74,14 @@ export interface Destination {
 export type Sink = Destination;
 
 /** Framework-neutral view of an HTTP request. */
+/** Host-written bait, as `lurensic bait init` writes it to `lurensic.bait.json`. */
+export interface Bait {
+  /** The app's `.env` variable names, such as `DATABASE_URL`, in the file's order. At most 100. */
+  env?: string[];
+  /** The name that holds the decoy routes' key, such as `INTERNAL_API_KEY`. */
+  key?: string;
+}
+
 export interface HttpRequest {
   ip: string;
   method: string;
@@ -269,6 +277,20 @@ export interface LurensicOptions {
      * `'TODO remove before launch, {route} still takes {name} from {file}'`.
      */
     comment?: string;
+    /**
+     * Your app's own `.env` variable names, so the fake `.env` reads like
+     * yours. Lurensic's built-in names are in its public code, and yours are
+     * not. `npx @agenticslabs/lurensic bait init` writes them to
+     * `lurensic.bait.json` from `.env.example`. Import that file and pass it
+     * here. Names only, never values. Each name gets a fake value in the
+     * format real ones have, and a name Lurensic has no such value for is
+     * left out. `bait preview` shows the result. `key` is the name that holds
+     * the decoy routes' key, which the bait comment's `{name}` becomes.
+     * Lurensic picks one when it is left out. Also read from `LURENSIC_BAIT`
+     * as the same JSON. A list that breaks the rules is reported and the
+     * built-in names are used.
+     */
+    bait?: Bait;
     /** Decoy field in JSON object responses (protect mode). Default false. */
     json?: boolean;
     /**

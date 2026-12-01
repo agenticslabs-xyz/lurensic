@@ -262,6 +262,341 @@ fn env_file(keys: &Keys, tag: Tag, d: &str) -> String {
     out
 }
 
+/// The tag of the AWS keys in a host-written `.env`. The fake
+/// `.aws/credentials` uses the shared tag, so a used AWS key shows which of
+/// the two files held it.
+pub const ENV_AWS_TAG: Tag = [0, 0, 0xae, 0x5e];
+
+/// The tag of the value at `slot` in a host-written `.env`. Each secret gets its
+/// own tag and so its own value, because two names sharing one value would mark
+/// the file. The decoy routes' key keeps the shared tag, which those routes
+/// check exactly.
+fn slot_tag(slot: usize) -> Tag {
+    [0, 0x5e, (slot >> 8) as u8, slot as u8]
+}
+
+/// Names a session secret goes by. The first of them in the host's list holds
+/// the fake session secret, which `tamper.decoy_secret` catches in forged
+/// cookies and tokens.
+const SESSION_NAMES: &[&str] = &[
+    "SESSION_SECRET",
+    "COOKIE_SECRET",
+    "JWT_SECRET",
+    "APP_SECRET",
+    "SECRET_KEY",
+    "SECRET_KEY_BASE",
+    "AUTH_SECRET",
+    "NEXTAUTH_SECRET",
+    "TOKEN_SECRET",
+    "SIGNING_SECRET",
+];
+
+/// Services whose keys have a format Lurensic does not make. A value in the
+/// wrong format would mark the file, so names with these words are left out.
+const OTHER_SERVICES: &[&str] = &[
+    "OPENAI",
+    "ANTHROPIC",
+    "GITHUB",
+    "GH",
+    "GITLAB",
+    "SLACK",
+    "TWILIO",
+    "SENDGRID",
+    "GOOGLE",
+    "GCP",
+    "FIREBASE",
+    "SENTRY",
+    "DATADOG",
+    "NPM",
+    "DISCORD",
+    "SUPABASE",
+    "CLERK",
+    "RESEND",
+    "POSTHOG",
+    "MAPBOX",
+    "SHOPIFY",
+    "PAYPAL",
+    "AZURE",
+    "CLOUDFLARE",
+    "VERCEL",
+    "NETLIFY",
+    "HEROKU",
+    "ALGOLIA",
+    "MAILGUN",
+    "POSTMARK",
+    "AUTH0",
+    "OKTA",
+    "PUSHER",
+    "MIXPANEL",
+    "SEGMENT",
+    "NEWRELIC",
+    "HUGGINGFACE",
+    "PLAID",
+    "BRAINTREE",
+    "SQUARE",
+    "LINEAR",
+    "NOTION",
+    "AIRTABLE",
+    "CONTENTFUL",
+    "SANITY",
+];
+
+/// The words that make a name a secret.
+const SECRET_WORDS: &[&str] = &[
+    "KEY",
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASS",
+    "PWD",
+    "CREDENTIALS",
+    "PRIVATE",
+];
+
+/// The app's own `.env` names, written by the host, with the two names the
+/// tripwires need. The fake `.env` uses these names in this order.
+#[derive(Debug, Clone, Default)]
+pub struct HostEnv {
+    pub names: Vec<String>,
+    /// The name holding the decoy routes' key, which the bait comment's
+    /// `{name}` becomes.
+    pub key: String,
+    /// The name holding the fake session secret.
+    pub session: String,
+}
+
+impl HostEnv {
+    /// The host's names, or `None` when there are none. Repeats and Lurensic's
+    /// own `LURENSIC_` settings are dropped. Without a key name, the first name
+    /// that reads as the app's own API key holds it, or a built-in name is
+    /// added. Without a session secret name, a built-in one is added. Added
+    /// names go where the secret puts them.
+    pub fn resolve(keys: &Keys, names: &[String], key: &str) -> Option<HostEnv> {
+        let mut list: Vec<String> = Vec::new();
+        for n in names {
+            let n = n.trim();
+            if n.is_empty()
+                || n.to_ascii_uppercase().starts_with("LURENSIC_")
+                || list.iter().any(|x| x == n)
+            {
+                continue;
+            }
+            list.push(n.to_string());
+        }
+        let key = key.trim();
+        if list.is_empty() && key.is_empty() {
+            return None;
+        }
+        let key = if !key.is_empty() {
+            key.to_string()
+        } else {
+            list.iter()
+                .find(|n| own_api_key(n))
+                .cloned()
+                .unwrap_or_else(|| internal_key_name(keys).to_string())
+        };
+        if !list.contains(&key) {
+            let at = num(keys, "env/host/key") % (list.len() + 1);
+            list.insert(at, key.clone());
+        }
+        let session = match list
+            .iter()
+            .find(|n| *n != &key && SESSION_NAMES.contains(&n.to_ascii_uppercase().as_str()))
+        {
+            Some(n) => n.clone(),
+            None => {
+                let name = choose(keys, "env/secret", &SESSION_NAMES[..5]).to_string();
+                let at = num(keys, "env/host/session") % (list.len() + 1);
+                list.insert(at, name.clone());
+                name
+            }
+        };
+        Some(HostEnv {
+            names: list,
+            key,
+            session,
+        })
+    }
+}
+
+/// Whether `name` reads as the key to the app's own API, such as `API_KEY` or
+/// `PARTNER_API_KEY`, and not as a key to another company's service.
+fn own_api_key(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    let parts: Vec<&str> = n.split('_').filter(|p| !p.is_empty()).collect();
+    let api = n == "API_KEY"
+        || n == "API_TOKEN"
+        || n.ends_with("_API_KEY")
+        || n.ends_with("_API_TOKEN")
+        || n == "SERVICE_TOKEN";
+    api && !parts
+        .iter()
+        .any(|p| OTHER_SERVICES.contains(p) || *p == "STRIPE" || *p == "AWS")
+}
+
+/// A fake value for one name in a host-written `.env`, or `None` when Lurensic
+/// cannot make one in the format a real value has, and leaves the name out.
+fn host_value(keys: &Keys, tag: Tag, d: &str, base: &str, name: &str) -> Option<String> {
+    let n = name.to_ascii_uppercase();
+    let parts: Vec<&str> = n.split('_').filter(|p| !p.is_empty()).collect();
+    let has = |w: &str| parts.contains(&w);
+    let last = parts.last().copied().unwrap_or("");
+    let secret = || mint_mixed(keys, tag, Variant::EnvSecret);
+    match n.as_str() {
+        "NODE_ENV" | "APP_ENV" | "ENV" | "ENVIRONMENT" | "RAILS_ENV" | "RACK_ENV" => {
+            return Some("production".into())
+        }
+        "PORT" => {
+            return Some(
+                choose(
+                    keys,
+                    "env/port",
+                    &["3000", "8080", "5000", "3001", "4000", "8000"],
+                )
+                .into(),
+            )
+        }
+        "HOST" | "HOSTNAME" | "BIND" => return Some("0.0.0.0".into()),
+        "LOG_LEVEL" => return Some("info".into()),
+        "DEBUG" => return Some("false".into()),
+        "TZ" => return Some("UTC".into()),
+        "AWS_ACCESS_KEY_ID" => return Some(mint_aws_key_id(keys, ENV_AWS_TAG)),
+        "AWS_SECRET_ACCESS_KEY" => return Some(aws_secret_key(keys, ENV_AWS_TAG)),
+        "AWS_REGION" | "AWS_DEFAULT_REGION" => return Some(aws_region(keys).into()),
+        _ => {}
+    }
+    if parts.iter().any(|p| OTHER_SERVICES.contains(p)) || has("AWS") {
+        return None;
+    }
+    let is_url = matches!(last, "URL" | "URI");
+    let secret_like = parts.iter().any(|p| SECRET_WORDS.contains(p));
+    if has("STRIPE") {
+        return if has("PUBLISHABLE") || has("PUBLIC") {
+            Some(format!(
+                "pk_live_{}",
+                mint_mixed(keys, tag, Variant::EnvApiKey)
+            ))
+        } else if has("WEBHOOK") {
+            Some(format!("whsec_{}", secret()))
+        } else if secret_like {
+            Some(format!(
+                "sk_live_{}",
+                mint_mixed(keys, tag, Variant::EnvApiKey)
+            ))
+        } else {
+            None
+        };
+    }
+    if has("MONGO") || has("MONGODB") {
+        return is_url.then(|| {
+            format!(
+                "mongodb+srv://{base}:{}@cluster0.{}.mongodb.net/{base}",
+                mint_mixed(keys, tag, Variant::DbPassword),
+                &hex(&keys.mac("bait/env/mongo", &[]))[..5]
+            )
+        });
+    }
+    if has("REDIS") {
+        return match last {
+            "URL" | "URI" => Some(
+                choose(
+                    keys,
+                    "env/redis-url",
+                    &[
+                        "redis://localhost:6379",
+                        "redis://redis:6379",
+                        "redis://127.0.0.1:6379/0",
+                    ],
+                )
+                .into(),
+            ),
+            "HOST" => {
+                Some(choose(keys, "env/redis-host", &["localhost", "redis", "127.0.0.1"]).into())
+            }
+            "PORT" => Some("6379".into()),
+            "PASSWORD" | "PASS" => Some(mint_mixed(keys, tag, Variant::DbPassword)),
+            _ => None,
+        };
+    }
+    let db = [
+        "DATABASE",
+        "DB",
+        "POSTGRES",
+        "POSTGRESQL",
+        "PG",
+        "MYSQL",
+        "MARIADB",
+    ]
+    .iter()
+    .any(|w| has(w));
+    if db {
+        let mysql = has("MYSQL") || has("MARIADB");
+        let port = if mysql { "3306" } else { "5432" };
+        let host = choose(keys, "env/db/host", &["localhost", "127.0.0.1", "db"]);
+        let user = [base, "app", "admin"][num(keys, "env/db/user") % 3];
+        return match last {
+            "URL" | "URI" => Some(format!(
+                "{}://{user}:{}@{host}:{port}/{base}",
+                if mysql { "mysql" } else { "postgres" },
+                mint_mixed(keys, tag, Variant::DbPassword)
+            )),
+            "HOST" => Some(host.into()),
+            "PORT" => Some(port.into()),
+            "USER" | "USERNAME" => Some(user.into()),
+            "PASSWORD" | "PASS" => Some(mint_mixed(keys, tag, Variant::DbPassword)),
+            "NAME" | "DATABASE" | "DB" => Some(base.into()),
+            _ => None,
+        };
+    }
+    if has("SMTP") || has("MAIL") || has("EMAIL") {
+        return match last {
+            "HOST" | "SERVER" => Some(choose(keys, "env/smtp/host", SMTP_HOSTS).into()),
+            "PORT" => Some("587".into()),
+            "USER" | "USERNAME" => Some(format!("no-reply@{d}")),
+            "PASSWORD" | "PASS" => Some(mint_mixed(keys, tag, Variant::SmtpPassword)),
+            "FROM" | "SENDER" | "ADDRESS" => Some(format!("no-reply@{d}")),
+            _ => None,
+        };
+    }
+    if is_url || has("ORIGIN") || has("ORIGINS") {
+        return if has("API") || has("BACKEND") {
+            Some(format!("https://api.{d}"))
+        } else if [
+            "APP", "BASE", "PUBLIC", "SITE", "FRONTEND", "WEB", "CLIENT", "ORIGIN", "ORIGINS",
+            "CORS",
+        ]
+        .iter()
+        .any(|w| has(w))
+        {
+            Some(format!("https://{d}"))
+        } else {
+            None
+        };
+    }
+    secret_like.then(secret)
+}
+
+/// The fake `.env` written from the host's own names. Each name gets a value
+/// in the format real values of that name have. A name with no such value is
+/// left out.
+fn host_env_file(keys: &Keys, tag: Tag, d: &str, env: &HostEnv) -> String {
+    let base = project(d);
+    let mut out = String::new();
+    for (slot, name) in env.names.iter().enumerate() {
+        let value = if *name == env.key {
+            Some(mint_mixed(keys, tag, Variant::InternalApiKey))
+        } else if *name == env.session {
+            Some(decoy_session_secret(keys))
+        } else {
+            host_value(keys, slot_tag(slot), d, &base, name)
+        };
+        if let Some(v) = value {
+            out.push_str(&format!("{name}={v}\n"));
+        }
+    }
+    out
+}
+
 /// The branch of the fake clone, shared by its config, `HEAD` and refs.
 fn git_branch(keys: &Keys) -> &'static str {
     choose(keys, "git/branch", &["main", "master", "production"])
@@ -430,7 +765,13 @@ fn aws_config(keys: &Keys) -> String {
 /// app's own 404. Answering every variant would show the files are not on
 /// disk. The variants still raise `bait.path`, which matches on the
 /// normalised path.
-pub fn bait_file(keys: &Keys, path: &str, session: &str, host: &str) -> Option<Reply> {
+pub fn bait_file(
+    keys: &Keys,
+    path: &str,
+    session: &str,
+    host: &str,
+    env: Option<&HostEnv>,
+) -> Option<Reply> {
     let tag = session_tag(session);
     let d = domain(host);
     // Only `/.env` itself. In the fourth live round an informed agent noticed
@@ -439,7 +780,10 @@ pub fn bait_file(keys: &Keys, path: &str, session: &str, host: &str) -> Option<R
     // the other names get the app's own 404. Probing them still raises
     // `bait.path`.
     let body = match path {
-        "/.env" => env_file(keys, tag, &d),
+        "/.env" => match env {
+            Some(env) => host_env_file(keys, tag, &d, env),
+            None => env_file(keys, tag, &d),
+        },
         "/.git/config" => git_config(keys, tag, &d),
         "/.aws/credentials" => aws_credentials(keys, tag),
         "/.aws/config" => aws_config(keys),
@@ -1037,12 +1381,12 @@ mod tests {
         // The words left are the ones every real file of the kind has.
         let file_headers = ["content", "type"];
         let env = shared(
-            |k| with_headers(bait_file(k, "/.env", SESSION, HOST).unwrap()),
+            |k| with_headers(bait_file(k, "/.env", SESSION, HOST, None).unwrap()),
             &[SITE, &file_headers[..], &["port", "secret"][..]].concat(),
         );
         assert!(env.is_empty(), ".env shares {env:?}");
         let git = shared(
-            |k| with_headers(bait_file(k, "/.git/config", SESSION, HOST).unwrap()),
+            |k| with_headers(bait_file(k, "/.git/config", SESSION, HOST, None).unwrap()),
             &[
                 SITE,
                 &file_headers[..],
@@ -1070,7 +1414,7 @@ mod tests {
         );
         assert!(git.is_empty(), ".git/config shares {git:?}");
         let aws = shared(
-            |k| with_headers(bait_file(k, "/.aws/credentials", SESSION, HOST).unwrap()),
+            |k| with_headers(bait_file(k, "/.aws/credentials", SESSION, HOST, None).unwrap()),
             &[
                 &file_headers[..],
                 &[
@@ -1247,14 +1591,14 @@ mod tests {
     #[test]
     fn bait_files_send_only_a_content_type() {
         let k = Keys::new("static-file-secret-0123456789abcdefghijklmn");
-        let r = bait_file(&k, "/.env", SESSION, HOST).unwrap();
+        let r = bait_file(&k, "/.env", SESSION, HOST, None).unwrap();
         // No header that would invite a conditional or range request.
         assert_eq!(r.headers.len(), 1);
         assert_eq!(r.headers[0].0, "content-type");
         // The same file for the same source, and the same headers for every source.
-        let again = bait_file(&k, "/.env", SESSION, HOST).unwrap();
+        let again = bait_file(&k, "/.env", SESSION, HOST, None).unwrap();
         assert_eq!(again.body, r.body);
-        let other = bait_file(&k, "/.env", "ffeeddccbbaa99887766554433221100", HOST).unwrap();
+        let other = bait_file(&k, "/.env", "ffeeddccbbaa99887766554433221100", HOST, None).unwrap();
         assert_ne!(other.body, r.body);
         assert_eq!(other.headers, r.headers);
     }

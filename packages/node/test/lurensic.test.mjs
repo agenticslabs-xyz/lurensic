@@ -492,3 +492,34 @@ test('code written for 0.3, with sinks and the old function names, keeps working
   assert.ok(mem.events.some((e) => e.rule === 'system.started'), 'events reach a destination passed as sinks');
   assert.equal(k.stats().sinkErrors, k.stats().destinationErrors);
 });
+
+test('host bait makes the fake .env use the app own names, from options or LURENSIC_BAIT', () => {
+  const env = (k) => {
+    const v = k.inspect(request({ path: '/.env' }));
+    assert.equal(v.action.type, 'respond');
+    return v.action.body;
+  };
+  const fromOptions = new Lurensic({ secret: SECRET, mode: 'protect', decoys: { bait: { env: ['DATABASE_URL', 'SHOP_API_KEY', 'LURENSIC_SECRET'] } }, destinations: [], logger: quiet });
+  const a = env(fromOptions);
+  assert.match(a, /^DATABASE_URL=postgres/m);
+  assert.match(a, /^SHOP_API_KEY=/m);
+  assert.doesNotMatch(a, /LURENSIC/);
+  const fromEnv = new Lurensic({ secret: SECRET, mode: 'protect', env: { LURENSIC_BAIT: JSON.stringify({ env: ['DATABASE_URL'], key: 'OPS_KEY' }) }, destinations: [], logger: quiet });
+  assert.match(env(fromEnv), /^OPS_KEY=/m);
+
+  // A list that breaks the rules is reported, and the built-in names keep the bait in place.
+  for (const [bait, why] of [
+    [{ env: ['DATABASE_URL=postgres://real:pw@db/app'] }, /letters, digits and underscores/],
+    [{ env: ['PORT'], key: 'LURENSIC_SECRET' }, /not a LURENSIC_ setting/],
+    [{ names: ['PORT'] }, /fields Lurensic does not know: names/],
+    ['not json', /must be an object/],
+  ]) {
+    const warnings = [];
+    const opts = typeof bait === 'string' ? { env: { LURENSIC_BAIT: bait } } : { decoys: { bait } };
+    const k = new Lurensic({ secret: SECRET, mode: 'protect', ...opts, destinations: [], logger: { warn: (m) => warnings.push(m) } });
+    assert.match(warnings.join('\n'), why);
+    assert.match(warnings.join('\n'), /built-in names are used instead/);
+    assert.ok(k.isEnabled);
+    assert.match(env(k), /=/);
+  }
+});

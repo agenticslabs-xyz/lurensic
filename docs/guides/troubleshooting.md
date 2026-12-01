@@ -20,6 +20,9 @@ mode, which is expected.
 | `kill_switch` | WARN | `LURENSIC_DISABLED` is set, so Lurensic does nothing. |
 | `engine` | FAIL | The engine did not load. Reinstall `@agenticslabs/lurensic` and use Node 20 or newer. |
 | `reachable` | FAIL | The app did not answer at `--url`. |
+| `bait` | INFO | No host bait was found in `LURENSIC_BAIT` or `lurensic.bait.json`, so the fake `.env` uses names from Lurensic's public lists. Run `npx @agenticslabs/lurensic bait init` and pass the file as `decoys.bait`. |
+| `bait` | WARN | The bait cannot be used. The message names the rule it breaks. Write it again with `bait init --force`. |
+| `bait_served` | WARN | The doctor found host bait, but the app at `--url` serves the built-in names. Pass the file to Lurensic as `decoys.bait`, or set `LURENSIC_BAIT` on the app. |
 | `protect` | PASS | Lurensic answered the `/.env` probe with a fake file, so it is mounted and in protect mode. The doctor recognises the file by its planted key, which only your secret can check. |
 | `protect` | INFO | Lurensic did not answer the probe. Expected in observe mode. In protect mode, Lurensic is mounted after your routes or static files, or bait files are off. |
 | `protect` | WARN | The app answers `/.env`, but the doctor has no valid `LURENSIC_SECRET`, so it cannot tell Lurensic's fake file from a real one. Run the doctor with the same secret as the app. |

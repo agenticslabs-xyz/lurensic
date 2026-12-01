@@ -10,4 +10,5 @@ setEngine(() => fromBase64(ENGINE_BASE64));
 
 export * from './universal.js';
 export { blocklistFile, fileDestination, fileSink } from './files.js';
+export { BAIT_FILE, ENV_SOURCES, formatPreview, initBait, previewBait, readBait, type BaitInit, type BaitPreview } from './bait.js';
 export { formatChecks, runDoctor, type Check, type CheckStatus, type DoctorOptions } from './doctor.js';

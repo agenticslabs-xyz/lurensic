@@ -131,6 +131,7 @@ description) are turned on with one more variable. The doctor checks whether the
 LURENSIC_MODE=protect
 LURENSIC_DECOYS=json,forms,spec      # or all
 LURENSIC_COMMENT="<your own bait comment with {file} or {name}>"   # optional, see decoys.comment
+LURENSIC_BAIT='<the contents of lurensic.bait.json>'           # optional, see decoys.bait
 ```
 
 Or in code, with the optional JSON and form decoys.
@@ -255,7 +256,7 @@ for each framework and ends with `lurensic doctor --json`, so the agent can chec
 - **Observe mode by default.** Lurensic only detects. A test proves every response stays **byte-identical** to your app without Lurensic.
 - **Fails open.** A bad config, a missing secret, an internal error or an exception in your `onDetect` or `subject` function lets requests through untouched.
 - **Off the request path.** `onDetect` and the destinations run after the request, in order, so a slow handler never slows a visitor.
-- **No fingerprint.** There are no Lurensic headers, cookies or fixed paths. Decoy names, routes and tokens are derived from your deployment secret ([Kerckhoffs's principle](docs/DESIGN.md#7-security-model)). Planted keys and agent canaries are base62 with every character uniformly random. Your secret picks their lengths from public lists of lengths real keys and passwords also have, so an attacker who skips those lengths skips real credentials too. Fake files, decoy records and the decoy API description are assembled from choices your secret makes, so no single string marks every deployment. Sealed IDs have the shape common signing libraries produce. Write the bait comment yourself with `decoys.comment` so its wording appears nowhere in this code.
+- **No fingerprint.** There are no Lurensic headers, cookies or fixed paths. Decoy names, routes and tokens are derived from your deployment secret ([Kerckhoffs's principle](docs/DESIGN.md#7-security-model)). Planted keys and agent canaries are base62 with every character uniformly random. Your secret picks their lengths from public lists of lengths real keys and passwords also have, so an attacker who skips those lengths skips real credentials too. Fake files, decoy records and the decoy API description are assembled from choices your secret makes, so no single string marks every deployment. Sealed IDs have the shape common signing libraries produce. Write the bait comment yourself with `decoys.comment`, and give the fake `.env` your app's own variable names with `npx @agenticslabs/lurensic bait init`, so neither appears anywhere in this code.
 - **Logs that can't be turned against you.** Structured JSON with secrets redacted, attacker-controlled fields labelled `untrusted` and a **SHA-256 hash chain** that makes edited or deleted entries detectable.
 - **Fast.** About 40 µs at p50 for inspecting a request and recording its response.
 - **No data leaves your servers** unless your `onDetect` code or a destination sends it.

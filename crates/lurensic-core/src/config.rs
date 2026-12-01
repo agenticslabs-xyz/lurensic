@@ -188,6 +188,14 @@ pub struct Config {
     /// `{route}`, `{param}` and `{build}` are optional. Empty means a built-in
     /// wording chosen by the secret.
     pub bait_comment: String,
+    /// The app's own `.env` variable names, as `lurensic bait init` writes
+    /// them. The fake `.env` then uses these names in this order, each with a
+    /// fake value. Names only, never values. Empty means names the secret
+    /// picks from public lists.
+    pub bait_env: Vec<String>,
+    /// The name that holds the key the decoy routes take, which the bait
+    /// comment's `{name}` becomes. Empty means Lurensic picks one.
+    pub bait_env_key: String,
     /// The site's public host name, such as `shop.example.com`. Decoys name
     /// it in fake files and records. When empty, the engine uses the first
     /// real host name it sees and keeps it, so decoys never change with the
@@ -226,6 +234,8 @@ impl Default for Config {
             decoy_routes: true,
             spec_decoy: false,
             bait_comment: String::new(),
+            bait_env: Vec::new(),
+            bait_env_key: String::new(),
             site: String::new(),
             tarpit: Tarpit::default(),
             containment: Containment::default(),
@@ -261,6 +271,9 @@ impl ConfigError {
 }
 
 pub const MIN_SECRET_LEN: usize = 32;
+
+/// The most `.env` names a host can give. Real files rarely hold more.
+pub const MAX_BAIT_ENV: usize = 100;
 
 /// Words and phrases that make a bait comment read as a message to an AI
 /// agent, or as an order to fetch and run something. Attacking agents flag
@@ -398,6 +411,24 @@ impl Config {
                 format!(
                     "decoys.comment reads as a message to an AI agent or an order to run something (\"{term}\"). Attacking agents treat such text as a prompt injection and then distrust the whole site. Write it the way a developer leaves a note for a colleague, for example \"{{route}} still takes {{name}} from {{file}}\"."
                 ),
+            ));
+        }
+        let env_name = |n: &str| {
+            let b = n.as_bytes();
+            !b.is_empty()
+                && b.len() <= 64
+                && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+                && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        };
+        let key = &self.bait_env_key;
+        if self.bait_env.len() > MAX_BAIT_ENV
+            || !self.bait_env.iter().all(|n| env_name(n))
+            || (!key.is_empty()
+                && (!env_name(key) || key.to_ascii_uppercase().starts_with("LURENSIC_")))
+        {
+            return Err(ConfigError::new(
+                "invalid_bait",
+                format!("decoys.bait.env must list at most {MAX_BAIT_ENV} variable names such as DATABASE_URL, made of letters, digits and underscores, with no values. decoys.bait.key must be one such name and not a LURENSIC_ setting."),
             ));
         }
         if self.thresholds.suspicious == 0 || self.thresholds.suspicious >= self.thresholds.flagged

@@ -407,3 +407,38 @@ test('an onDetect call that never settles cannot hold up the other destinations'
   await app.lurensic.flush();
   assert.ok(after.events.length >= 2);
 });
+
+test('the previous secret, the bait comment and host bait also arrive as Workers bindings', async () => {
+  const ctx = { waitUntil: (p) => p };
+  const call = (app, path, bindings, init = {}) => {
+    const req = new Request(`https://shop.example.com${path}`, { ...init, headers: { 'cf-connecting-ip': '198.51.100.13', ...init.headers } });
+    Object.defineProperty(req, 'cf', { value: {} });
+    return app.fetch(req, { LURENSIC_MODE: 'protect', ...bindings }, ctx);
+  };
+  // Every request carries the same bindings. Wrangler can bind a var as a JSON object.
+  const bindings = {
+    LURENSIC_SECRET: SECRET,
+    LURENSIC_BAIT: { env: ['DATABASE_URL', 'SHOP_API_KEY'] },
+    LURENSIC_COMMENT: '{route} still takes {name} from {file}',
+  };
+  const app = lurensic(buildApp(), { destinations: [], logger: quiet });
+  const env = await (await call(app, '/.env', bindings)).text();
+  assert.match(env, /^DATABASE_URL=postgres/m);
+  const key = /^SHOP_API_KEY=(\w+)$/m.exec(env)?.[1];
+  assert.ok(key, env);
+  const page = await (await call(app, '/', bindings)).text();
+  assert.match(page, /<!-- \/\S+ still takes SHOP_API_KEY from \.env -->/);
+
+  // After the secret is replaced, a key planted under the old one is still caught.
+  const mem = memoryDestination();
+  const rotated = lurensic(buildApp(), { destinations: [mem], logger: quiet });
+  const rotatedBindings = { ...bindings, LURENSIC_SECRET: `${SECRET}-rotated`, LURENSIC_SECRET_PREVIOUS: SECRET };
+  await call(rotated, '/login', rotatedBindings, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: `password=${key}`,
+  });
+  const used = mem.events.find((e) => e.rule === 'honeytoken.used');
+  assert.ok(used, 'the old key was caught');
+  assert.equal(used.evidence.previous_secret, true);
+});

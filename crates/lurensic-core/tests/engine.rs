@@ -3376,3 +3376,246 @@ fn events_use_the_v2_format_with_type_and_token_type() {
         .starts_with("env_"));
     assert!(used["evidence"].get("token_kind").is_none());
 }
+
+/// A host-written list of the app's own `.env` names, as `lurensic bait init`
+/// writes it from `.env.example`.
+const HOST_ENV: &[&str] = &[
+    "NODE_ENV",
+    "PORT",
+    "DATABASE_URL",
+    "REDIS_URL",
+    "JWT_SECRET",
+    "SHOP_API_KEY",
+    "STRIPE_SECRET_KEY",
+    "STRIPE_WEBHOOK_SECRET",
+    "SMTP_PASSWORD",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_REGION",
+    "WAREHOUSE_TOKEN",
+    "OPENAI_API_KEY",
+    "FEATURE_FLAGS",
+    "LURENSIC_SECRET",
+    "PORT",
+];
+
+fn host_env_engine(key: &str) -> Engine {
+    engine(Mode::Protect, |c| {
+        c.containment.enabled = true;
+        // A wording that always names the key, whichever one the secret would pick.
+        c.bait_comment = "{route} still takes {name} from {file}".into();
+        c.bait_env = HOST_ENV.iter().map(|n| n.to_string()).collect();
+        c.bait_env_key = key.into();
+    })
+    .0
+}
+
+fn env_lines(env: &str) -> Vec<(String, String)> {
+    env.lines()
+        .map(|l| {
+            let (k, v) = l.split_once('=').expect("NAME=value");
+            (k.to_string(), v.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn a_host_written_env_uses_the_apps_own_names_in_its_order() {
+    let mut e = host_env_engine("");
+    let (status, env) =
+        respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env"))).unwrap();
+    assert_eq!(status, 200);
+    let lines = env_lines(&env);
+    let names: Vec<&str> = lines.iter().map(|(k, _)| k.as_str()).collect();
+    // Names with a format Lurensic does not make, names with no believable
+    // value, Lurensic's own settings and repeats are left out. The rest keep
+    // the host's order.
+    assert_eq!(
+        names,
+        [
+            "NODE_ENV",
+            "PORT",
+            "DATABASE_URL",
+            "REDIS_URL",
+            "JWT_SECRET",
+            "SHOP_API_KEY",
+            "STRIPE_SECRET_KEY",
+            "STRIPE_WEBHOOK_SECRET",
+            "SMTP_PASSWORD",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_REGION",
+            "WAREHOUSE_TOKEN",
+        ]
+    );
+    assert!(!env.to_ascii_lowercase().contains("lurensic"));
+    // No two values are the same, which would mark the file.
+    let mut values: Vec<&str> = lines.iter().map(|(_, v)| v.as_str()).collect();
+    values.sort_unstable();
+    values.dedup();
+    assert_eq!(values.len(), lines.len(), "{env}");
+    let get = |n: &str| lines.iter().find(|(k, _)| k == n).unwrap().1.clone();
+    assert_eq!(get("NODE_ENV"), "production");
+    assert!(get("DATABASE_URL").starts_with("postgres://"), "{env}");
+    assert!(get("STRIPE_SECRET_KEY").starts_with("sk_live_"));
+    assert!(get("STRIPE_WEBHOOK_SECRET").starts_with("whsec_"));
+    assert!(get("AWS_ACCESS_KEY_ID").starts_with("AKIA"));
+    // The same file for every visitor.
+    assert_eq!(
+        env,
+        respond_body(&e.inspect(&req("198.51.100.7", "curl/8.9", "GET", "/.env")))
+            .unwrap()
+            .1
+    );
+}
+
+#[test]
+fn every_secret_in_a_host_written_env_is_a_tripwire_that_names_the_file() {
+    let fetcher = "203.0.113.9";
+    let mut base = host_env_engine("");
+    let env = respond_body(&base.inspect(&req(fetcher, "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let lines = env_lines(&env);
+    let get = |n: &str| lines.iter().find(|(k, _)| k == n).unwrap().1.clone();
+    let password = |url: &str| {
+        url.split("://")
+            .nth(1)
+            .unwrap()
+            .split('@')
+            .next()
+            .unwrap()
+            .split(':')
+            .nth(1)
+            .unwrap()
+            .to_string()
+    };
+    for (name, value, kind) in [
+        ("SHOP_API_KEY", get("SHOP_API_KEY"), "env_internal_api_key"),
+        (
+            "DATABASE_URL",
+            password(&get("DATABASE_URL")),
+            "env_database_password",
+        ),
+        ("STRIPE_SECRET_KEY", get("STRIPE_SECRET_KEY"), "env_api_key"),
+        (
+            "STRIPE_WEBHOOK_SECRET",
+            get("STRIPE_WEBHOOK_SECRET"),
+            "env_secret",
+        ),
+        ("SMTP_PASSWORD", get("SMTP_PASSWORD"), "env_smtp_password"),
+        (
+            "AWS_ACCESS_KEY_ID",
+            get("AWS_ACCESS_KEY_ID"),
+            "aws_access_key",
+        ),
+        ("WAREHOUSE_TOKEN", get("WAREHOUSE_TOKEN"), "env_secret"),
+    ] {
+        let mut e = host_env_engine("");
+        respond_body(&e.inspect(&req(fetcher, "curl/8.9", "GET", "/.env"))).unwrap();
+        let login = with_body(
+            req("192.0.2.200", BROWSER, "POST", "/login"),
+            "application/x-www-form-urlencoded",
+            &format!("password={value}"),
+        );
+        let i = e.inspect(&login);
+        let used = events_of(&i.events, "honeytoken.used");
+        assert_eq!(used.len(), 1, "{name}: {:?}", rules_of(&i.events));
+        assert_eq!(used[0]["evidence"]["token_type"], kind, "{name}");
+        // An AWS key from this file names this file, not the fake credentials file.
+        assert_eq!(used[0]["evidence"]["planted_in"], "/.env", "{name}");
+        let contained: Vec<&str> = i.contain.iter().map(|m| m.target.as_str()).collect();
+        assert!(contained.contains(&fetcher), "{name}: {contained:?}");
+    }
+    // A session signed with the fake session secret is a forgery.
+    let secret = get("JWT_SECRET");
+    assert!(secret.len() == 32 || secret.len() == 64, "{secret}");
+}
+
+#[test]
+fn the_bait_comment_and_the_decoy_routes_use_the_hosts_key_name() {
+    // Without a key name, the first name that reads as the app's own key holds it.
+    let mut e = host_env_engine("");
+    let page = "<!doctype html><html><body><h1>Shop</h1></body></html>";
+    let html = e
+        .decorate_html("", "/", page)
+        .expect("bait comment on the home page");
+    assert!(html.contains("SHOP_API_KEY"), "{html}");
+    let env = respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let key = env_lines(&env)
+        .into_iter()
+        .find(|(k, _)| k == "SHOP_API_KEY")
+        .unwrap()
+        .1;
+    let route = e.manifest()["decoys"]["routes"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut call = req("192.0.2.9", "curl/8.9", "GET", &route);
+    call.headers
+        .push(("authorization".into(), format!("Bearer {key}")));
+    let (status, _) = respond_body(&e.inspect(&call)).unwrap();
+    assert_eq!(
+        status, 200,
+        "the key from the host-named line opens the decoy route"
+    );
+
+    // A named key that is not in the list is added, and the comment names it.
+    let mut named = host_env_engine("PARTNER_SYNC_KEY");
+    let env = respond_body(&named.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    assert!(
+        env.lines().any(|l| l.starts_with("PARTNER_SYNC_KEY=")),
+        "{env}"
+    );
+    assert!(named
+        .decorate_html("", "/", page)
+        .unwrap()
+        .contains("PARTNER_SYNC_KEY"));
+}
+
+#[test]
+fn a_host_env_without_key_or_session_names_gets_both() {
+    let (mut e, _) = engine(Mode::Protect, |c| {
+        c.bait_env = vec!["NODE_ENV".into(), "DATABASE_URL".into()];
+    });
+    let env = respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let lines = env_lines(&env);
+    assert_eq!(lines.len(), 4, "{env}");
+    assert!(lines.iter().any(|(k, _)| [
+        "SESSION_SECRET",
+        "COOKIE_SECRET",
+        "JWT_SECRET",
+        "APP_SECRET",
+        "SECRET_KEY"
+    ]
+    .contains(&k.as_str())));
+}
+
+#[test]
+fn a_bad_host_env_is_refused() {
+    for (env, key) in [
+        (vec!["DATABASE_URL=postgres://real".to_string()], ""),
+        (vec!["has space".to_string()], ""),
+        (vec!["9LIVES".to_string()], ""),
+        ((0..101).map(|n| format!("NAME_{n}")).collect(), ""),
+        (vec!["PORT".to_string()], "LURENSIC_SECRET"),
+        (vec!["PORT".to_string()], "KEY=VALUE"),
+    ] {
+        let cfg = Config {
+            secret: SECRET.into(),
+            bait_env: env,
+            bait_env_key: key.into(),
+            ..Config::default()
+        };
+        assert_eq!(
+            Engine::new(cfg, T0, "t").err().unwrap().code,
+            "invalid_bait"
+        );
+    }
+}

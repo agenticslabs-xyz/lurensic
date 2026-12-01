@@ -223,7 +223,13 @@ with no `ETag`, `Last-Modified` or `Accept-Ranges`, because those invite conditi
 static server would answer with `304` or `206`. JSON keys keep the order they are written in, so records lead with
 their id. Only the bait comment can be written by the host, with `decoys.comment` (or `LURENSIC_COMMENT`), using
 `{file}` for `.env` or `{name}` for the key's name in it. `{route}`, `{param}` and `{build}` are optional. That
-wording appears nowhere in this code. Fake files, records and the decoy description have no such option yet.
+wording appears nowhere in this code. The host can also give the fake `.env` the app's own variable names, with
+`decoys.bait` (or `LURENSIC_BAIT`), as `lurensic bait init` writes them from `.env.example`. Each name gets a value in
+the format real values of that name have, such as a Postgres URL for `DATABASE_URL` or `sk_live_` and a key for
+`STRIPE_SECRET_KEY`. A name with no such value is left out, such as a key for a service whose key format Lurensic
+does not make. Every secret gets its own value, because two names sharing one would mark the file. One name holds the
+decoy routes' key and one the session secret. When the list has no name for either, Lurensic adds one. Records and
+the decoy description have no host-written option yet.
 
 **Looking like the app on the wire.** An agent can compare a decoy with the app's own answers, so the engine learns
 from the app's real responses and never from its own. Adapters report how long each of the app's answers took and its
@@ -565,6 +571,7 @@ The next planned optimisations are a binary envelope and Aho-Corasick matching f
 | `decoys.html`, `decoys.json`, `decoys.forms`, `decoys.baitFiles`, `decoys.routes` | `true`, `false`, `false`, `true`, `true` | Protect mode features |
 | `site` | `LURENSIC_SITE`, else the first real host name seen | The site's public host name, which decoys name in fake files and records. Pinned so decoys never change with the Host header. Set it when several copies of the app run |
 | `decoys.comment` | `LURENSIC_COMMENT`, else a built-in wording | The host's own wording for the bait comment, which holds no key. `{file}` (becomes `.env`) or `{name}` (the key's name in it) is required, `{route}`, `{param}` and `{build}` are optional. A comment with `<`, `>`, `--` or `{key}`, without `{file}` or `{name}`, or with words aimed at an AI agent such as `ignore previous` or `curl`, is reported and a built-in wording is used |
+| `decoys.bait` | `LURENSIC_BAIT` as JSON, else names the secret picks | The app's own `.env` variable names (`env`, at most 100) and optionally the name that holds the decoy routes' key (`key`), as `lurensic bait init` writes them. Names only. A list with a value, a name outside letters, digits and underscores, or a `LURENSIC_` key is reported and the built-in names are used |
 | `decoys.spec` | `false` | The decoy API description. `LURENSIC_DECOYS` (`json`, `forms`, `spec` or `all`) turns the opt-in decoys on from the environment. Settings in code take precedence |
 | `decoys.reservedPaths`, `decoys.reservedNames` | `[]` | Real paths and names that decoys must avoid |
 | `tarpit` | `false` | `true` or `{ minMs, maxMs }` |
