@@ -108,11 +108,44 @@ test('each machine is looked up at most once a minute per instance', async () =>
 test('a slow or broken store never holds up or breaks a request', async () => {
   for (const kv of [fakeKv({ delayMs: 5_000 }), fakeKv({ fail: true })]) {
     const inst = instance(kv);
-    const started = Date.now();
-    const res = await inst.get('/', '198.51.100.33');
-    assert.equal(res.status, 200);
-    assert.ok(Date.now() - started < 1_500, 'gave up on the store quickly');
-    assert.equal(inst.guarded.lurensic.stats().storeErrors, 1);
+    // The first reads of an instance may wait longer, because they also open
+    // the connection. Three of them at most, then the usual short wait.
+    for (let i = 0; i < 4; i++) {
+      const started = Date.now();
+      const res = await inst.get('/', `198.51.100.${33 + i}`);
+      const took = Date.now() - started;
+      assert.equal(res.status, 200);
+      assert.ok(took < (i < 3 ? 2_000 : 700), `request ${i + 1} gave up on the store after ${took} ms`);
+    }
+    assert.equal(inst.guarded.lurensic.stats().storeErrors, 4);
+  }
+});
+
+test('a fresh instance whose store connection is slow to open still blocks a contained machine', async () => {
+  // As measured from a new AWS Lambda copy to an ElastiCache cluster with TLS.
+  const kv = fakeKv();
+  await trip(instance(kv), '203.0.113.37');
+  kv.calls.length = 0;
+  const slow = { ...kv, get: async (key) => (await new Promise((r) => setTimeout(r, 700)), kv.get(key)) };
+  const fresh = instance(slow);
+  assert.equal((await fresh.get('/', '203.0.113.37')).status, 403, 'blocked on its first request');
+});
+
+test('a failed lookup is tried again after a few seconds, not after a minute', async () => {
+  const kv = fakeKv();
+  await trip(instance(kv), '203.0.113.38');
+  let down = true;
+  const flaky = { ...kv, get: async (key) => { if (down) throw new Error('store unavailable'); return kv.get(key); } };
+  const inst = instance(flaky);
+  assert.equal((await inst.get('/', '203.0.113.38')).status, 200, 'the store was down, so the request went through');
+  down = false;
+  assert.equal((await inst.get('/', '203.0.113.38')).status, 200, 'not checked again straight away');
+  const realNow = Date.now;
+  Date.now = () => realNow() + 6_000;
+  try {
+    assert.equal((await inst.get('/', '203.0.113.38')).status, 403, 'checked again a few seconds later');
+  } finally {
+    Date.now = realNow;
   }
 });
 
@@ -317,7 +350,8 @@ test('a slow or failing read of the records never holds up a request, and the se
     const b = instance(kv);
     const started = Date.now();
     await login(b, '192.0.2.54', credential(env));
-    assert.ok(Date.now() - started < 1_500, `gave up quickly with ${JSON.stringify(opts)}`);
+    // A fresh instance's first read may wait up to 1.5 s while the connection opens.
+    assert.ok(Date.now() - started < 2_000, `gave up quickly with ${JSON.stringify(opts)}`);
     await b.guarded.lurensic.flush();
     assert.equal((await b.get('/', '192.0.2.54')).status, 403, 'the sender is contained');
     assert.ok(b.guarded.lurensic.stats().storeErrors >= 1);

@@ -18,6 +18,17 @@ import { fetchIndex, parseFetch, parseStored, storeDriver, storeEnforcer, storeK
 const STORE_RECHECK_MS = 60_000;
 /** How long a request waits for the store before Lurensic carries on without it. */
 const STORE_TIMEOUT_MS = 300;
+/**
+ * The first reads of an instance also open the connection, which takes a
+ * fresh serverless copy longer than 300 ms. An ElastiCache cluster with TLS
+ * took over 300 ms from a new AWS Lambda copy. These reads may take this long,
+ * for at most STORE_FIRST_TRIES of them, so a store that is down slows only
+ * an instance's first requests.
+ */
+const STORE_FIRST_TIMEOUT_MS = 1500;
+const STORE_FIRST_TRIES = 3;
+/** A lookup that failed is tried again after this long, not after a minute. */
+const STORE_RETRY_MS = 5_000;
 const STORE_CACHE_MAX = 10_000;
 /** How long a fetch record lives in the store, the engine's session lifetime. */
 const FETCH_TTL_SECONDS = 6 * 60 * 60;
@@ -501,7 +512,7 @@ export class Lurensic {
     if (this.storeChecked.size >= STORE_CACHE_MAX) this.storeChecked.clear();
     this.storeChecked.set(source, now);
     try {
-      const stored = parseStored(await withTimeout(store.get(storeKey(source)), STORE_TIMEOUT_MS));
+      const stored = parseStored(await this.storeRead(store.get(storeKey(source))));
       if (stored && stored.source === source && stored.until_ms > Date.now()) {
         this.live()?.call('restore', { entries: [stored], now_ms: Date.now() });
         if (this.containedCopy.size < 10_000) {
@@ -517,8 +528,25 @@ export class Lurensic {
         }
       }
     } catch (err) {
+      // Checked again soon, so a slow first connection does not let a
+      // contained machine through for a whole minute.
+      this.storeChecked.set(source, now - STORE_RECHECK_MS + STORE_RETRY_MS);
       this.storeFailed('Reading the store failed, so this request was checked against this instance\'s memory only.', err);
     }
+  }
+
+  /** The store has answered a read, so its connection is open. */
+  private storeAnswered = false;
+  private storeFirstTries = 0;
+
+  /** A store read under the usual short wait, or the longer first one while the connection opens. */
+  private storeRead<T>(read: Promise<T>): Promise<T> {
+    const first = !this.storeAnswered && this.storeFirstTries < STORE_FIRST_TRIES;
+    if (first) this.storeFirstTries++;
+    return withTimeout(read, first ? STORE_FIRST_TIMEOUT_MS : STORE_TIMEOUT_MS).then((v) => {
+      this.storeAnswered = true;
+      return v;
+    });
   }
 
   /**
@@ -536,7 +564,7 @@ export class Lurensic {
     if (!cached || now - cached.at >= FETCH_CACHE_MS) {
       // Requests that arrive while the read is running wait for the same read.
       const fetches = store.fetches;
-      const records = withTimeout(fetches.recent(index, FETCH_READ_LIMIT), STORE_TIMEOUT_MS).then(
+      const records = this.storeRead(fetches.recent(index, FETCH_READ_LIMIT)).then(
         (raw) => (Array.isArray(raw) ? raw : []).map(parseFetch).filter((r): r is FetchRecord => r !== undefined),
         (err) => {
           this.storeFailed('Reading who fetched a planted file failed, so this request was linked to this instance\'s own records only.', err);
