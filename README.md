@@ -7,7 +7,7 @@
 
 # Lurensic
 
-**Deception-based defence against AI-driven attacks.**
+**Deception-based security for your app and your AI agent.**
 
 An open-source project by [Agentics Labs](https://agenticslabs.xyz).
 

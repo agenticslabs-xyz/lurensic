@@ -1,6 +1,6 @@
 # Lurensic
 
-> Lurensic is an open-source, deception-based defence against AI-driven attacks on web applications. It is an engine
+> Lurensic is an open-source, deception-based defence for web applications and the AI agents they run. It is an engine
 > inside the app that detects attacks through tripwires only attackers touch (planted credentials, decoy routes,
 > decoy fields, sealed IDs), misleads the attacking agent with decoys and hands each detection to the developer's
 > code through one callback, `onDetect(event)`. The developer decides the response. The engine is Rust compiled to

@@ -1,7 +1,7 @@
 {
   "name": "@agenticslabs/lurensic-express",
   "version": "0.3.0",
-  "description": "Lurensic middleware for Express. It detects AI agents and automated attackers with tripwires that instructions to the agent cannot get around.",
+  "description": "Lurensic middleware for Express. It detects AI agents and automated attackers with tripwires that instructions to the agent cannot get around. It also secures AI agents with canaries that report a leaked prompt.",
   "license": "Apache-2.0",
   "author": "Agentics Labs (https://agenticslabs.xyz)",
   "homepage": "https://lurensic.com",
@@ -37,7 +37,10 @@
     "deception",
     "honeypot",
     "honeytoken",
-    "ai-agents"
+    "ai-agents",
+    "ai-agent-security",
+    "prompt-injection",
+    "canary"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
