@@ -267,7 +267,7 @@ The adapter that still ships inside Hono, `handle` from `hono/aws-lambda`, works
 
 **The visitor's address.** Nothing is needed. Lurensic reads the source address AWS puts in the request context. That
 works behind a function URL, an API Gateway HTTP API or REST API and an Application Load Balancer. Behind a load
-balancer Lurensic takes the address the load balancer added to `X-Forwarded-For`, never one a client sent. That
+balancer Lurensic takes the address the load balancer added to `X-Forwarded-For` and ignores any a client sent. That
 relies on the load balancer's default setting, which appends to the header.
 
 **Events.** Lambda freezes a function as soon as it returns. Lurensic therefore delivers a request's events before it

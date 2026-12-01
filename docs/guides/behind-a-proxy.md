@@ -31,7 +31,7 @@ trusted proxies. If it stops at a Cloudflare edge address and `cloudflare` is on
 | Another load balancer on a private network | `clientAddress: { trustedProxies: ['10.0.0.0/8'] }`, or whichever range its addresses come from |
 | Cloudflare, then your own proxy | `clientAddress: { cloudflare: true, trustedProxies: ['127.0.0.1'] }` |
 
-List the whole range a load balancer uses, not one address. An AWS load balancer has several addresses that change
+List the whole range a load balancer uses. An AWS load balancer has several addresses that change
 over time.
 
 **Presets.** A preset names a setup we have checked on a live host, so you do not write the proxy list out. Pass it as
