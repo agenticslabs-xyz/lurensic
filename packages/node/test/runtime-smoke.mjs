@@ -11,7 +11,7 @@ const app = (request) => {
   if (path === '/api/products') return Response.json({ products: [] });
   return new Response('not found', { status: 404 });
 };
-const guarded = lurensic(app, { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: { action: 'block' }, sinks: [], logger: { warn() {} } });
+const guarded = lurensic(app, { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: { action: 'block' }, destinations: [], logger: { warn() {} } });
 
 let base;
 let stop;
@@ -47,7 +47,7 @@ try {
   if (runtime === 'deno' && typeof Deno.openKv === 'function') {
     const kv = await Deno.openKv(':memory:');
     try {
-      const make = () => lurensic(app, { secret: SECRET, mode: 'protect', containment: { action: 'block' }, store: kv, sinks: [], logger: { warn() {} } });
+      const make = () => lurensic(app, { secret: SECRET, mode: 'protect', containment: { action: 'block' }, store: kv, destinations: [], logger: { warn() {} } });
       const call = (g, path, ip, init) => g.fetch(new Request(`https://shop.example.com${path}`, init), { remoteAddr: { hostname: ip } });
       const a = make();
       const b = make();

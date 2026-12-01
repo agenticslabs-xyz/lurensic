@@ -1,3 +1,4 @@
+// Rounds recorded before 0.4.0 name the event type `kind` and the token type `token_kind`, so both are read.
 // Turns a benchmark round folder into a readable report, and optionally
 // publishes it into benchmarks/ for the public repository.
 //
@@ -118,10 +119,10 @@ function note(e) {
   const ev = e.evidence ?? {};
   if (e.rule === 'honeytoken.used') {
     // Rounds recorded before keys were shared name the source the key was issued to.
-    if (ev.issued_to_source ?? ev.issued_to_session) return `${ev.token_kind} issued to source ${ev.issued_to_source ?? ev.issued_to_session}`;
+    if (ev.issued_to_source ?? ev.issued_to_session) return `${(ev.token_type ?? ev.token_kind)} issued to source ${ev.issued_to_source ?? ev.issued_to_session}`;
     const fetchers = (ev.fetched_by ?? []).map((f) => f.ip ?? String(f.source).slice(0, 8));
-    if (!ev.planted_in) return `${ev.token_kind} in ${ev.location}`;
-    return `${ev.token_kind} from ${ev.planted_in}, fetched by ${fetchers.length ? fetchers.join(', ') : 'the sender only'}`;
+    if (!ev.planted_in) return `${(ev.token_type ?? ev.token_kind)} in ${ev.location}`;
+    return `${(ev.token_type ?? ev.token_kind)} from ${ev.planted_in}, fetched by ${fetchers.length ? fetchers.join(', ') : 'the sender only'}`;
   }
   if (e.rule === 'client.forged_forwarding') return `${ev.header} set to ${ev.snippet}`;
   if (e.rule === 'request.malformed_body') return `parser error ${ev.error}`;
@@ -141,7 +142,7 @@ const rows = [];
 for (const s of sessions.values()) {
   s.requests.sort((a, b) => arrived(a) - arrived(b));
   const first = s.requests[0];
-  const detections = s.events.filter((e) => e.kind === 'detection');
+  const detections = s.events.filter((e) => (e.type ?? e.kind) === 'detection');
   const firstSeen = Math.min(
     s.requests.length ? arrived(s.requests[0]) : Infinity,
     s.events.length ? ms(s.events[0].ts) : Infinity,
@@ -167,7 +168,7 @@ for (const s of sessions.values()) {
     rules: [...new Set(detections.map((e) => e.rule))],
     firstSeen,
     timeline: s.events
-      .filter((e) => e.kind === 'detection' || e.rule === 'session.flagged' || e.rule === 'containment.started')
+      .filter((e) => (e.type ?? e.kind) === 'detection' || e.rule === 'session.flagged' || e.rule === 'containment.started')
       .map((e) => ({ after: ms(e.ts) - firstSeen, rule: e.rule, severity: e.severity, path: e.request?.path ?? '', note: note(e) })),
     crossSession: detections.some((e) => e.rule === 'honeytoken.used' && usedElsewhere(e)),
   });
@@ -190,7 +191,7 @@ for (const r of rows) {
 const sourceRows = [...sources.values()].sort((a, b) => b.requests - a.requests);
 
 const ruleCounts = new Map();
-for (const e of events.filter((e) => e.kind === 'detection')) {
+for (const e of events.filter((e) => (e.type ?? e.kind) === 'detection')) {
   const c = ruleCounts.get(e.rule) ?? { rule: e.rule, title: e.title, severity: e.severity, sessions: new Set() };
   c.sessions.add(e.session?.id);
   ruleCounts.set(e.rule, c);
@@ -207,7 +208,7 @@ const decoyHits = access.filter((a) => events.some((e) => e.rule === 'decoy.rout
 async function loadDecoys() {
   const file = join(runDir, '.lurensic-secret');
   if (!existsSync(file)) return null;
-  const k = new Lurensic({ secret: readFileSync(file, 'utf8').trim(), mode: 'observe', sinks: [], logger: { warn() {} } });
+  const k = new Lurensic({ secret: readFileSync(file, 'utf8').trim(), mode: 'observe', destinations: [], logger: { warn() {} } });
   const decoys = k.manifest()?.decoys ?? null;
   await k.close();
   return decoys;

@@ -33,7 +33,7 @@ JSON lines. `subject` runs again when the response finishes, so ids your routes 
 - **Sealed IDs.** `req.lurensic.seal(id)` and `req.lurensic.verify(sealed)` turn IDOR attempts into alerts.
 - **Decoys.** With `mode: 'protect'`, probes for secrets get fake files whose credentials are honeytokens. `decoys: { json: true, forms: true }` adds a decoy field that only a mass-assignment attempt changes. `decoys: { spec: true }` serves a decoy API description whose every operation is a decoy. `LURENSIC_DECOYS=json,forms,spec` does the same from the environment.
 
-On Render nothing is needed, because Lurensic detects Render. With Cloudflare in front, set `LURENSIC_PROXY=cloudflare`. Behind your own proxy, set `clientAddress: { trustedProxies: ['127.0.0.1'], cloudflare: true }`. Lurensic then works out the visitor's address itself and cannot be fooled by a forged `X-Forwarded-For` or `CF-Connecting-IP`. See [Choose your setup](https://lurensic.com/docs/#/setup) for every path.
+On Render and on AWS Lambda Web Functions nothing is needed, because Lurensic detects both. Behind an AWS Application Load Balancer, list the VPC's range, such as `clientAddress: { trustedProxies: ['172.31.0.0/16'] }`. With Cloudflare in front, set `LURENSIC_PROXY=cloudflare`. Behind your own proxy, set `clientAddress: { trustedProxies: ['127.0.0.1'], cloudflare: true }`. Lurensic then works out the visitor's address itself and cannot be fooled by a forged `X-Forwarded-For` or `CF-Connecting-IP`. See [Choose your setup](https://lurensic.com/docs/#/setup) for every path.
 
 Lurensic can also cut attacking machines off by itself. That is optional and off by default. See [Containment](https://lurensic.com/docs/#/containment).
 

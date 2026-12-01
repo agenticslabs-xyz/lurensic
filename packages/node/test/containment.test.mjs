@@ -25,7 +25,7 @@ const request = (ip, query = '', path = '/api/products') => ({
 });
 
 function guard(extra = {}) {
-  const k = new Lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, sinks: [], logger: quiet, ...extra });
+  const k = new Lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, destinations: [], logger: quiet, ...extra });
   const field = k.manifest().decoys.json_field;
   return { k, trip: (ip) => k.inspect(request(ip, `${field}=admin`)) };
 }
@@ -95,7 +95,7 @@ test('a failing enforcer never affects requests or other enforcers', async () =>
 
 test('enforcers without containment produce a clear warning', async () => {
   const warnings = [];
-  const k = new Lurensic({ secret: SECRET, mode: 'protect', sinks: [], enforcers: [callbackEnforcer(() => {})], logger: { warn: (m) => warnings.push(m) } });
+  const k = new Lurensic({ secret: SECRET, mode: 'protect', destinations: [], enforcers: [callbackEnforcer(() => {})], logger: { warn: (m) => warnings.push(m) } });
   assert.match(warnings.join('\n'), /containment is off/);
   await k.close();
 });

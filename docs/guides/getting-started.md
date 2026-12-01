@@ -83,17 +83,17 @@ the address instead of acting on the account.
 detection and session events at `low` severity and above. `detectSeverity` changes the floor. Text in the fields
 listed in `untrusted`, including `evidence` and `subject`, comes from the attacker. Treat it as data.
 
-To keep events in a file or send them on as well, add sinks. `onDetect` keeps working next to them.
+To keep events in a file or send them somewhere else as well, add destinations. `onDetect` keeps working next to them.
 
 ```js
-import { consoleSink, fileSink, lurensic, slackSink, webhookSink } from '@agenticslabs/lurensic-express';
+import { consoleDestination, fileDestination, lurensic, slackDestination, webhookDestination } from '@agenticslabs/lurensic-express';
 
 app.use(lurensic({
-  sinks: [
-    consoleSink(),
-    fileSink({ path: '/var/log/myapp/lurensic-events.jsonl' }),
-    webhookSink({ url: 'https://siem.example.com/hook', secret: process.env.LURENSIC_WEBHOOK_SECRET }),
-    slackSink({ webhookUrl: process.env.SLACK_WEBHOOK, minSeverity: 'high' }),
+  destinations: [
+    consoleDestination(),
+    fileDestination({ path: '/var/log/myapp/lurensic-events.jsonl' }),
+    webhookDestination({ url: 'https://siem.example.com/hook', secret: process.env.LURENSIC_WEBHOOK_SECRET }),
+    slackDestination({ webhookUrl: process.env.SLACK_WEBHOOK, minSeverity: 'high' }),
   ],
 }));
 ```

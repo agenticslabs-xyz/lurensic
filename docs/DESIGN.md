@@ -53,10 +53,10 @@ flowchart TB
         AD["Adapter, Express, Hono or fetch<br/>maps requests and responses,<br/>decorates them, captures public responses"]
         RT["Runtime, @agenticslabs/lurensic<br/>fail-open wrapper, kill switch, secret,<br/>JSON envelope to and from the WASM ABI"]
         CORE["lurensic-core (WASM)<br/>rules, decoys, honeytokens, sessions,<br/>containment, shadow, client address, audit log<br/>no imports, so no clock, no I/O, no randomness"]
-        SINKS["Event sinks<br/>stdout, file, webhook, Slack"]
+        DEST["Event destinations<br/>stdout, file, webhook, Slack"]
         ENF["Enforcers<br/>blocklist file, webhook, callback,<br/>and the store writer"]
         AD --> RT --> CORE
-        RT --> SINKS
+        RT --> DEST
         RT --> ENF
     end
     ENF --> FW["Your firewall, CDN or WAF<br/>through a blocklist file, webhook or callback"]
@@ -100,8 +100,9 @@ enforcer pipelines, plus a thin adapter per framework. Python (wasmtime), Go (wa
 
 ### 4.2 Request lifecycle
 
-1. **inspect.** The adapter passes the method, host, path, raw query, headers, body (truncated to `maxBodyBytes`, 16 KiB by default) and the connection's raw `peer` address. The core then does the following.
+1. **inspect.** The adapter passes the method, host, path, raw query, headers, body (truncated to `maxBodyBytes`, 16 KiB by default) and the connection's address. It passes that address as `socket` whenever it knows it. It also passes it as `peer` when the core resolves the client address. The core then does the following.
    - With `client_ip` configured, it resolves the client address from `peer`, walking `X-Forwarded-For` back only through trusted proxies and trusting `CF-Connecting-IP` only from Cloudflare's ranges.
+   - It looks for an unlisted proxy. When the client address is the connection's own, is not public and arrives with `X-Forwarded-For`, `X-Real-IP` or `Forwarded`, a proxy that the setting does not list is in front, so every visitor shares that address. The core remembers it, still reports attacks from it and never contains, blocks or slows it. The inspection names it, so the runtime can warn once. `clientAddress: 'none'` says nothing is in front of the app and turns this check off.
    - It derives the session id as `HMAC(secret, "session", machine, user_agent)[:8]`, where a machine is an IPv4 address or an IPv6 /64.
    - It normalises the input (multi-layer percent decoding, case folding, comment and whitespace collapsing) and extracts parameters from the path, query, form or JSON body, cookies and headers.
    - It runs the rules, applies scores and appends events.
@@ -129,9 +130,9 @@ own record by creating many new sessions.
 ### 5.1 Tripwires (high confidence, instant flag)
 
 **Honeytokens.** Lurensic serves fake credentials in bait files and in the decoy description (protect mode). Each token
-encodes a tag, its kind and a truncated MAC. The kind says which file the token was planted in.
+encodes a tag, its type and a truncated MAC. The type says which file the token was planted in.
 
-| Kind | Layout | Length |
+| Type | Layout | Length |
 |---|---|---|
 | AWS-style access key | `AKIA` + `base32(mac₆ ‖ mask(tag₄))` | 20, the format of real AWS key ids |
 | API key or password | `base62(pad ‖ mac₁₀ ‖ mask(tag₄ ‖ variant₁))` | 24 for Stripe-style keys, the length after the prefix of a Stripe secret key in Stripe's documentation, plus the `sk_live_` or `sk_test_` prefix. For passwords and the decoy routes' internal key, which has no prefix, 24, 28, 30 or 32, chosen per variant by the secret |
@@ -215,7 +216,7 @@ files, the decoy records and errors, the decoy description and the bait comment 
 secret makes, such as the names in the `.env` and their order, the repository and user in `.git/config`, the AWS
 region, the record fields and their case, the id style, the page size and the error body shape. Every choice is one
 real projects commonly make. A test renders each of them for 60 secrets and fails if any word appears in all of them,
-apart from words every real file of the kind contains, such as `PORT` or `aws_access_key_id`. That rules out a
+apart from words every real file of that type contains, such as `PORT` or `aws_access_key_id`. That rules out a
 single-string match. It does not stop a reader from writing a matcher for the whole public set of layouts. The more
 choices there are, the more real files and APIs such a matcher also catches. Bait files carry only a content type,
 with no `ETag`, `Last-Modified` or `Accept-Ranges`, because those invite conditional and range requests that a real
@@ -227,17 +228,17 @@ wording appears nowhere in this code. Fake files, records and the decoy descript
 **Looking like the app on the wire.** An agent can compare a decoy with the app's own answers, so the engine learns
 from the app's real responses and never from its own. Adapters report how long each of the app's answers took and its
 content type. While the engine asks for it (`profile`) they also report every header, with the value of `set-cookie`
-left out. A decoy route then waits as long as one of the app's recent JSON answers of the same kind, drawn from the
+left out. A decoy route then waits as long as one of the app's recent JSON answers of the same type, drawn from the
 last 32, so a refusal takes as long as the app's `401`s and a page of records as long as its reads. It does not wait
-until eight answers of that kind have been seen. It never waits longer than two seconds. With the tarpit on, the
+until eight answers of that type have been seen. It never waits longer than two seconds. With the tarpit on, the
 longer of the two delays applies.
 
 Headers are learned apart for the app's JSON answers and its other answers, because apps often set CORS or caching
 for their API only. Every answer Lurensic writes, decoy, bait file, redirect or shadow copy, carries each header the
-app sends with the same value on most answers of that kind, spelled and ordered as the app writes them. For a header
+app sends with the same value on most answers of that type, spelled and ordered as the app writes them. For a header
 the app changes on every answer in a form Lurensic can make, such as a request id or a response time, it carries a
 fresh value. Decoy API answers also take the app's JSON content type and caching headers and drop a caching header
-the app does not send. Until one kind has been seen eight times, the other kind's site-wide headers are used. Headers
+the app does not send. Until one type has been seen eight times, the other type's site-wide headers are used. Headers
 that describe one body or one client, such as `ETag`, `Content-Length`, `Content-Encoding` and `Set-Cookie`, are
 never copied. Neither is a header that changes in a form Lurensic cannot make, such as a CSP nonce or a rate limit
 count. The Express adapter writes Lurensic's own headers in Express's spelling. The fetch adapter sets the length of
@@ -293,7 +294,7 @@ and location. Express adapters pass it to `res.redirect`, so the body and header
 Hono adapters send no body, as `Response.redirect` and Hono's `c.redirect` do. The same document under several names
 would read as bait. Paths in `reservedPaths` are skipped. When both first choices are reserved, the description moves
 to the next free path. It describes a separate API whose operations are exactly the decoy routes, so every operation
-an agent tries is a `decoy.route` hit. Its description carries an `sk_test_` key, a honeytoken of kind
+an agent tries is a `decoy.route` hit. Its description carries an `sk_test_` key, a honeytoken of type
 `spec_sandbox_key` which unlocks the decoy routes' fake records. Fetching the description is only the low signal
 `decoy.spec`, because API tools and monitors fetch descriptions too. It is opt-in because an app may publish its own
 description at one of these paths. `lurensic doctor` checks every one of them and says whether it is safe to turn on.
@@ -460,8 +461,10 @@ keys are named by time, with the value in the key's metadata on Workers KV. Old 
 Blobs, which has no expiry, so old records there are deleted as new ones are written. A store with only `get`, `put`
 and `delete` cannot list its keys. It shares containment but not fetches.
 
-*Failures and delays.* Every read waits at most 300 ms. A failure is counted in `stats().storeErrors`. That request
-is then checked against the instance's own memory. Detection, decoys and containment keep working. On Workers KV
+*Failures and delays.* A read waits at most 300 ms. The first three reads of an instance may wait up to 1.5 seconds,
+because they also open the connection. A new AWS Lambda copy took longer than 300 ms for its first read from an
+ElastiCache cluster over TLS. A failure is counted in `stats().storeErrors`. That request is then checked against
+the instance's own memory. A machine whose lookup failed is looked up again after five seconds. Detection, decoys and containment keep working. On Workers KV
 a write can take up to 60 seconds or more to reach other locations, as Cloudflare documents, so a key used from
 another location within that time may name no fetcher. Its sender is caught either way.
 
@@ -482,25 +485,34 @@ The full threat model, including what Lurensic does *not* defend against, is in 
 Events are built and serialised inside the core and handed to the host as opaque JSON lines.
 Hosts write them verbatim.
 
-- **Schema.** Events use the schema `lurensic.event/v1`. The fields always appear in this order. `schema, id, seq, ts, deployment, instance, mode, kind, rule, title, severity, confidence, session?, source?, request?, subject?, evidence, mitre_attack, untrusted, prev_hash, hash`. `request` holds `method, host, path, query` and, for browsers, `site?` (from `Sec-Fetch-Site`, or `cross-site` when the `Origin` is another site) and `navigate?` (from `Sec-Fetch-Mode`).
+- **Schema.** Events use the schema `lurensic.event/v2`. Version 1, before Lurensic 0.4.0, named the event type `kind` and the honeytoken type `token_kind`. The fields always appear in this order. `schema, id, seq, ts, deployment, instance, mode, type, rule, title, severity, confidence, session?, source?, request?, subject?, evidence, mitre_attack, untrusted, prev_hash, hash`. `request` holds `method, host, path, query` and, for browsers, `site?` (from `Sec-Fetch-Site`, or `cross-site` when the `Origin` is another site) and `navigate?` (from `Sec-Fetch-Mode`).
 - **Subject.** When the host passes `subject`, the app's own id for the sender such as an account id, every event from that request carries it. It is sanitised, capped at 128 characters and listed in `untrusted`, because an app may read it from a token the client sent. Apps must never pass a cookie, token or session secret as the subject, because events are logged. It is a label only. Sessions and machines are never keyed on it.
 - **Hash chain.** Each event's `hash` is `SHA-256(prev_hash ‖ "\n" ‖ body)`, where `body` is the line without its final `hash` field. Each instance starts from the all-zero genesis hash at `seq 0`. `lurensic verify-log` checks one or more interleaved instance chains.
 - **Sanitisation.** C0 and C1 control characters and bidi overrides are replaced, fields are truncated, query values with sensitive names (`password`, `token`, `key`, `session` and similar) are redacted, cookie values are never logged and honeytokens are masked (for example `q7Xe…L0dK`).
 - **Untrusted marking.** The `untrusted` field lists the fields that hold attacker-controlled text. Anything that reads these events, such as SIEM rules, chat-ops or AI triage assistants, must treat them as data. Attackers can and will put prompt injection into user agents and paths.
 - **Rate limiting.** Each instance emits at most 600 events per minute by default, with a separate budget for critical events so that a flood of other events cannot hide them. Suppressed counts are reported in `system.events_suppressed`. Each rule produces at most one event per session. Repeats only add to the score.
 
-### Sinks
+### Destinations
 
-| Sink | Default minimum severity | Notes |
+| Destination | Default minimum severity | Notes |
 |---|---|---|
-| `consoleSink` | low | JSON lines to stdout (the default sink) |
-| `fileSink` | info | Append only, created with mode 0600 |
-| `webhookSink` | medium | HTTPS only (plain http is allowed only for localhost), signed with a `lurensic-signature` header carrying a timestamp and an HMAC of the body, redirects never followed, 5 second timeout, 1 retry |
-| `slackSink` | high | Escaped summary only, link unfurling disabled, no attacker text that could create mentions or links |
-| `detectSink` | low | Behind the `onDetect` option. Skips `system` events. One failing call never drops the rest of a batch |
-| `callbackSink`, `memorySink` | info | In-process integrations and tests |
+| `consoleDestination` | low | JSON lines to stdout (the default destination) |
+| `fileDestination` | info | Append only, created with mode 0600 |
+| `webhookDestination` | medium | HTTPS only (plain http is allowed only for localhost), signed with a `lurensic-signature` header carrying a timestamp and an HMAC of the body, redirects never followed, 5 second timeout, 1 retry. A retry after a timeout can deliver an event twice, so receivers should ignore an `id` they have seen |
+| `slackDestination` | high | Escaped summary only, link unfurling disabled, no attacker text that could create mentions or links |
+| `detectDestination` | low | Behind the `onDetect` option. Skips `system` events. One failing call never drops the rest of a batch |
+| `callbackDestination`, `memoryDestination` | info | In-process integrations and tests |
 
-Delivery is asynchronous and bounded to a queue of 10 000 events. Overflow is counted and dropped. A failing sink never affects requests.
+Delivery is asynchronous and bounded to a queue of 10 000 events. Overflow is counted and dropped. A failing destination never affects requests.
+
+Events, enforcers and store writes run after the response. A serverless host can freeze the function as soon as the
+response is sent, which would hold that work until a later request wakes the copy. The fetch and Hono adapters hand
+it to the host's `waitUntil`. Cloudflare Workers pass one to the handler. Netlify puts one on the context it passes.
+Vercel keeps one in its request context, which the Express adapter uses as well. AWS Lambda has none, so on Lambda the
+adapter finishes the work before it returns the response, for at most 3 seconds. When a delivery takes longer, that
+copy stops waiting until it finishes, so a stuck destination never slows later requests. On a Lambda Web Function
+events arrived within a second of the response with no further requests, so nothing waits there. On Lambda the adapter also creates the engine while the module loads, because
+Lambda runs that phase with more CPU than requests get.
 
 ## 9. Operational guarantees (tested)
 
@@ -516,6 +528,8 @@ Delivery is asynchronous and bounded to a queue of 10 000 events. Overflow is co
 | Tokens are attributed across IP and user agent changes | `bait_file_honeytoken_is_attributed_across_sessions` |
 | Decoys look like the app on the wire | the wire tests in `packages/express/test` and `packages/hono/test` and the list of attacker assumptions in [THREAT_MODEL.md](THREAT_MODEL.md#21-what-every-adversary-is-assumed-to-do) |
 | Bait from before a rotation is still caught | `what_the_previous_secret_planted_is_still_caught` |
+| A proxy that the setting does not list is never contained | `a_proxy_missing_from_trusted_proxies_is_never_contained` and `behind a proxy that clientAddress does not list, attacks are reported and no one is contained` |
+| Events reach destinations on serverless hosts | `work after the response goes to the host waitUntil on Netlify and Vercel` and `on AWS Lambda, delivery finishes before the response is returned, for at most 3 seconds`, plus live checks on each host |
 
 ## 10. Performance
 
@@ -529,7 +543,11 @@ These figures were measured in Node 24 on a Windows laptop.
 | The same two POSTs with a previous secret set | about 70 µs and 215 µs |
 
 Most of that time is spent on the JSON envelope and pattern matching.
-The WASM module is about 320 KiB and is compiled once per process.
+The WASM module is about 570 KiB and is compiled once per process.
+
+On AWS Lambda (arm64, Node.js 24, 128 MB, behind a function URL) a cold copy's first request took about 0.3 seconds
+longer with Lurensic than the same Hono app without it, averaged over three cold starts each. Its init phase took
+about 20 ms longer. Warm requests showed no measurable difference.
 
 The next planned optimisations are a binary envelope and Aho-Corasick matching for the payload tables.
 
@@ -537,10 +555,10 @@ The next planned optimisations are a binary envelope and Aho-Corasick matching f
 
 | Option | Default | Description |
 |---|---|---|
-| `onDetect` | none | `(event) => void | Promise<void>`, called off the request path with each detection and session event. Added next to `sinks`, never in place of them. The main way an app acts on a detection |
+| `onDetect` | none | `(event) => void | Promise<void>`, called off the request path with each detection and session event. Added next to `destinations`, never in place of them. The main way an app acts on a detection |
 | `detectSeverity` | `low` | The lowest severity passed to `onDetect` |
 | `subject` (each adapter) | none | A function that returns the app's id for the sender, copied into every event as `subject`. Express passes `req` and calls it again when the response finishes. The fetch and Hono adapters pass the raw `Request` and the platform |
-| `secret` | `LURENSIC_SECRET` | At least 32 characters. Without it in production Lurensic disables itself and warns. In development a temporary secret is used. |
+| `secret` | `LURENSIC_SECRET` | At least 32 characters. Without it Lurensic disables itself and warns in production and on Cloudflare Workers, AWS Lambda and Vercel deployments. In local development a temporary secret is used. |
 | `previousSecret` | `LURENSIC_SECRET_PREVIOUS` | The secret used before the last rotation. Only checked against, never used to make anything. One that is shorter than 32 characters or equal to `secret` is reported and ignored |
 | `mode` | `LURENSIC_MODE` or `observe` | `observe` or `protect` |
 | `enabled` | `true` | `LURENSIC_DISABLED=1` also disables Lurensic |
@@ -552,9 +570,9 @@ The next planned optimisations are a binary envelope and Aho-Corasick matching f
 | `tarpit` | `false` | `true` or `{ minMs, maxMs }` |
 | `thresholds` | `{ suspicious: 30, flagged: 70 }` | |
 | `ignorePaths` | `[]` | Paths skipped entirely, such as health checks and static assets |
-| `clientAddress` | `LURENSIC_PROXY`, else `render` when `RENDER=true`, else none | A preset (`cloudflare`, `render` or `none`) or `{ trustedProxies, cloudflare, cloudflareRanges }`. The core resolves the client address from the peer and trusted headers. See [Behind a proxy or CDN](guides/behind-a-proxy.md). |
+| `clientAddress` | `LURENSIC_PROXY`, else `render` when `RENDER=true`, else `lambda-web` when `AWS_LAMBDA_HTTP_ENDPOINT` is set, else none | A preset (`cloudflare`, `render`, `lambda-web` or `none`) or `{ trustedProxies, cloudflare, cloudflareRanges }`. The core resolves the client address from the peer and trusted headers. `none` also says nothing is in front of the app, which turns off the unlisted proxy check. See [Behind a proxy or CDN](guides/behind-a-proxy.md). |
 | `ipLogging` | `raw` | `raw`, `hashed` (keyed per deployment) or `omit` |
-| `sinks` | `[consoleSink()]` | |
+| `destinations` | `[consoleDestination()]` | Called `sinks` before 0.4.0. That name still works |
 | `containment` | `LURENSIC_CONTAINMENT` or off | `true`, or `{ trigger, action, ttlSeconds, allow, maxEntries, shadowCacheBytes }` with defaults `tripwire`, `shadow`, 86400, `[]`, 10000, 4 MiB |
 | `enforcers` | `[]` | Where contained machines are enforced besides Lurensic, such as `blocklistFile` or `webhookEnforcer`. See [Blocking at your firewall or CDN](guides/firewall.md) |
 | `store` | none | A key-value store shared by every instance, such as Workers KV, Deno KV, Netlify Blobs or a Redis client. It shares containment and who fetched each planted file. On Workers a binding named `LURENSIC_STORE` is used by itself. A function receives the bindings. See [the store](guides/choose-your-setup.md#the-store) |

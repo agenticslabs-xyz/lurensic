@@ -13,7 +13,7 @@ const BROWSER = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6) AppleWebKit/605.1.
 async function start(lurensicOptions, demo = {}) {
   const log = [];
   const app = createApp(
-    { secret: SECRET, sinks: [], logger: { warn() {} }, ...lurensicOptions },
+    { secret: SECRET, destinations: [], logger: { warn() {} }, ...lurensicOptions },
     { plantedBugs: true, accessLog: (r) => log.push(r), ...demo },
   );
   const server = await new Promise((r) => {

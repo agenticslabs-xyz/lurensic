@@ -51,15 +51,27 @@ first request, so the line appears then. A health check usually sends one straig
 Lurensic is behind a proxy it does not know about. Set `LURENSIC_PROXY` or `clientAddress`, see
 [Behind a proxy or CDN](behind-a-proxy.md).
 
-**No events at all.** Lurensic is mounted after the route that answered, or the sink filters by severity.
-`consoleSink()` shows `low` and above by default. Mount Lurensic before your routes and static file middleware.
+**No events at all.** Lurensic is mounted after the route that answered, or the destination filters by severity.
+`consoleDestination()` shows `low` and above by default. Mount Lurensic before your routes and static file middleware.
 
 **Bodies are not inspected.** Lurensic is mounted before the body parsers. Mount it after `express.json()` and
 `express.urlencoded()`.
 
 **"The client address is unknown on this runtime".** The fetch or Hono adapter could not find the visitor's address,
-so Lurensic lets requests through untouched. This happens on hosts such as Vercel and Netlify, whose runtime does not
-report it. Pass `clientIp` as shown in [Choose your setup](choose-your-setup.md#aws-lambda-vercel-and-netlify-functions).
+so Lurensic lets requests through untouched. This happens on Vercel, whose runtime does not report it. Pass `clientIp`
+as shown in [Vercel](choose-your-setup.md#vercel).
+
+**"Requests from … carry forwarding headers, so it looks like a proxy that clientAddress does not list".** A proxy or
+load balancer forwards requests to the app, but `clientAddress` does not list it, so every visitor arrives with its
+address. Lurensic keeps reporting attacks but contains no one at that address, because that would cut everybody off.
+Add the proxy's address or network to `clientAddress.trustedProxies`, as shown in
+[Behind a proxy or CDN](behind-a-proxy.md#configuration). Behind an AWS Application Load Balancer that is the VPC's
+range, such as `172.31.0.0/16` in a default VPC. If nothing sits in front of the app, set `clientAddress: 'none'` or
+`LURENSIC_PROXY=none`. Attack tools often send `X-Forwarded-For` themselves, so the warning can also appear for an app
+that is reached directly on a private network.
+
+**A webhook receives the same event twice.** A webhook that fails or times out is sent once more, so a slow receiver
+can see an event twice. Every event carries a unique `id`. Ignore an `id` you have already handled.
 
 **Lurensic does nothing on Cloudflare Workers.** Look in the Worker's logs for a `[lurensic]` line. Without
 `LURENSIC_SECRET` Lurensic switches itself off on Workers, even during `wrangler dev`. Set it with

@@ -6,11 +6,11 @@
 import { appendFile, readFile, rename, writeFile } from 'node:fs/promises';
 import { formatBlocklist, type BlocklistFormat } from './enforce.js';
 import { randomHex, unref } from './platform.js';
-import type { ContainedMachine, Enforcer, Severity, Sink } from './types.js';
+import type { ContainedMachine, Enforcer, Severity, Destination } from './types.js';
 
 /** Append JSON lines to a file. The file is created with owner-only permissions. */
-export function fileSink(opts: { path: string; minSeverity?: Severity }): Sink {
-  if (!opts?.path) throw new TypeError('fileSink requires a `path` option');
+export function fileDestination(opts: { path: string; minSeverity?: Severity }): Destination {
+  if (!opts?.path) throw new TypeError('fileDestination requires a `path` option');
   return {
     name: 'file',
     minSeverity: opts.minSeverity ?? 'info',
@@ -107,3 +107,6 @@ export function blocklistFile(opts: {
     },
   };
 }
+
+/** @deprecated Renamed to `fileDestination` in 0.4.0. */
+export const fileSink = fileDestination;

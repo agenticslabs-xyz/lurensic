@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { lurensic } from '@agenticslabs/lurensic-hono';
 
 const app = new Hono();
-app.use(lurensic({ secret: process.env.LURENSIC_SECRET, mode: 'protect', sinks: [], logger: { warn() {} } }));
+app.use(lurensic({ secret: process.env.LURENSIC_SECRET, mode: 'protect', destinations: [], logger: { warn() {} } }));
 app.get('/', (c) => c.html('<!doctype html><html><body><h1>Shop</h1></body></html>'));
 
 const env = { incoming: { socket: { remoteAddress: '203.0.113.9' } } };

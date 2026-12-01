@@ -8,7 +8,7 @@ import { lurensic } from '@agenticslabs/lurensic-hono';
 
 function instance() {
   const app = new Hono();
-  app.use(lurensic({ clientIp: (request) => request.headers.get('x-test-ip') ?? undefined, sinks: [], logger: { warn() {} } }));
+  app.use(lurensic({ clientIp: (request) => request.headers.get('x-test-ip') ?? undefined, destinations: [], logger: { warn() {} } }));
   app.get('/', (c) => c.html('<!doctype html><html><body>Home</body></html>'));
   app.notFound((c) => c.json({ error: 'not found' }, 404));
   return app;

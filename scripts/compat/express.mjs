@@ -8,7 +8,7 @@ import { lurensic } from '@agenticslabs/lurensic-express';
 const express = process.env.EXPRESS === 'express4' ? express4 : express5;
 const app = express();
 app.use(express.json());
-const mw = lurensic({ secret: process.env.LURENSIC_SECRET, mode: 'protect', sinks: [], logger: { warn() {} } });
+const mw = lurensic({ secret: process.env.LURENSIC_SECRET, mode: 'protect', destinations: [], logger: { warn() {} } });
 app.use(mw);
 app.get('/', (req, res) => res.type('html').send('<!doctype html><html><body><h1>Shop</h1></body></html>'));
 app.get('/api/products', (req, res) => res.json({ products: [] }));

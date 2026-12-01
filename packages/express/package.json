@@ -1,6 +1,6 @@
 {
   "name": "@agenticslabs/lurensic-express",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Lurensic middleware for Express. It detects AI agents and automated attackers with tripwires that instructions to the agent cannot get around. It also secures AI agents with canaries that report a leaked prompt.",
   "license": "Apache-2.0",
   "author": "Agentics Labs (https://agenticslabs.xyz)",

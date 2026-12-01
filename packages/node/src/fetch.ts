@@ -20,7 +20,8 @@ export interface FetchAdapterOptions extends LurensicOptions {
    * Find the client address yourself. Prefer `clientAddress`, which lets
    * Lurensic do it safely. Without either, the address comes from the runtime.
    * That is `CF-Connecting-IP` on Cloudflare Workers, the connection's
-   * address on Deno, Bun and @hono/node-server, and nothing elsewhere.
+   * address on Deno, Bun and @hono/node-server, Netlify's `context.ip`, the
+   * source address on AWS Lambda, and nothing elsewhere.
    */
   clientIp?: (request: Request, platform: unknown) => string | undefined;
   /**
@@ -80,12 +81,31 @@ export function lurensicContext(request: Request): LurensicContext | undefined {
 
 const isWorkers = (): boolean => (globalThis as { navigator?: { userAgent?: string } }).navigator?.userAgent === 'Cloudflare-Workers';
 
+type WaitUntil = (p: Promise<unknown>) => void;
+
+/** The context Netlify Functions pass next to the request. Hono's Netlify adapter wraps it as `{ context }`. */
+interface NetlifyContext {
+  ip?: unknown;
+  requestId?: unknown;
+  waitUntil?: unknown;
+}
+
+function netlifyContext(platform: unknown): NetlifyContext | undefined {
+  if (!platform || typeof platform !== 'object') return undefined;
+  const isNetlify = (c: unknown): c is NetlifyContext =>
+    !!c && typeof c === 'object' && typeof (c as NetlifyContext).requestId === 'string' && 'geo' in c && 'site' in c;
+  if (isNetlify(platform)) return platform;
+  const inner = (platform as { context?: unknown }).context;
+  return isNetlify(inner) ? inner : undefined;
+}
+
 /**
  * The connection's address, from whatever the runtime passes next to the
  * request. Deno passes `{ remoteAddr }`, Bun passes its server, which has
- * `requestIP()`, and @hono/node-server passes `{ incoming }`. On Cloudflare
- * Workers, Cloudflare sets `CF-Connecting-IP` itself and replaces any value
- * a client sends, so it is the connection's address.
+ * `requestIP()`, and @hono/node-server passes `{ incoming }`. Netlify passes a
+ * context whose `ip` Netlify sets itself. On Cloudflare Workers, Cloudflare
+ * sets `CF-Connecting-IP` itself and replaces any value a client sends, so it
+ * is the connection's address.
  */
 export function peerAddress(request: Request, platform: unknown): string {
   try {
@@ -93,19 +113,56 @@ export function peerAddress(request: Request, platform: unknown): string {
       remoteAddr?: { hostname?: string };
       requestIP?: (r: Request) => { address?: string } | null;
       incoming?: { socket?: { remoteAddress?: string } };
-      event?: { requestContext?: { http?: { sourceIp?: string }; identity?: { sourceIp?: string } } };
+      event?: { requestContext?: { http?: { sourceIp?: string }; identity?: { sourceIp?: string }; elb?: unknown } };
     } | null;
     if (p?.remoteAddr?.hostname) return p.remoteAddr.hostname;
     if (typeof p?.requestIP === 'function') return p.requestIP(request)?.address ?? '';
     if (p?.incoming?.socket?.remoteAddress) return p.incoming.socket.remoteAddress;
-    // AWS Lambda through Hono's adapter. API Gateway sets the source address.
+    // AWS Lambda through Hono's adapter. API Gateway and function URLs set the source address.
     const rc = p?.event?.requestContext;
     if (rc?.http?.sourceIp || rc?.identity?.sourceIp) return rc.http?.sourceIp ?? rc.identity?.sourceIp ?? '';
+    // An Application Load Balancer adds the address it received the request
+    // from to the end of X-Forwarded-For, after anything the client sent.
+    if (rc?.elb) return request.headers.get('x-forwarded-for')?.split(',').pop()?.trim() ?? '';
+    const netlify = netlifyContext(platform);
+    if (netlify) return typeof netlify.ip === 'string' ? netlify.ip : '';
     if (isWorkers() || 'cf' in request) return request.headers.get('cf-connecting-ip') ?? '';
   } catch {
     /* fall through */
   }
   return '';
+}
+
+/**
+ * How the host lets work finish after the response is sent. Cloudflare
+ * Workers pass it to the adapter directly. Netlify Functions put it on their
+ * context. Vercel Functions keep it in a request context on `globalThis`,
+ * which is where `waitUntil` from `@vercel/functions` reads it.
+ */
+export function hostWaitUntil(platform: unknown): WaitUntil | undefined {
+  try {
+    const netlify = netlifyContext(platform);
+    if (netlify && typeof netlify.waitUntil === 'function') return (netlify.waitUntil as WaitUntil).bind(netlify);
+    const vercel = (globalThis as Record<symbol, { get?: () => { waitUntil?: unknown } | undefined } | undefined>)[Symbol.for('@vercel/request-context')];
+    const ctx = vercel?.get?.();
+    if (ctx && typeof ctx.waitUntil === 'function') return (ctx.waitUntil as WaitUntil).bind(ctx);
+  } catch {
+    /* no host hook */
+  }
+  return undefined;
+}
+
+/**
+ * AWS Lambda freezes the process as soon as the handler returns, so work left
+ * for later only runs when the next request thaws it. Without a `waitUntil`,
+ * Lurensic finishes delivery before it returns, for at most this long.
+ */
+const FREEZE_FLUSH_MS = 3000;
+
+function freezesAfterResponse(): boolean {
+  const env = processEnv();
+  // A Lambda Web Function runs a server that keeps going between requests.
+  return Boolean(env.AWS_LAMBDA_FUNCTION_NAME) && !env.AWS_LAMBDA_HTTP_ENDPOINT;
 }
 
 /** Lurensic settings from Cloudflare Workers bindings, which arrive with each request instead of in process.env. */
@@ -215,6 +272,16 @@ export class FetchGuard {
 
   constructor(private readonly options: FetchAdapterOptions = {}) {
     this.engine = options.instance;
+    // AWS Lambda runs module loading with more CPU than requests get, and its
+    // settings are all in process.env by then. Creating the engine now takes
+    // that work off the first request, which at 128 MB saves about a second.
+    if (!this.engine && freezesAfterResponse() && typeof options.store !== 'function') {
+      try {
+        this.lurensic();
+      } catch {
+        /* created on the first request instead */
+      }
+    }
   }
 
   /**
@@ -255,7 +322,8 @@ export class FetchGuard {
     return contexts.get(request);
   }
 
-  async handle(request: Request, platform: unknown, next: Next, waitUntil?: (p: Promise<unknown>) => void): Promise<Response> {
+  async handle(request: Request, platform: unknown, next: Next, waitUntil?: WaitUntil): Promise<Response> {
+    const keep = waitUntil ?? hostWaitUntil(platform);
     let k: Lurensic;
     let info: HttpRequest;
     let verdict: Verdict;
@@ -302,7 +370,7 @@ export class FetchGuard {
         if (action.body !== '') headers.set('content-length', String(encoder.encode(action.body).byteLength));
         const res = new Response(action.body === '' ? null : action.body, { status: action.status, headers });
         k.response(info, action.status);
-        this.background(k, waitUntil);
+        await this.finish(k, keep);
         return res;
       } catch {
         /* fall through to the app */
@@ -311,18 +379,19 @@ export class FetchGuard {
 
     const started = performance.now();
     const res = await next(request);
+    let out = res;
     try {
       const facts: ResponseFacts = {
         elapsedMs: performance.now() - started,
         headers: verdict.profile ? allHeaders(res.headers) : contentType(res.headers),
         all: verdict.profile,
       };
-      return await this.afterResponse(k, info, verdict, res, facts);
+      out = await this.afterResponse(k, info, verdict, res, facts);
     } catch {
-      return res;
-    } finally {
-      this.background(k, waitUntil);
+      out = res;
     }
+    await this.finish(k, keep);
+    return out;
   }
 
   /** Lurensic's view of the request. The app still receives the original, unread body. */
@@ -345,6 +414,7 @@ export class FetchGuard {
     return {
       ip: this.options.clientIp?.(request, platform) ?? peer,
       ...(this.resolveInCore && { peer }),
+      ...(peer && { socket: peer }),
       ...(subject !== undefined && { subject }),
       method: request.method,
       host: request.headers.get('host') ?? url.host,
@@ -401,7 +471,7 @@ export class FetchGuard {
     try {
       (this.options.logger ?? console).warn(
         '[lurensic] The client address is unknown on this runtime, so Lurensic lets requests through untouched. ' +
-          'Pass clientIp, for example clientIp: (request) => request.headers.get("x-nf-client-connection-ip") on Netlify. ' +
+          'Pass clientIp, for example clientIp: (request) => request.headers.get("x-forwarded-for")?.split(",")[0].trim() on Vercel. ' +
           'See docs/guides/choose-your-setup.md.',
       );
     } catch {
@@ -409,11 +479,39 @@ export class FetchGuard {
     }
   }
 
-  /** On Cloudflare Workers, events and enforcers finish after the response is sent. */
-  private background(k: Lurensic, waitUntil?: (p: Promise<unknown>) => void): void {
-    if (!waitUntil) return;
+  /**
+   * Events, enforcers and store writes run after the response. Where the host
+   * offers `waitUntil` they finish in the background. On AWS Lambda, which
+   * freezes the process once the handler returns, they finish first, for at
+   * most FREEZE_FLUSH_MS. Elsewhere the process keeps running, so nothing waits.
+   */
+  /** A delivery on AWS Lambda hit FREEZE_FLUSH_MS and has not finished yet. */
+  private stalled = false;
+
+  private async finish(k: Lurensic, keep: WaitUntil | undefined): Promise<void> {
     try {
-      waitUntil(k.flush());
+      if (keep) {
+        keep(k.flush());
+        return;
+      }
+      if (!freezesAfterResponse()) return;
+      // A delivery that hit the limit is still running. Waiting for it again
+      // would hold every later response on this copy, events or not.
+      if (this.stalled) return;
+      // The timer keeps the process alive on purpose. A delivery that hangs
+      // without open sockets leaves nothing else running, and Node would exit
+      // before the limit. It is cleared as soon as the race settles.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const flushed = k.flush();
+      const done = await Promise.race([flushed.then(() => true), new Promise<false>((r) => (timer = setTimeout(() => r(false), FREEZE_FLUSH_MS)))]);
+      clearTimeout(timer);
+      if (!done) {
+        const clear = (): void => {
+          this.stalled = false;
+        };
+        this.stalled = true;
+        flushed.then(clear, clear);
+      }
     } catch {
       /* fail open */
     }
@@ -438,7 +536,7 @@ export function lurensic(app: FetchHandler | { fetch: FetchHandler }, options: F
   const handler = (typeof app === 'function' ? app : app.fetch.bind(app)) as (request: Request, ...rest: unknown[]) => Response | Promise<Response>;
   const wrapped = {
     fetch(request: Request, ...rest: unknown[]): Promise<Response> {
-      const ctx = rest[1] as { waitUntil?: (p: Promise<unknown>) => void } | undefined;
+      const ctx = rest[1] as { waitUntil?: WaitUntil } | undefined;
       const waitUntil = typeof ctx?.waitUntil === 'function' ? ctx.waitUntil.bind(ctx) : undefined;
       return guard.handle(request, rest[0], async (req) => handler(req, ...rest), waitUntil);
     },

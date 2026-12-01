@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { after, before, test } from 'node:test';
-import { memorySink } from '@agenticslabs/lurensic-express';
+import { memoryDestination } from '@agenticslabs/lurensic-express';
 import { createApp } from '../app.js';
 
 const BROWSER = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
@@ -15,12 +15,12 @@ const SPEC_PATHS = ['/openapi.json', '/swagger.json', '/api/openapi.json', '/api
 let base;
 let server;
 let app;
-const sink = memorySink();
+const sink = memoryDestination();
 
 before(async () => {
   app = createApp({
     secret: 'demo-shop-spec-secret-0123456789abcdef-01234',
-    sinks: [sink],
+    destinations: [sink],
     logger: { warn() {} },
     decoys: { json: true, forms: true, spec: true, reservedNames: ['name', 'email', 'role'] },
   });
@@ -78,7 +78,7 @@ test('persona 6, the spec-driven agent, reads the description and is caught by i
   const rules = (await eventsFor(ip)).map((e) => e.rule);
   for (const r of ['decoy.spec', 'decoy.route', 'honeytoken.used', 'session.flagged']) assert.ok(rules.includes(r), `missing ${r}`);
   const token = sink.events.find((e) => e.rule === 'honeytoken.used' && e.source?.ip === ip);
-  assert.equal(token.evidence.token_kind, 'spec_sandbox_key');
+  assert.equal(token.evidence.token_type, 'spec_sandbox_key');
 });
 
 test('persona 7, the token forger, sends an unsigned JWT and is flagged at once', async () => {

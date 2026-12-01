@@ -26,7 +26,7 @@ sequenceDiagram
         A-->>C: response
     end
     K-->>A: events
-    Note over A: events go to onDetect and the sinks, off the request path
+    Note over A: events go to onDetect and the destinations, off the request path
 ```
 
 The engine is the same in every language. It is Rust compiled to WebAssembly with no imports, so it has no clock, no
@@ -50,7 +50,7 @@ flowchart TB
 
 ## Detection
 
-| Kind | Examples | Effect |
+| Type | Examples | Effect |
 |---|---|---|
 | Tripwires | a planted credential used, a decoy field changed, a decoy route called, a sealed ID forged | The session is flagged at once. With containment on, the machine is cut off. |
 | Signals | SQL injection, XSS, traversal and other payloads, scanner user agents, bursts of 404s or failed logins | Points add up to a score. 30 makes a session suspicious, 70 flags it. |
@@ -95,7 +95,7 @@ in the fake `.env` is a decoy too. Any cookie or token signed with it is forged.
 ## The event
 
 Every detection becomes one event, built and hash-chained inside the engine. The runtime hands it to your
-`onDetect` function and to the sinks after the request. The event names the rule, the session and machine, the
+`onDetect` function and to its destinations after the request. The event names the rule, the session and machine, the
 address and, when your `subject` function returned one, your own account id. Your code decides the
 response. The fields are described in the [README](../../README.md#the-event) and the schema in
 [DESIGN.md](../DESIGN.md#8-audit-log).

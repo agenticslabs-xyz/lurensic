@@ -6,16 +6,16 @@ export type SessionState = 'clean' | 'suspicious' | 'flagged';
 
 export const SEVERITY_RANK: Record<Severity, number> = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
 
-/** One Lurensic audit event (schema `lurensic.event/v1`). */
+/** One Lurensic audit event (schema `lurensic.event/v2`). */
 export interface LurensicEvent {
-  schema: 'lurensic.event/v1';
+  schema: 'lurensic.event/v2';
   id: string;
   seq: number;
   ts: string;
   deployment: string;
   instance: string;
   mode: Mode;
-  kind: 'detection' | 'session' | 'system';
+  type: 'detection' | 'session' | 'system';
   /** Rule id, e.g. `honeytoken.used`, `canary.used`, `payload.sqli`, `session.flagged`. */
   rule: string;
   title: string;
@@ -53,7 +53,7 @@ export interface LurensicEvent {
 }
 
 /**
- * A sink receives batches of events. `line` is the exact JSON line produced by
+ * A destination receives batches of events. `line` is the exact JSON line produced by
  * the core. Write it verbatim to keep the hash chain verifiable.
  */
 export interface EventRecord {
@@ -61,13 +61,17 @@ export interface EventRecord {
   event: LurensicEvent;
 }
 
-export interface Sink {
+/** Somewhere Lurensic sends events, such as stdout, a file, a webhook or Slack. */
+export interface Destination {
   name: string;
-  /** Only events at or above this severity reach the sink. */
+  /** Only events at or above this severity reach the destination. */
   minSeverity: Severity;
   write(records: EventRecord[]): Promise<void>;
   close?(): Promise<void>;
 }
+
+/** @deprecated Renamed to `Destination` in 0.4.0. */
+export type Sink = Destination;
 
 /** Framework-neutral view of an HTTP request. */
 export interface HttpRequest {
@@ -91,6 +95,13 @@ export interface HttpRequest {
    * forwarding headers, following `clientAddress`, and `ip` is ignored.
    */
   peer?: string;
+  /**
+   * The address of the connection itself, whatever `ip` and `peer` say.
+   * Adapters pass it whenever they know it. Lurensic compares it with the
+   * client address to notice a proxy that `clientAddress` does not list, and
+   * then contains no one, because every visitor would share the proxy's address.
+   */
+  socket?: string;
   /**
    * Your app's id for the sender, such as an account id. It is copied into
    * every event the request produces, so never pass a cookie, token or
@@ -199,7 +210,7 @@ export interface LurensicOptions {
    * as locking an account, blocking an address or alerting someone. It runs
    * off the request path, in order, and an error it throws never reaches a
    * request. Receives `detection` and `session` events at or above
-   * `detectSeverity`. The other sinks still run.
+   * `detectSeverity`. The other destinations still run.
    */
   onDetect?: (event: LurensicEvent) => void | Promise<void>;
   /** The lowest severity passed to `onDetect`. Default `low`. */
@@ -292,15 +303,19 @@ export interface LurensicOptions {
    * Adapters then pass `peer`. This matters for containment, because a
    * trusted forged header would let an attacker get an innocent address blocked.
    *
-   * Use a preset name (`'cloudflare'`, `'render'` or `'none'`) or write the
-   * setting out. Without this option Lurensic reads `LURENSIC_PROXY`, and on
-   * Render, where `RENDER=true`, it uses the Render preset by itself.
+   * Use a preset name (`'cloudflare'`, `'render'`, `'lambda-web'` or `'none'`)
+   * or write the setting out. Without this option Lurensic reads
+   * `LURENSIC_PROXY`. On Render, where `RENDER=true`, it uses the Render preset
+   * by itself. On an AWS Lambda Web Function, where `AWS_LAMBDA_HTTP_ENDPOINT`
+   * is set, it uses the lambda-web preset by itself.
    */
   clientAddress?: ClientAddressPreset | ClientAddressSetting;
   /** How client IPs appear in events. Default `raw`. */
   ipLogging?: 'raw' | 'hashed' | 'omit';
   /** Where events go. The default writes JSON lines to stdout for `low` and above. */
-  sinks?: Sink[];
+  destinations?: Destination[];
+  /** @deprecated Renamed to `destinations` in 0.4.0. Used only when `destinations` is not set. */
+  sinks?: Destination[];
   /**
    * Cut machines that trip a tripwire off from the application. Off by
    * default. `true` uses the defaults. Also read from LURENSIC_CONTAINMENT (on, shadow or block). Enforced in protect mode only. In
@@ -346,6 +361,9 @@ export interface LurensicStats {
   deployment: string | null;
   events: number;
   dropped: number;
+  /** Deliveries a destination failed. */
+  destinationErrors: number;
+  /** @deprecated Renamed to `destinationErrors` in 0.4.0. The same count. */
   sinkErrors: number;
   /** Machines handed to enforcers. */
   enforced: number;

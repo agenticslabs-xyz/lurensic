@@ -9,5 +9,5 @@ import { fromBase64 } from './platform.js';
 setEngine(() => fromBase64(ENGINE_BASE64));
 
 export * from './universal.js';
-export { blocklistFile, fileSink } from './files.js';
+export { blocklistFile, fileDestination, fileSink } from './files.js';
 export { formatChecks, runDoctor, type Check, type CheckStatus, type DoctorOptions } from './doctor.js';

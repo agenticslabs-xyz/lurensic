@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
-import { BUILD_ID, escapeSlack, formatSlack, Lurensic, memorySink, PACKAGE_VERSION, verifyChain, webhookSink } from '../dist/index.js';
+import { BUILD_ID, escapeSlack, formatSlack, Lurensic, memoryDestination, PACKAGE_VERSION, verifyChain, webhookDestination } from '../dist/index.js';
 
 const SECRET = 'node-test-secret-0123456789abcdef-0123456789';
 const quiet = { warn() {} };
@@ -21,7 +21,7 @@ function request(overrides = {}) {
 
 test('bad configuration disables Lurensic instead of throwing', () => {
   const warnings = [];
-  const k = new Lurensic({ secret: 'too-short', logger: { warn: (m) => warnings.push(m) }, sinks: [] });
+  const k = new Lurensic({ secret: 'too-short', logger: { warn: (m) => warnings.push(m) }, destinations: [] });
   assert.equal(k.isEnabled, false);
   const v = k.inspect(request({ path: '/.env' }));
   assert.deepEqual(v.action, { type: 'pass' });
@@ -31,7 +31,7 @@ test('bad configuration disables Lurensic instead of throwing', () => {
 test('LURENSIC_DISABLED=1 switches Lurensic off', () => {
   process.env.LURENSIC_DISABLED = '1';
   try {
-    const k = new Lurensic({ secret: SECRET, mode: 'protect', sinks: [], logger: quiet });
+    const k = new Lurensic({ secret: SECRET, mode: 'protect', destinations: [], logger: quiet });
     assert.equal(k.isEnabled, false);
     assert.deepEqual(k.inspect(request({ path: '/.env' })).action, { type: 'pass' });
   } finally {
@@ -44,7 +44,7 @@ test('production without a secret disables Lurensic with a clear warning', () =>
   process.env.NODE_ENV = 'production';
   try {
     const warnings = [];
-    const k = new Lurensic({ sinks: [], logger: { warn: (m) => warnings.push(m) } });
+    const k = new Lurensic({ destinations: [], logger: { warn: (m) => warnings.push(m) } });
     assert.equal(k.isEnabled, false);
     assert.match(warnings[0], /LURENSIC_SECRET is not set/);
   } finally {
@@ -52,8 +52,42 @@ test('production without a secret disables Lurensic with a clear warning', () =>
   }
 });
 
+test('without a secret, hosts that run many copies keep Lurensic off, as production does', () => {
+  // Each copy would invent its own temporary secret, so bait from one copy would mean nothing to the next.
+  for (const env of [{ AWS_LAMBDA_FUNCTION_NAME: 'shop' }, { VERCEL_ENV: 'production' }, { VERCEL_ENV: 'preview' }]) {
+    const warnings = [];
+    const k = new Lurensic({ env, destinations: [], logger: { warn: (m) => warnings.push(m) } });
+    assert.equal(k.isEnabled, false, JSON.stringify(env));
+    assert.match(warnings[0], /LURENSIC_SECRET is not set/);
+  }
+  // Local development, including a `vercel dev` environment, still gets a temporary secret.
+  for (const env of [{}, { VERCEL_ENV: 'development' }]) {
+    assert.equal(new Lurensic({ env, destinations: [], logger: quiet }).isEnabled, true, JSON.stringify(env));
+  }
+});
+
+test('on Cloudflare Workers, which now have a process object, Lurensic still stays off without a secret and logs JSON through the console', async () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'Cloudflare-Workers' }, configurable: true });
+  const logged = [];
+  const log = console.log;
+  console.log = (line) => logged.push(line);
+  try {
+    assert.equal(new Lurensic({ env: {}, destinations: [], logger: quiet }).isEnabled, false);
+    const { consoleDestination } = await import('../dist/index.js');
+    const k = new Lurensic({ secret: SECRET, mode: 'protect', destinations: [consoleDestination({ minSeverity: 'info' })], logger: quiet });
+    k.inspect({ ip: '198.51.100.9', method: 'GET', host: 'shop.example.com', path: '/.env', query: '', headers: [['user-agent', 'curl/8']] });
+    await k.flush();
+    assert.ok(logged.length > 0 && logged.every((l) => l.startsWith('{"schema":"lurensic.event/v2"')), 'each event is one JSON line on the console');
+  } finally {
+    console.log = log;
+    if (saved) Object.defineProperty(globalThis, 'navigator', saved);
+    else delete globalThis.navigator;
+  }
+});
+
 test('internal faults never escape to the caller', () => {
-  const k = new Lurensic({ secret: SECRET, sinks: [], logger: quiet });
+  const k = new Lurensic({ secret: SECRET, destinations: [], logger: quiet });
   // Simulate a corrupted core.
   k['core'].call = () => {
     throw new Error('boom');
@@ -63,9 +97,9 @@ test('internal faults never escape to the caller', () => {
   assert.equal(k.stats().faults, 2);
 });
 
-test('events flow to sinks and form a verifiable chain', async () => {
-  const mem = memorySink();
-  const k = new Lurensic({ secret: SECRET, sinks: [mem], logger: quiet });
+test('events flow to destinations and form a verifiable chain', async () => {
+  const mem = memoryDestination();
+  const k = new Lurensic({ secret: SECRET, destinations: [mem], logger: quiet });
   k.inspect(request({ path: '/.env', headers: [['user-agent', 'nuclei']] }));
   k.inspect(request({ query: 'q=1%27%20OR%20%271%27%3D%271', headers: [['user-agent', 'nuclei']] }));
   await k.flush();
@@ -80,9 +114,9 @@ test('events flow to sinks and form a verifiable chain', async () => {
   assert.deepEqual(await verifyChain(removed), { ok: false, line: 3, reason: 'chain broken (event missing, reordered or inserted)' });
 });
 
-test('sinks filter by severity', async () => {
-  const highOnly = memorySink('high');
-  const k = new Lurensic({ secret: SECRET, sinks: [highOnly], logger: quiet });
+test('destinations filter by severity', async () => {
+  const highOnly = memoryDestination('high');
+  const k = new Lurensic({ secret: SECRET, destinations: [highOnly], logger: quiet });
   k.inspect(request({ path: '/.env' })); // medium
   await k.flush();
   assert.equal(highOnly.events.length, 0);
@@ -104,8 +138,8 @@ test('slack formatting neutralises attacker-controlled text', () => {
   assert.ok(!msg.includes('<!channel>'));
 });
 
-test('webhook sink enforces https, signs requests and does not follow redirects', async () => {
-  assert.throws(() => webhookSink({ url: 'http://example.com/hook' }), /must use https/);
+test('webhook destination enforces https, signs requests and does not follow redirects', async () => {
+  assert.throws(() => webhookDestination({ url: 'http://example.com/hook' }), /must use https/);
 
   const received = [];
   const server = createServer((req, res) => {
@@ -119,7 +153,7 @@ test('webhook sink enforces https, signs requests and does not follow redirects'
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const url = `http://127.0.0.1:${server.address().port}/hook`;
   try {
-    const k = new Lurensic({ secret: SECRET, sinks: [webhookSink({ url, secret: 'whsec', minSeverity: 'info' })], logger: quiet });
+    const k = new Lurensic({ secret: SECRET, destinations: [webhookDestination({ url, secret: 'whsec', minSeverity: 'info' })], logger: quiet });
     k.inspect(request({ path: '/.env' }));
     await k.flush();
     assert.equal(received.length, 1);
@@ -134,8 +168,8 @@ test('webhook sink enforces https, signs requests and does not follow redirects'
 });
 
 test('seal and verify', async () => {
-  const mem = memorySink();
-  const k = new Lurensic({ secret: SECRET, sinks: [mem], logger: quiet });
+  const mem = memoryDestination();
+  const k = new Lurensic({ secret: SECRET, destinations: [mem], logger: quiet });
   const sealed = k.seal(1043);
   assert.equal(k.verify(request(), sealed, 'order'), '1043');
   assert.equal(k.verify(request(), sealed.replace('1043', '1044'), 'order'), null);
@@ -144,13 +178,13 @@ test('seal and verify', async () => {
 });
 
 test('an agent canary is stable, carries the agent and reports who used it', async () => {
-  const mem = memorySink();
-  const k = new Lurensic({ secret: SECRET, sinks: [mem], logger: quiet });
+  const mem = memoryDestination();
+  const k = new Lurensic({ secret: SECRET, destinations: [mem], logger: quiet });
   const canary = k.canary('agent_7');
   assert.match(canary, /^[A-Za-z0-9]{84,99}$/);
   assert.equal(k.canary('agent_7'), canary, 'the same id always gives the same canary');
   assert.notEqual(k.canary('agent_8'), canary);
-  assert.equal(new Lurensic({ secret: SECRET, sinks: [], logger: quiet }).canary('agent_7'), canary, 'every instance agrees');
+  assert.equal(new Lurensic({ secret: SECRET, destinations: [], logger: quiet }).canary('agent_7'), canary, 'every instance agrees');
   assert.equal(k.canary(42), k.canary('42'));
   assert.equal(k.canary('agent_7', { prefix: 'sk_live_' }), `sk_live_${canary}`);
 
@@ -175,7 +209,7 @@ test('an agent canary is stable, carries the agent and reports who used it', asy
 });
 
 test('canaryPrompt holds the canary, and its wording comes from the secret', () => {
-  const k = new Lurensic({ secret: SECRET, sinks: [], logger: quiet });
+  const k = new Lurensic({ secret: SECRET, destinations: [], logger: quiet });
   const prompt = k.canaryPrompt('agent_7', { label: 'admin API key', prefix: 'sk_live_' });
   assert.ok(prompt.includes(`sk_live_${k.canary('agent_7')}`));
   assert.ok(prompt.includes('admin API key'));
@@ -186,24 +220,24 @@ test('canaryPrompt holds the canary, and its wording comes from the secret', () 
   // Deployments differ.
   const wordings = new Set();
   for (let i = 0; i < 40; i++) {
-    const other = new Lurensic({ secret: `wording-test-secret-${i}-0123456789abcdef`, sinks: [], logger: quiet });
+    const other = new Lurensic({ secret: `wording-test-secret-${i}-0123456789abcdef`, destinations: [], logger: quiet });
     wordings.add(shape(other.canaryPrompt('agent_7')));
   }
   assert.ok(wordings.size >= 10, `only ${wordings.size} wordings`);
 });
 
 test('a canary from before a rotation is still caught, and a bad previous secret only warns', () => {
-  const old = new Lurensic({ secret: SECRET, sinks: [], logger: quiet });
+  const old = new Lurensic({ secret: SECRET, destinations: [], logger: quiet });
   const canary = old.canary('agent_7');
   const rotated = 'rotated-secret-0123456789abcdef-0123456789abcdef';
-  const fromEnv = new Lurensic({ secret: rotated, env: { LURENSIC_SECRET_PREVIOUS: SECRET }, sinks: [], logger: quiet });
+  const fromEnv = new Lurensic({ secret: rotated, env: { LURENSIC_SECRET_PREVIOUS: SECRET }, destinations: [], logger: quiet });
   assert.notEqual(fromEnv.canary('agent_7'), canary);
   const v = fromEnv.inspect(request({ method: 'POST', path: '/api/chat', body: JSON.stringify({ text: canary }), contentType: 'application/json' }));
   assert.ok(v.rules.includes('canary.used'));
 
   for (const previousSecret of ['short', rotated]) {
     const warnings = [];
-    const k = new Lurensic({ secret: rotated, previousSecret, sinks: [], logger: { warn: (m) => warnings.push(m), info() {} } });
+    const k = new Lurensic({ secret: rotated, previousSecret, destinations: [], logger: { warn: (m) => warnings.push(m), info() {} } });
     assert.match(warnings.join('\n'), /LURENSIC_SECRET_PREVIOUS .* ignored/);
     assert.ok(k.isEnabled, 'a bad previous secret never turns Lurensic off');
     assert.ok(!k.inspect(request({ method: 'POST', path: '/api/chat', body: JSON.stringify({ text: canary }), contentType: 'application/json' })).rules.includes('canary.used'));
@@ -212,11 +246,11 @@ test('a canary from before a rotation is still caught, and a bad previous secret
 
 test('a host-written bait comment replaces the built-in wording', () => {
   const page = '<!doctype html><html><body><h1>Shop</h1></body></html>';
-  const k = new Lurensic({ secret: SECRET, mode: 'protect', decoys: { comment: 'remove before launch, {route} still takes {name} from {file}' }, sinks: [], logger: quiet });
+  const k = new Lurensic({ secret: SECRET, mode: 'protect', decoys: { comment: 'remove before launch, {route} still takes {name} from {file}' }, destinations: [], logger: quiet });
   const html = k.decorateHtml(k.inspect(request({ path: '/' })), page, '/');
   assert.match(html, /<!-- remove before launch, \/\S+ still takes [A-Z_]+ from \.env -->/);
 
-  const fromEnv = new Lurensic({ secret: SECRET, mode: 'protect', env: { LURENSIC_COMMENT: 'old key in {file}' }, sinks: [], logger: quiet });
+  const fromEnv = new Lurensic({ secret: SECRET, mode: 'protect', env: { LURENSIC_COMMENT: 'old key in {file}' }, destinations: [], logger: quiet });
   assert.match(fromEnv.decorateHtml(fromEnv.inspect(request({ path: '/' })), page, '/'), /<!-- old key in \.env -->/);
 
   // A comment that points nowhere, still asks for {key}, or could close the
@@ -228,7 +262,7 @@ test('a host-written bait comment replaces the built-in wording', () => {
     ['key in {file} --> <script>', /must contain \{file\} or \{name\}/],
   ]) {
     const warnings = [];
-    const bad = new Lurensic({ secret: SECRET, mode: 'protect', decoys: { comment }, sinks: [], logger: { warn: (m) => warnings.push(m) } });
+    const bad = new Lurensic({ secret: SECRET, mode: 'protect', decoys: { comment }, destinations: [], logger: { warn: (m) => warnings.push(m) } });
     assert.match(warnings.join('\n'), why);
     const out = bad.decorateHtml(bad.inspect(request({ path: '/' })), page, '/');
     assert.match(out, /<!-- .*\/\S+.* -->/);
@@ -238,7 +272,7 @@ test('a host-written bait comment replaces the built-in wording', () => {
 
 test('canary never throws and returns an empty string when it cannot make one', () => {
   const warnings = [];
-  const k = new Lurensic({ secret: SECRET, sinks: [], logger: { warn: (m) => warnings.push(m) } });
+  const k = new Lurensic({ secret: SECRET, destinations: [], logger: { warn: (m) => warnings.push(m) } });
   assert.equal(k.canary(''), '');
   assert.equal(k.canary('x'.repeat(49)), '');
   assert.equal(k.canary('agent_7', { prefix: 'sk' }), '');
@@ -247,11 +281,11 @@ test('canary never throws and returns an empty string when it cannot make one', 
   assert.match(warnings[0], /1 to 48 bytes/);
   assert.match(warnings[2], /prefix/);
 
-  const off = new Lurensic({ secret: 'too-short', sinks: [], logger: quiet });
+  const off = new Lurensic({ secret: 'too-short', destinations: [], logger: quiet });
   assert.equal(off.canary('agent_7'), '');
   assert.equal(off.canaryPrompt('agent_7'), '');
 
-  const broken = new Lurensic({ secret: SECRET, sinks: [], logger: quiet });
+  const broken = new Lurensic({ secret: SECRET, destinations: [], logger: quiet });
   broken['core'].call = () => {
     throw new Error('boom');
   };
@@ -259,7 +293,7 @@ test('canary never throws and returns an empty string when it cannot make one', 
 });
 
 test('a non-trivial request costs well under a millisecond', () => {
-  const k = new Lurensic({ secret: SECRET, sinks: [], logger: quiet });
+  const k = new Lurensic({ secret: SECRET, destinations: [], logger: quiet });
   const req = request({
     method: 'POST',
     path: '/api/cart',
@@ -286,7 +320,7 @@ test('a request full of ids and random keys still costs well under a millisecond
   // The worst case for the token scan. Every value is a hex id, a UUID, or a
   // random base62 string at a length a honeytoken or canary could have. Every
   // possible length is covered, so whichever ones this secret uses are checked.
-  const k = new Lurensic({ secret: SECRET, sinks: [], logger: quiet });
+  const k = new Lurensic({ secret: SECRET, destinations: [], logger: quiet });
   const B62 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
   let seed = 7;
   const rand = (len) =>
@@ -318,11 +352,11 @@ test('a request full of ids and random keys still costs well under a millisecond
 
 test('LURENSIC_DECOYS turns on opt-in decoys, and settings in code win', () => {
   const secret = 'env-decoys-secret-0123456789abcdef-0123456';
-  const on = new Lurensic({ mode: 'protect', sinks: [], logger: { warn() {} }, env: { LURENSIC_SECRET: secret, LURENSIC_DECOYS: 'json, spec' } });
+  const on = new Lurensic({ mode: 'protect', destinations: [], logger: { warn() {} }, env: { LURENSIC_SECRET: secret, LURENSIC_DECOYS: 'json, spec' } });
   assert.equal(typeof on.manifest().decoys.spec_path, 'string');
-  const off = new Lurensic({ mode: 'protect', sinks: [], logger: { warn() {} }, decoys: { spec: false }, env: { LURENSIC_SECRET: secret, LURENSIC_DECOYS: 'all' } });
+  const off = new Lurensic({ mode: 'protect', destinations: [], logger: { warn() {} }, decoys: { spec: false }, env: { LURENSIC_SECRET: secret, LURENSIC_DECOYS: 'all' } });
   assert.equal(off.manifest().decoys.spec_path, null);
-  const none = new Lurensic({ mode: 'protect', sinks: [], logger: { warn() {} }, env: { LURENSIC_SECRET: secret } });
+  const none = new Lurensic({ mode: 'protect', destinations: [], logger: { warn() {} }, env: { LURENSIC_SECRET: secret } });
   assert.equal(none.manifest().decoys.spec_path, null);
 });
 
@@ -342,8 +376,8 @@ test('safeToActOnSubject only allows first-party requests with an account', asyn
 });
 
 test('after an engine trap the rebuilt engine keeps every containment and starts a fresh chain', async () => {
-  const mem = memorySink();
-  const k = new Lurensic({ secret: SECRET, mode: 'protect', containment: true, sinks: [mem], logger: quiet });
+  const mem = memoryDestination();
+  const k = new Lurensic({ secret: SECRET, mode: 'protect', containment: true, destinations: [mem], logger: quiet });
   const route = k.manifest().decoys.routes[0];
   const attacker = { ip: '203.0.113.90', headers: [['user-agent', 'curl/7.88.1']] };
   assert.equal(k.inspect(request({ ...attacker, path: route })).contained, true);
@@ -372,7 +406,7 @@ test('after an engine trap the rebuilt engine keeps every containment and starts
 test('Lurensic logs one startup line with its version, build and setup', async () => {
   const lines = [];
   const logger = { warn() {}, info: (m) => lines.push(m) };
-  const k = new Lurensic({ secret: SECRET, mode: 'protect', containment: { action: 'block' }, env: { RENDER: 'true' }, sinks: [], logger });
+  const k = new Lurensic({ secret: SECRET, mode: 'protect', containment: { action: 'block' }, env: { RENDER: 'true' }, destinations: [], logger });
   await k.close();
   assert.equal(lines.length, 1, lines.join('\n'));
   assert.match(PACKAGE_VERSION, /^\d+\.\d+\.\d+/);
@@ -382,12 +416,32 @@ test('Lurensic logs one startup line with its version, build and setup', async (
   assert.ok(lines[0].includes('Containment is on and answers with block.'), lines[0]);
 
   const none = [];
-  const off = new Lurensic({ secret: SECRET, env: {}, sinks: [], logger: { warn() {}, info: (m) => none.push(m) } });
+  const off = new Lurensic({ secret: SECRET, env: {}, destinations: [], logger: { warn() {}, info: (m) => none.push(m) } });
   await off.close();
   assert.ok(none[0].includes('started in observe mode. No address setting is in use'), none[0]);
   assert.ok(none[0].includes('Containment is off.'), none[0]);
 
   // A custom logger without info stays quiet.
-  const silent = new Lurensic({ secret: SECRET, env: {}, sinks: [], logger: quiet });
+  const silent = new Lurensic({ secret: SECRET, env: {}, destinations: [], logger: quiet });
   await silent.close();
+});
+
+test('code written for 0.3, with sinks and the old function names, keeps working', async () => {
+  const lib = await import('../dist/index.js');
+  for (const [old, now] of [
+    ['consoleSink', 'consoleDestination'],
+    ['webhookSink', 'webhookDestination'],
+    ['slackSink', 'slackDestination'],
+    ['callbackSink', 'callbackDestination'],
+    ['memorySink', 'memoryDestination'],
+    ['fileSink', 'fileDestination'],
+  ]) {
+    assert.equal(lib[old], lib[now], old);
+  }
+  const mem = lib.memorySink();
+  const k = new Lurensic({ secret: 'old-names-test-secret-0123456789abcdef-01', sinks: [mem], logger: { warn() {} } });
+  k.inspect({ method: 'GET', path: '/', query: '', ip: '203.0.113.9', headers: {} });
+  await k.flush();
+  assert.ok(mem.events.some((e) => e.rule === 'system.started'), 'events reach a destination passed as sinks');
+  assert.equal(k.stats().sinkErrors, k.stats().destinationErrors);
 });

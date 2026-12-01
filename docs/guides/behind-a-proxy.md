@@ -21,12 +21,18 @@ trusted proxies. If it stops at a Cloudflare edge address and `cloudflare` is on
 
 | Setup | Setting |
 |---|---|
-| The app is directly on the internet | Nothing. Leave `clientAddress` out. |
+| The app is directly on the internet | Nothing. Optionally `clientAddress: 'none'`, which says so. |
 | Render, with or without your own Cloudflare | Nothing. Lurensic sees `RENDER=true` and uses the `render` preset by itself. See [Render](choose-your-setup.md#render) |
+| An AWS Lambda Web Function | Nothing. Lurensic sees `AWS_LAMBDA_HTTP_ENDPOINT` and uses the `lambda-web` preset by itself. See [AWS Lambda Web Functions](choose-your-setup.md#aws-lambda-web-functions) |
+| AWS Lambda, Netlify, Cloudflare Workers | Nothing. The platform reports the visitor's address. See [Choose your setup](choose-your-setup.md#pick-your-path) |
 | Cloudflare directly in front of the app | `LURENSIC_PROXY=cloudflare`, or `clientAddress: 'cloudflare'` |
 | nginx or another proxy on the same host | `clientAddress: { trustedProxies: ['127.0.0.1', '::1'] }` |
-| A load balancer on a private network | `clientAddress: { trustedProxies: ['10.0.0.0/8'] }` (its addresses) |
+| An AWS Application Load Balancer | `clientAddress: { trustedProxies: ['172.31.0.0/16'] }` in a default VPC. Otherwise your VPC's range |
+| Another load balancer on a private network | `clientAddress: { trustedProxies: ['10.0.0.0/8'] }`, or whichever range its addresses come from |
 | Cloudflare, then your own proxy | `clientAddress: { cloudflare: true, trustedProxies: ['127.0.0.1'] }` |
+
+List the whole range a load balancer uses. An AWS load balancer has several addresses that change
+over time.
 
 **Presets.** A preset names a setup we have checked on a live host, so you do not write the proxy list out. Pass it as
 `clientAddress: 'cloudflare'` or set it as `LURENSIC_PROXY=cloudflare` without touching code. The option wins over the
@@ -36,9 +42,28 @@ variable.
 |---|---|---|
 | `cloudflare` | `{ cloudflare: true }` | Cloudflare connects to the app directly |
 | `render` | `{ cloudflare: true, trustedProxies: ['::1', '127.0.0.1', '10.0.0.0/8'] }` | A Render web service. Render's edge is Cloudflare. Its load balancer reaches the app over loopback |
-| `none` | No forwarding headers trusted | Turns off the automatic Render setting |
+| `lambda-web` | `{ trustedProxies: ['169.254.0.0/16'] }` | An AWS Lambda Web Function. Lambda reaches the server from a link-local address and adds the visitor's address last to `X-Forwarded-For` |
+| `none` | No forwarding headers trusted | Nothing sits in front of the app. Turns off the automatic settings and the unlisted proxy check below |
 
 An unknown preset name trusts no headers and logs a warning.
+
+## A proxy that is missing from the list
+
+If a proxy forwards requests but the setting does not list it, every visitor arrives with the proxy's address. One
+tripwire would then cut everybody off. Lurensic notices when an address that is not public sends `X-Forwarded-For`,
+`X-Real-IP` or `Forwarded` on its own connection. It keeps reporting attacks from that address, but never contains,
+blocks or slows it. It logs one warning that names the address. Add the proxy to `trustedProxies` to fix it.
+
+Attack tools also send `X-Forwarded-For`, to get past access checks. On an app that visitors reach directly over a
+private network, such a request looks the same, so set `clientAddress: 'none'` there. Lurensic then treats the header
+as the visitor's own and contains the visitor as usual.
+
+## A CDN Lurensic does not know
+
+A CDN or proxy on public addresses, such as Amazon CloudFront or Fastly, hides visitors behind its own addresses too.
+Lurensic cannot tell those apart from visitors, so it would contain the CDN's address. List the CDN's ranges in
+`trustedProxies`, or keep containment off behind it. Detection and events work either way. Cloudflare is the exception,
+because its ranges are built in. Use the `cloudflare` preset for it.
 
 Your proxy must append the address it received the connection from to `X-Forwarded-For`. nginx does this with
 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`.
@@ -65,15 +90,16 @@ outside, the proxy settings are wrong.
 | Hono or `lurensic(app)` on Bun | `server.requestIP()` |
 | Hono or `lurensic(app)` on Deno | The connection's `remoteAddr` |
 | Cloudflare Workers | `CF-Connecting-IP`, which Cloudflare sets and a client cannot fake |
-| AWS Lambda through Hono | The source address API Gateway puts in the request context |
-| Vercel and Netlify functions | Nothing. Pass `clientIp`, as shown in [Choose your setup](choose-your-setup.md#aws-lambda-vercel-and-netlify-functions) |
+| AWS Lambda through Hono | The source address AWS puts in the request context. Behind an Application Load Balancer, the address it added last to `X-Forwarded-For` |
+| Netlify Functions and Edge Functions | `ip` on the context Netlify passes next to the request |
+| Vercel functions | Nothing. Pass `clientIp`, as shown in [Vercel](choose-your-setup.md#vercel) |
 
 When the fetch or Hono adapter finds no address at all, Lurensic lets every request through untouched and logs one
 warning, instead of treating every visitor as one machine.
 
 ## Other options
 
-Express's own `app.set('trust proxy', ...)` also works, because Lurensic uses `req.ip` when no `clientAddress`, `LURENSIC_PROXY` or Render setting applies.
+Express's own `app.set('trust proxy', ...)` also works, because Lurensic uses `req.ip` when no `clientAddress`, `LURENSIC_PROXY` or automatic setting applies.
 `clientAddress` is preferred because it behaves the same in every language Lurensic supports and understands
 Cloudflare. A custom function, `clientIp: (req) => ...`, overrides both.
 

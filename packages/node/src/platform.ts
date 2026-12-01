@@ -23,9 +23,30 @@ export function hasProcess(): boolean {
   return typeof process !== 'undefined' && !!process?.env;
 }
 
-/** Writes a line to stdout where there is one, otherwise to the console. */
+/**
+ * True on Cloudflare Workers. Workers with a compatibility date from 2025 on
+ * also have a `process` object, so its presence says nothing about the runtime.
+ */
+export function isWorkersRuntime(): boolean {
+  return (globalThis as { navigator?: { userAgent?: string } }).navigator?.userAgent === 'Cloudflare-Workers';
+}
+
+/**
+ * True on hosts that run many copies of the app, each with its own memory, such
+ * as Cloudflare Workers, AWS Lambda and Vercel deployments. Without a shared
+ * secret, every copy would plant different bait.
+ */
+export function runsManyCopies(env: Env): boolean {
+  return isWorkersRuntime() || Boolean(env.AWS_LAMBDA_FUNCTION_NAME) || env.VERCEL_ENV === 'production' || env.VERCEL_ENV === 'preview';
+}
+
+/**
+ * Writes a line to stdout where there is one, otherwise to the console. On
+ * Workers, `process.stdout` prefixes each line with "stdout:", so Workers Logs
+ * would keep it as text. The console keeps it as a JSON object.
+ */
 export function writeLine(text: string): void {
-  if (typeof process !== 'undefined' && process?.stdout?.write) process.stdout.write(text);
+  if (!isWorkersRuntime() && typeof process !== 'undefined' && process?.stdout?.write) process.stdout.write(text);
   else console.log(text.endsWith('\n') ? text.slice(0, -1) : text);
 }
 
@@ -71,6 +92,6 @@ export function fromBase64(b64: string): Uint8Array {
 /** Thrown by features that need a file system on a runtime without one. */
 export function needsFileSystem(name: string): never {
   throw new TypeError(
-    `${name} needs a file system, which this runtime does not have. On Cloudflare Workers use webhookEnforcer, callbackEnforcer, webhookSink or callbackSink instead.`,
+    `${name} needs a file system, which this runtime does not have. On Cloudflare Workers use webhookEnforcer, callbackEnforcer, webhookDestination or callbackDestination instead.`,
   );
 }

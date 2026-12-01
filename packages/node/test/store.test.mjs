@@ -2,7 +2,7 @@
 // for two copies of an app, or for one app before and after a restart.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { lurensic, memorySink, storeDriver, STORE_HELP } from '../dist/index.js';
+import { lurensic, memoryDestination, storeDriver, STORE_HELP } from '../dist/index.js';
 
 const SECRET = 'store-test-secret-0123456789abcdef-01234567';
 const quiet = { warn() {} };
@@ -61,8 +61,8 @@ const app = (hits) => async (request) => {
 
 function instance(store, extra = {}) {
   const hits = {};
-  const mem = memorySink();
-  const guarded = lurensic(app(hits), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: { action: 'block' }, store, sinks: [mem], logger: quiet, ...extra });
+  const mem = memoryDestination();
+  const guarded = lurensic(app(hits), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: { action: 'block' }, store, destinations: [mem], logger: quiet, ...extra });
   const get = (path, ip) => guarded.fetch(new Request(`https://shop.example.com${path}`), from(ip));
   return { guarded, hits, mem, get };
 }
@@ -108,11 +108,44 @@ test('each machine is looked up at most once a minute per instance', async () =>
 test('a slow or broken store never holds up or breaks a request', async () => {
   for (const kv of [fakeKv({ delayMs: 5_000 }), fakeKv({ fail: true })]) {
     const inst = instance(kv);
-    const started = Date.now();
-    const res = await inst.get('/', '198.51.100.33');
-    assert.equal(res.status, 200);
-    assert.ok(Date.now() - started < 1_500, 'gave up on the store quickly');
-    assert.equal(inst.guarded.lurensic.stats().storeErrors, 1);
+    // The first reads of an instance may wait longer, because they also open
+    // the connection. Three of them at most, then the usual short wait.
+    for (let i = 0; i < 4; i++) {
+      const started = Date.now();
+      const res = await inst.get('/', `198.51.100.${33 + i}`);
+      const took = Date.now() - started;
+      assert.equal(res.status, 200);
+      assert.ok(took < (i < 3 ? 2_000 : 700), `request ${i + 1} gave up on the store after ${took} ms`);
+    }
+    assert.equal(inst.guarded.lurensic.stats().storeErrors, 4);
+  }
+});
+
+test('a fresh instance whose store connection is slow to open still blocks a contained machine', async () => {
+  // As measured from a new AWS Lambda copy to an ElastiCache cluster with TLS.
+  const kv = fakeKv();
+  await trip(instance(kv), '203.0.113.37');
+  kv.calls.length = 0;
+  const slow = { ...kv, get: async (key) => (await new Promise((r) => setTimeout(r, 700)), kv.get(key)) };
+  const fresh = instance(slow);
+  assert.equal((await fresh.get('/', '203.0.113.37')).status, 403, 'blocked on its first request');
+});
+
+test('a failed lookup is tried again after a few seconds, not after a minute', async () => {
+  const kv = fakeKv();
+  await trip(instance(kv), '203.0.113.38');
+  let down = true;
+  const flaky = { ...kv, get: async (key) => { if (down) throw new Error('store unavailable'); return kv.get(key); } };
+  const inst = instance(flaky);
+  assert.equal((await inst.get('/', '203.0.113.38')).status, 200, 'the store was down, so the request went through');
+  down = false;
+  assert.equal((await inst.get('/', '203.0.113.38')).status, 200, 'not checked again straight away');
+  const realNow = Date.now;
+  Date.now = () => realNow() + 6_000;
+  try {
+    assert.equal((await inst.get('/', '203.0.113.38')).status, 403, 'checked again a few seconds later');
+  } finally {
+    Date.now = realNow;
   }
 });
 
@@ -175,7 +208,7 @@ test('an unusable store is ignored with a warning, and Lurensic keeps working', 
 test('on Workers, a KV binding named LURENSIC_STORE is used without any code', async () => {
   const kv = fakeKv();
   const bindings = (ip) => ({ LURENSIC_SECRET: SECRET, LURENSIC_MODE: 'protect', LURENSIC_CONTAINMENT: 'block', LURENSIC_STORE: kv, ip });
-  const worker = () => lurensic(app({}), { decoys: { json: true }, sinks: [], logger: quiet });
+  const worker = () => lurensic(app({}), { decoys: { json: true }, destinations: [], logger: quiet });
   // Workers pass the bindings as the second argument and Cloudflare sets CF-Connecting-IP.
   const call = (w, path, ip) => {
     const req = new Request(`https://shop.example.com${path}`, { headers: { 'cf-connecting-ip': ip } });
@@ -193,7 +226,7 @@ test('on Workers, a KV binding named LURENSIC_STORE is used without any code', a
 
 test('store can be a function that picks a binding', async () => {
   const kv = fakeKv();
-  const guarded = lurensic(app({}), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, store: (env) => env.MY_KV, sinks: [], logger: quiet });
+  const guarded = lurensic(app({}), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, store: (env) => env.MY_KV, destinations: [], logger: quiet });
   await guarded.fetch(new Request('https://shop.example.com/'), { MY_KV: kv, remoteAddr: { hostname: '198.51.100.41' } });
   assert.equal(kv.calls.filter((c) => c[0] === 'get').length, 1);
 });
@@ -317,7 +350,8 @@ test('a slow or failing read of the records never holds up a request, and the se
     const b = instance(kv);
     const started = Date.now();
     await login(b, '192.0.2.54', credential(env));
-    assert.ok(Date.now() - started < 1_500, `gave up quickly with ${JSON.stringify(opts)}`);
+    // A fresh instance's first read may wait up to 1.5 s while the connection opens.
+    assert.ok(Date.now() - started < 2_000, `gave up quickly with ${JSON.stringify(opts)}`);
     await b.guarded.lurensic.flush();
     assert.equal((await b.get('/', '192.0.2.54')).status, 403, 'the sender is contained');
     assert.ok(b.guarded.lurensic.stats().storeErrors >= 1);
@@ -374,8 +408,8 @@ test('a fetch another site made a browser send is never written to the store', a
 test('with containment off, the store still shares who fetched which file', async () => {
   const kv = fakeKv();
   const plain = (store) => {
-    const mem = memorySink();
-    const guarded = lurensic(app({}), { secret: SECRET, mode: 'protect', store, sinks: [mem], logger: quiet });
+    const mem = memoryDestination();
+    const guarded = lurensic(app({}), { secret: SECRET, mode: 'protect', store, destinations: [mem], logger: quiet });
     return { guarded, mem, get: (path, ip) => guarded.fetch(new Request(`https://shop.example.com${path}`), from(ip)) };
   };
   const a = plain(kv);

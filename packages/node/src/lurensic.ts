@@ -8,16 +8,27 @@
  */
 import { Core, LurensicCoreError } from './core.js';
 import { EnforcerPipeline } from './enforce.js';
-import { describeClientAddress, resolveClientAddress } from './address.js';
+import { describeClientAddress, resolveClientAddress, type ClientAddressSetting } from './address.js';
 import { BUILD_ID, PACKAGE_VERSION } from './build-info.js';
-import { processEnv, hasProcess, randomHex, type Env } from './platform.js';
-import { consoleSink, detectSink, Pipeline } from './sinks.js';
+import { processEnv, hasProcess, randomHex, runsManyCopies, type Env } from './platform.js';
+import { consoleDestination, detectDestination, Pipeline } from './destinations.js';
 import { fetchIndex, parseFetch, parseStored, storeDriver, storeEnforcer, storeKey, withTimeout, type FetchRecord, type StoreDriver } from './store.js';
 
 /** How long a machine's store lookup is remembered before it is checked again. */
 const STORE_RECHECK_MS = 60_000;
 /** How long a request waits for the store before Lurensic carries on without it. */
 const STORE_TIMEOUT_MS = 300;
+/**
+ * The first reads of an instance also open the connection, which takes a
+ * fresh serverless copy longer than 300 ms. An ElastiCache cluster with TLS
+ * took over 300 ms from a new AWS Lambda copy. These reads may take this long,
+ * for at most STORE_FIRST_TRIES of them, so a store that is down slows only
+ * an instance's first requests.
+ */
+const STORE_FIRST_TIMEOUT_MS = 1500;
+const STORE_FIRST_TRIES = 3;
+/** A lookup that failed is tried again after this long, not after a minute. */
+const STORE_RETRY_MS = 5_000;
 const STORE_CACHE_MAX = 10_000;
 /** How long a fetch record lives in the store, the engine's session lifetime. */
 const FETCH_TTL_SECONDS = 6 * 60 * 60;
@@ -103,6 +114,7 @@ interface CoreInspection {
   contain?: CoreEntry[];
   events: string[];
   fetched?: FetchRecord;
+  unlisted_proxy?: string;
 }
 
 const machine = (e: CoreEntry): ContainedMachine => ({
@@ -200,6 +212,7 @@ function buildCoreConfig(o: LurensicOptions, secret: string, mode: Mode, previou
       ...(c.trustedProxies && { trusted_proxies: c.trustedProxies }),
       ...(c.cloudflare !== undefined && { cloudflare: c.cloudflare }),
       ...(c.cloudflareRanges && { cloudflare_ranges: c.cloudflareRanges }),
+      ...((c as { direct?: boolean }).direct && { direct: true }),
     };
   }
   if (o.maxEventsPerMinute !== undefined) cfg.max_events_per_minute = o.maxEventsPerMinute;
@@ -274,9 +287,10 @@ export class Lurensic {
     this.mode = options.mode ?? (envMode === 'protect' || envMode === 'observe' ? envMode : 'observe');
     this.maxBodyBytes = options.maxBodyBytes ?? 16 * 1024;
     this.instanceId = options.instanceId ?? randomHex(6);
-    const sinks = [...(options.sinks ?? [consoleSink()])];
-    if (typeof options.onDetect === 'function') sinks.push(detectSink(options.onDetect, options.detectSeverity));
-    this.pipeline = new Pipeline(sinks, this.warn);
+    // `sinks` is the name before 0.4.0.
+    const destinations = [...(options.destinations ?? options.sinks ?? [consoleDestination()])];
+    if (typeof options.onDetect === 'function') destinations.push(detectDestination(options.onDetect, options.detectSeverity));
+    this.pipeline = new Pipeline(destinations, this.warn);
     this.enabled = options.enabled !== false && !envFlag(env, 'LURENSIC_DISABLED');
     // Containment, decoys, the site and the address setting can come from the
     // environment as well, so a deployment can be configured without code changes.
@@ -287,7 +301,9 @@ export class Lurensic {
       containment: options.containment ?? envContainment(env),
       decoys: { ...envDecoys(env), ...options.decoys },
       site: options.site ?? env.LURENSIC_SITE,
-      clientAddress: address.setting,
+      // `none` says nothing forwards requests to the app, so the core treats
+      // forwarding headers from a private address as a visitor's own.
+      clientAddress: address.preset === 'none' ? ({ direct: true } as ClientAddressSetting) : address.setting,
     };
     // A bad comment only loses the host's wording, never the protection.
     const comment = options.decoys?.comment;
@@ -329,12 +345,13 @@ export class Lurensic {
     let secret = options.secret ?? env.LURENSIC_SECRET ?? '';
     if (!secret) {
       // A temporary secret is only for local development. In production, and
-      // on runtimes without a process such as Cloudflare Workers, where every
-      // copy of the app would get a different secret, Lurensic stays off instead.
-      if (env.NODE_ENV === 'production' || !hasProcess()) {
+      // on hosts that run many copies such as Cloudflare Workers, AWS Lambda
+      // and Vercel, every copy would get a different secret, so Lurensic stays
+      // off instead.
+      if (env.NODE_ENV === 'production' || !hasProcess() || runsManyCopies(env)) {
         this.warn(
           '[lurensic] LURENSIC_SECRET is not set, so Lurensic is disabled and requests pass through untouched. ' +
-            'Generate a secret with `npx @agenticslabs/lurensic secret`.',
+            'Generate a secret with `npx @agenticslabs/lurensic secret`. Set the same value on every copy of the app.',
         );
         this.enabled = false;
         return;
@@ -455,6 +472,7 @@ export class Lurensic {
       content_type: req.contentType ?? '',
       body_error: req.bodyError ?? '',
       peer: req.peer ?? '',
+      socket: req.socket ?? '',
       subject: req.subject ?? '',
       body,
       ...extra,
@@ -498,7 +516,7 @@ export class Lurensic {
     if (this.storeChecked.size >= STORE_CACHE_MAX) this.storeChecked.clear();
     this.storeChecked.set(source, now);
     try {
-      const stored = parseStored(await withTimeout(store.get(storeKey(source)), STORE_TIMEOUT_MS));
+      const stored = parseStored(await this.storeRead(store.get(storeKey(source))));
       if (stored && stored.source === source && stored.until_ms > Date.now()) {
         this.live()?.call('restore', { entries: [stored], now_ms: Date.now() });
         if (this.containedCopy.size < 10_000) {
@@ -514,8 +532,25 @@ export class Lurensic {
         }
       }
     } catch (err) {
+      // Checked again soon, so a slow first connection does not let a
+      // contained machine through for a whole minute.
+      this.storeChecked.set(source, now - STORE_RECHECK_MS + STORE_RETRY_MS);
       this.storeFailed('Reading the store failed, so this request was checked against this instance\'s memory only.', err);
     }
+  }
+
+  /** The store has answered a read, so its connection is open. */
+  private storeAnswered = false;
+  private storeFirstTries = 0;
+
+  /** A store read under the usual short wait, or the longer first one while the connection opens. */
+  private storeRead<T>(read: Promise<T>): Promise<T> {
+    const first = !this.storeAnswered && this.storeFirstTries < STORE_FIRST_TRIES;
+    if (first) this.storeFirstTries++;
+    return withTimeout(read, first ? STORE_FIRST_TIMEOUT_MS : STORE_TIMEOUT_MS).then((v) => {
+      this.storeAnswered = true;
+      return v;
+    });
   }
 
   /**
@@ -533,7 +568,7 @@ export class Lurensic {
     if (!cached || now - cached.at >= FETCH_CACHE_MS) {
       // Requests that arrive while the read is running wait for the same read.
       const fetches = store.fetches;
-      const records = withTimeout(fetches.recent(index, FETCH_READ_LIMIT), STORE_TIMEOUT_MS).then(
+      const records = this.storeRead(fetches.recent(index, FETCH_READ_LIMIT)).then(
         (raw) => (Array.isArray(raw) ? raw : []).map(parseFetch).filter((r): r is FetchRecord => r !== undefined),
         (err) => {
           this.storeFailed('Reading who fetched a planted file failed, so this request was linked to this instance\'s own records only.', err);
@@ -589,6 +624,24 @@ export class Lurensic {
     }
   }
 
+  private readonly proxiesWarned = new Set<string>();
+
+  /**
+   * A proxy that `clientAddress` does not list forwards the requests, so every
+   * visitor arrives with its address. The core then contains no one. Warn once
+   * for each proxy, because the fix is one setting.
+   */
+  private unlistedProxy(address: string): void {
+    if (this.proxiesWarned.has(address) || this.proxiesWarned.size >= 16) return;
+    this.proxiesWarned.add(address);
+    this.warn(
+      `[lurensic] Requests from ${address} carry forwarding headers, so it looks like a proxy that clientAddress does not list. ` +
+        'Every visitor through it would share its address, so Lurensic reports attacks from it but does not contain it. ' +
+        `If a proxy or load balancer at ${address} forwards requests, add its address or network to clientAddress.trustedProxies. ` +
+        "If nothing sits in front of the app, set clientAddress: 'none'. See docs/guides/behind-a-proxy.md.",
+    );
+  }
+
   /** Inspect a request. Never throws; on any problem returns a pass verdict. */
   inspect(req: HttpRequest): Verdict {
     const core = this.live();
@@ -597,6 +650,7 @@ export class Lurensic {
       const r = core.call<CoreInspection>('inspect', this.wire(req));
       if (r.events.length) this.pipeline.push(r.events);
       if (r.fetched) this.shareFetch(r.fetched);
+      if (r.unlisted_proxy) this.unlistedProxy(r.unlisted_proxy);
       const containment = (r.contain ?? []).map(machine);
       this.contain(containment);
       return {
@@ -854,7 +908,8 @@ export class Lurensic {
       deployment: this.deploymentId,
       events: this.pipeline.delivered,
       dropped: this.pipeline.dropped,
-      sinkErrors: this.pipeline.sinkErrors,
+      destinationErrors: this.pipeline.destinationErrors,
+      sinkErrors: this.pipeline.destinationErrors,
       enforced: this.enforcement.enforced,
       enforcerErrors: this.enforcement.errors,
       storeErrors: this.storeErrors,
@@ -867,7 +922,7 @@ export class Lurensic {
     await Promise.all([this.pipeline.flush(), this.enforcement.flush(), ...this.fetchWrites]);
   }
 
-  /** Flush and close sinks and enforcers. Call this on shutdown. */
+  /** Flush and close destinations and enforcers. Call this on shutdown. */
   async close(): Promise<void> {
     await Promise.all([this.pipeline.close(), this.enforcement.close()]);
   }

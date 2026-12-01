@@ -27,7 +27,7 @@ export interface Check {
 export interface DoctorOptions {
   /** Base URL of the running app, such as http://localhost:3000. Enables the live checks. */
   url?: string;
-  /** Path of the Lurensic event log written by `fileSink`, to confirm events arrive. */
+  /** Path of the Lurensic event log written by `fileDestination`, to confirm events arrive. */
   events?: string;
   /** Path of a JSON blocklist written by `blocklistFile({ format: 'json' })`, to check enforcement output. */
   blocklist?: string;
@@ -47,7 +47,7 @@ const UA = `lurensic-doctor/${VERSION}`;
 async function holdsPlantedKey(secret: string, text: string): Promise<boolean> {
   if (secret.length < 32 || !text) return false;
   try {
-    const k = new Lurensic({ secret, sinks: [], logger: { warn() {} } });
+    const k = new Lurensic({ secret, destinations: [], logger: { warn() {} } });
     const v = k.inspect({ ip: '192.0.2.1', method: 'GET', host: 'localhost', path: '/', query: `v=${encodeURIComponent(text)}`, headers: [] });
     await k.close();
     return v.rules.includes('honeytoken.used');
@@ -75,7 +75,7 @@ async function checkSpec(base: URL, secret: string, f: typeof fetch, add: (c: Ch
   let aliases: string[] = [];
   let routes: string[] = [];
   try {
-    const k = new Lurensic({ secret, mode: 'protect', decoys: { spec: true }, sinks: [], logger: { warn() {} } });
+    const k = new Lurensic({ secret, mode: 'protect', decoys: { spec: true }, destinations: [], logger: { warn() {} } });
     const d = k.manifest()?.decoys as { spec_path?: string; spec_aliases?: string[]; routes?: string[] } | undefined;
     path = d?.spec_path ?? undefined;
     aliases = d?.spec_aliases ?? [];
@@ -149,7 +149,7 @@ export async function runDoctor(o: DoctorOptions = {}): Promise<Check[]> {
 
   // 2. The engine loads and detects.
   try {
-    const k = new Lurensic({ secret: secret.length >= 32 ? secret : 'lurensic-doctor-temporary-secret-0123456789', mode: 'observe', sinks: [], logger: { warn() {} } });
+    const k = new Lurensic({ secret: secret.length >= 32 ? secret : 'lurensic-doctor-temporary-secret-0123456789', mode: 'observe', destinations: [], logger: { warn() {} } });
     const v = k.inspect({ ip: '198.51.100.1', method: 'GET', host: 'doctor.local', path: '/search', query: "q=1'%20OR%20'1'%3D'1", headers: [['user-agent', UA]] });
     await k.close();
     if (k.isEnabled && v.rules.includes('payload.sqli')) add({ id: 'engine', status: 'pass', message: 'The Lurensic engine loads and detects a test attack.' });
@@ -207,7 +207,7 @@ export async function runDoctor(o: DoctorOptions = {}): Promise<Check[]> {
   // 4. Events.
   if (o.events) {
     if (!existsSync(o.events)) {
-      add({ id: 'events', status: 'fail', message: `The event log ${o.events} does not exist.`, fix: 'Add fileSink({ path }) to the sinks, or pass the path your sink writes to.' });
+      add({ id: 'events', status: 'fail', message: `The event log ${o.events} does not exist.`, fix: 'Add fileDestination({ path }) to the destinations, or pass the path your file destination writes to.' });
     } else {
       const lines = readFileSync(o.events, 'utf8').split('\n').filter((l) => l.trim());
       const parsed = lines.flatMap((l) => {
@@ -219,7 +219,7 @@ export async function runDoctor(o: DoctorOptions = {}): Promise<Check[]> {
       });
       const started = parsed.filter((e) => e.rule === 'system.started').pop();
       if (!started) {
-        add({ id: 'events', status: 'warn', message: 'The event log has no system.started event, so the engine has not started with this log.', fix: 'Check that the app uses this sink and restart it.' });
+        add({ id: 'events', status: 'warn', message: 'The event log has no system.started event, so the engine has not started with this log.', fix: 'Check that the app writes to this file and restart it.' });
       } else {
         const ev = started.evidence ?? {};
         add({
@@ -231,7 +231,7 @@ export async function runDoctor(o: DoctorOptions = {}): Promise<Check[]> {
       const mine = parsed.filter((e) => e.source?.user_agent === UA);
       const seen = mine.map((e) => e.source?.ip).filter(Boolean).pop();
       if (o.url && mine.length === 0) {
-        add({ id: 'detection', status: 'info', message: 'No events from the doctor\'s probes are in the log yet. Sinks write asynchronously, so run the doctor again in a few seconds.' });
+        add({ id: 'detection', status: 'info', message: 'No events from the doctor\'s probes are in the log yet. Events are written in the background, so run the doctor again in a few seconds.' });
       } else if (seen) {
         const remote = o.url ? !['localhost', '127.0.0.1', '[::1]'].includes(new URL(o.url).hostname) : false;
         if (remote && isPrivate(seen)) {

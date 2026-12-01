@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import express from 'express';
-import { blocklistFile, fileSink, lurensic, runDoctor } from '../dist/index.js';
+import { blocklistFile, fileDestination, lurensic, runDoctor } from '../dist/index.js';
 
 const SECRET = 'doctor-test-secret-0123456789abcdef-0123456';
 const dir = mkdtempSync(join(tmpdir(), 'lurensic-doctor-'));
@@ -28,7 +28,7 @@ test('a correct protect-mode setup passes and the doctor is never contained', as
     secret: SECRET,
     mode: 'protect',
     containment: true,
-    sinks: [fileSink({ path: events })],
+    destinations: [fileDestination({ path: events })],
     enforcers: [blocklistFile({ path: blocklist, format: 'json', includePrivate: true })],
     logger: { warn() {} },
   });
@@ -54,7 +54,7 @@ test('a correct protect-mode setup passes and the doctor is never contained', as
 });
 
 test('observe mode is reported as information, not a failure', async () => {
-  const mw = lurensic({ secret: SECRET, mode: 'observe', sinks: [], logger: { warn() {} } });
+  const mw = lurensic({ secret: SECRET, mode: 'observe', destinations: [], logger: { warn() {} } });
   const app = express();
   app.use(mw);
   app.get('/', (_req, res) => res.send('ok'));
@@ -97,8 +97,8 @@ test('the doctor reports the decoy description, a real spec in its place, or tha
     [{}, 'alias', 'warn'],
     [{}, false, 'info'],
   ]) {
-    const mw = lurensic({ secret: SECRET, mode: 'protect', decoys, sinks: [], logger: { warn() {} } });
-    const d = lurensic({ secret: SECRET, mode: 'protect', decoys: { spec: true }, sinks: [], logger: { warn() {} } }).lurensic.manifest().decoys;
+    const mw = lurensic({ secret: SECRET, mode: 'protect', decoys, destinations: [], logger: { warn() {} } });
+    const d = lurensic({ secret: SECRET, mode: 'protect', decoys: { spec: true }, destinations: [], logger: { warn() {} } }).lurensic.manifest().decoys;
     const app = express();
     app.use(mw);
     if (real) app.get(real === 'main' ? d.spec_path : d.spec_aliases.at(-1), (_req, res) => res.json(spec));

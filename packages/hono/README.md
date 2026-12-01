@@ -35,9 +35,10 @@ For TypeScript, add `LurensicVariables` to the app's type, `new Hono<{ Variables
 - **Fails open.** Misconfiguration or internal errors let requests through untouched. `LURENSIC_DISABLED=1` switches
   Lurensic off.
 - **Off the request path.** `onDetect` runs after the response for each detection at `low` severity and above. On
-  Cloudflare Workers it finishes through `waitUntil`.
-- **The visitor's address** comes from the runtime on Node (`@hono/node-server`), Bun, Deno, Cloudflare Workers and
-  AWS Lambda. On Vercel and Netlify, pass `clientIp`.
+  Cloudflare Workers, Netlify and Vercel it finishes through the host's `waitUntil`. AWS Lambda freezes a function
+  once it returns, so there it finishes before the response, for at most 3 seconds.
+- **The visitor's address** comes from the runtime on Node (`@hono/node-server`), Bun, Deno, Cloudflare Workers,
+  AWS Lambda and Netlify. On Vercel, pass `clientIp`.
 - **Cloudflare Workers.** Settings come from the Worker's bindings.
 
 [Choose your setup](https://lurensic.com/docs/#/setup) has the full

@@ -3,7 +3,7 @@
 // argument stands in for what each runtime passes next to the request.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { lurensic, lurensicContext, memorySink, peerAddress } from '../dist/index.js';
+import { lurensic, lurensicContext, memoryDestination, peerAddress } from '../dist/index.js';
 
 const SECRET = 'fetch-adapter-secret-0123456789abcdef-01234';
 const quiet = { warn() {} };
@@ -64,9 +64,9 @@ const ATTACKS = [
 ];
 
 test('in observe mode every response is identical to the app without Lurensic', async () => {
-  const mem = memorySink();
+  const mem = memoryDestination();
   const plain = { fetch: buildApp() };
-  const guarded = lurensic(buildApp(), { secret: SECRET, mode: 'observe', sinks: [mem], logger: quiet });
+  const guarded = lurensic(buildApp(), { secret: SECRET, mode: 'observe', destinations: [mem], logger: quiet });
   for (const [path, init] of ATTACKS) {
     assert.deepEqual(await call(guarded, path, init), await call(plain, path, init), `response differs for ${path}`);
   }
@@ -78,7 +78,7 @@ test('in observe mode every response is identical to the app without Lurensic', 
 });
 
 test('protect mode serves bait files and adds HTML and JSON decoys', async () => {
-  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', decoys: { json: true }, sinks: [], logger: quiet });
+  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', decoys: { json: true }, destinations: [], logger: quiet });
   const env = await call(app, '/.env');
   assert.equal(env.status, 200);
   assert.match(env.body, /^PORT=\d+$/m);
@@ -94,7 +94,7 @@ test('protect mode serves bait files and adds HTML and JSON decoys', async () =>
 });
 
 test('the app can still read a request body that Lurensic inspected', async () => {
-  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', sinks: [], logger: quiet });
+  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', destinations: [], logger: quiet });
   const body = 'user=admin&password=correct-horse';
   const res = await call(app, '/login', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body });
   assert.equal(res.status, 200);
@@ -102,8 +102,8 @@ test('the app can still read a request body that Lurensic inspected', async () =
 });
 
 test('seal helpers reject and flag tampered IDs', async () => {
-  const mem = memorySink();
-  const app = lurensic(buildApp(), { secret: SECRET, sinks: [mem], logger: quiet });
+  const mem = memoryDestination();
+  const app = lurensic(buildApp(), { secret: SECRET, destinations: [mem], logger: quiet });
   const { orders } = JSON.parse((await call(app, '/orders')).body);
   assert.deepEqual(JSON.parse((await call(app, `/orders/${encodeURIComponent(orders[0])}`)).body), { id: '1043' });
   assert.equal((await call(app, `/orders/${encodeURIComponent(orders[0].replace('1043', '1044'))}`)).status, 404);
@@ -112,7 +112,7 @@ test('seal helpers reject and flag tampered IDs', async () => {
 });
 
 test('fails open if the engine misbehaves', async () => {
-  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', sinks: [], logger: quiet });
+  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', destinations: [], logger: quiet });
   app.lurensic.inspect = () => {
     throw new Error('engine exploded');
   };
@@ -122,8 +122,8 @@ test('fails open if the engine misbehaves', async () => {
 });
 
 test('form decoys add a hidden field to POST forms and catch an edited value', async () => {
-  const mem = memorySink();
-  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', decoys: { forms: true }, sinks: [mem], logger: quiet });
+  const mem = memoryDestination();
+  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', decoys: { forms: true }, destinations: [mem], logger: quiet });
   const page = (await call(app, '/signup')).body;
   const [, name, value] = /<input type="hidden" name="([^"]+)" value="([^"]+)">/.exec(page);
   assert.equal(page.match(/type="hidden"/g).length, 1, 'only the POST form gets the field');
@@ -136,7 +136,7 @@ test('form decoys add a hidden field to POST forms and catch an edited value', a
 
 test('a contained machine never reaches the application handlers', async () => {
   const hits = {};
-  const app = lurensic(buildApp(hits), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, sinks: [], logger: quiet });
+  const app = lurensic(buildApp(hits), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, destinations: [], logger: quiet });
   const visitor = (path, init) => call(app, path, init, '198.51.100.40');
   const attacker = (path, init) => call(app, path, init, '203.0.113.77');
   const home = await visitor('/');
@@ -161,7 +161,7 @@ test('a contained machine never reaches the application handlers', async () => {
 
 test('block containment answers 403 and observe mode never contains', async () => {
   for (const [mode, expected] of [['protect', 403], ['observe', 200]]) {
-    const app = lurensic(buildApp(), { secret: SECRET, mode, decoys: { json: true }, containment: { action: 'block' }, sinks: [], logger: quiet });
+    const app = lurensic(buildApp(), { secret: SECRET, mode, decoys: { json: true }, containment: { action: 'block' }, destinations: [], logger: quiet });
     const field = app.lurensic.manifest().decoys.json_field;
     await call(app, `/api/me?${field}=admin`);
     assert.equal((await call(app, '/')).status, expected, mode);
@@ -176,7 +176,7 @@ test('large, streamed, compressed and event-stream responses pass through untouc
     '/events': () => new Response('data: hello\n\n', { headers: { 'content-type': 'text/event-stream' } }),
     '/gz': () => new Response(new Uint8Array([31, 139, 8, 0]), { headers: { 'content-type': 'text/html', 'content-encoding': 'gzip' } }),
   };
-  const app = lurensic((request) => routes[new URL(request.url).pathname](), { secret: SECRET, mode: 'protect', sinks: [], logger: quiet });
+  const app = lurensic((request) => routes[new URL(request.url).pathname](), { secret: SECRET, mode: 'protect', destinations: [], logger: quiet });
   const res = await app.fetch(new Request('https://shop.example.com/big'), from('198.51.100.11'));
   assert.equal(await res.text(), big, 'a body over the decoration limit streams through unchanged');
   assert.equal((await call(app, '/events')).body, 'data: hello\n\n');
@@ -197,7 +197,7 @@ test('the client address comes from what each runtime passes', () => {
 
 test('settings can arrive with the request, as Cloudflare Workers bindings do', async () => {
   let waited = 0;
-  const app = lurensic(buildApp(), { sinks: [], logger: quiet });
+  const app = lurensic(buildApp(), { destinations: [], logger: quiet });
   const bindings = { LURENSIC_SECRET: SECRET, LURENSIC_MODE: 'protect', SOME_KV: {} };
   const ctx = { waitUntil: (p) => (waited++, p) };
   // On Workers, Cloudflare sets CF-Connecting-IP and the request carries `cf`.
@@ -212,18 +212,163 @@ test('AWS Lambda through Hono passes the address in the request context', () => 
   const req = new Request('https://shop.example.com/');
   assert.equal(peerAddress(req, { event: { requestContext: { http: { sourceIp: '198.51.100.6' } } } }), '198.51.100.6', 'API Gateway HTTP API and function URLs');
   assert.equal(peerAddress(req, { event: { requestContext: { identity: { sourceIp: '198.51.100.7' } } } }), '198.51.100.7', 'API Gateway REST API');
+  // An Application Load Balancer appends the address it saw to whatever the client sent.
+  const alb = new Request('https://shop.example.com/', { headers: { 'x-forwarded-for': '203.0.113.66, 198.51.100.9' } });
+  assert.equal(peerAddress(alb, { event: { requestContext: { elb: { targetGroupArn: 'arn:aws:elasticloadbalancing:x' } } } }), '198.51.100.9', 'ALB uses the entry it added');
+  assert.equal(peerAddress(alb, {}), '', 'without the ALB request context the header is not trusted');
+});
+
+test('behind a proxy that clientAddress does not list, attacks are reported and no one is contained', async () => {
+  // @hono/node-server behind nginx on the same host, with no clientAddress.
+  const nginx = { incoming: { socket: { remoteAddress: '127.0.0.1' } } };
+  const warnings = [];
+  const mem = memoryDestination();
+  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, destinations: [mem], logger: { warn: (m) => warnings.push(m) } });
+  const field = app.lurensic.manifest().decoys.json_field;
+  const via = (path, client) => app.fetch(new Request(`https://shop.example.com${path}`, { headers: { 'x-forwarded-for': client, 'x-real-ip': client } }), nginx);
+  await via(`/api/products?${field}=admin`, '198.51.100.70');
+  assert.equal((await via('/', '198.51.100.71')).status, 200, 'another visitor is served');
+  assert.equal(app.lurensic.contained().length, 0);
+  await app.lurensic.flush();
+  assert.ok(mem.events.some((e) => e.rule === 'decoy.param'), 'the attack is reported');
+  assert.equal(warnings.filter((w) => w.includes('127.0.0.1') && w.includes('trustedProxies')).length, 1, 'warned once');
+
+  // Listing the proxy fixes it.
+  const fixed = lurensic(buildApp(), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, clientAddress: { trustedProxies: ['127.0.0.1'] }, destinations: [], logger: quiet });
+  const f2 = fixed.lurensic.manifest().decoys.json_field;
+  await fixed.fetch(new Request(`https://shop.example.com/api/products?${f2}=admin`, { headers: { 'x-forwarded-for': '198.51.100.72' } }), nginx);
+  assert.deepEqual(fixed.lurensic.contained().map((m) => m.target), ['198.51.100.72']);
+});
+
+test('on an AWS Lambda Web Function the visitor address is found without any setting', async () => {
+  // As recorded on a live Web Function. The server is reached from
+  // 169.254.100.1, and Lambda adds the visitor's address last.
+  const webfn = { incoming: { socket: { remoteAddress: '169.254.100.1' } } };
+  const headers = { 'x-forwarded-for': '203.0.113.66, 198.51.100.80' };
+  const env = { LURENSIC_SECRET: SECRET, LURENSIC_MODE: 'protect', AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:8080', AWS_LAMBDA_FUNCTION_NAME: 'shop' };
+  const app = lurensic(buildApp(), { decoys: { json: true }, containment: true, env, destinations: [], logger: quiet });
+  const field = app.lurensic.manifest().decoys.json_field;
+  await app.fetch(new Request(`https://shop.example.com/api/products?${field}=admin`, { headers }), webfn);
+  assert.deepEqual(app.lurensic.contained().map((m) => m.target), ['198.51.100.80'], 'the address Lambda added, not the forged one');
+});
+
+/** The context Netlify Functions pass as the second argument, reduced to what Lurensic reads. */
+const netlifyContext = (ip, waitUntil) => ({ ip, requestId: '01JTESTREQUEST', geo: {}, site: { id: 'site' }, deploy: {}, waitUntil });
+
+test("Netlify's context gives the visitor's address, and a forged header changes nothing", async () => {
+  const forged = { 'x-forwarded-for': '203.0.113.66', 'x-nf-client-connection-ip': '203.0.113.66' };
+  const req = new Request('https://shop.example.com/', { headers: forged });
+  assert.equal(peerAddress(req, netlifyContext('198.51.100.20')), '198.51.100.20', 'Netlify Functions');
+  assert.equal(peerAddress(req, { context: netlifyContext('198.51.100.21') }), '198.51.100.21', "Hono's Netlify adapter wraps it as { context }");
+  assert.equal(peerAddress(req, { ip: '198.51.100.22' }), '', 'an object that only has ip is not taken for Netlify');
+
+  const mem = memoryDestination();
+  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', destinations: [mem], logger: quiet });
+  const res = await app.fetch(new Request('https://shop.example.com/.env', { headers: forged }), netlifyContext('198.51.100.23', () => {}));
+  assert.match(await res.text(), /^PORT=\d+$/m, 'Lurensic works on Netlify without clientIp');
+  await app.lurensic.flush();
+  const bait = mem.events.find((e) => e.rule === 'bait.path');
+  assert.equal(bait?.source.ip, '198.51.100.23');
+});
+
+test('work after the response goes to the host waitUntil on Netlify and Vercel', async () => {
+  const run = async (platform) => {
+    const handed = [];
+    const mem = memoryDestination();
+    const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', destinations: [mem], logger: quiet });
+    await app.fetch(new Request('https://shop.example.com/.env'), platform(handed));
+    assert.equal(handed.length, 1, 'one promise was handed over');
+    await Promise.all(handed);
+    assert.ok(mem.events.some((e) => e.rule === 'bait.path'), 'the promise covers delivery of the event');
+  };
+  await run((handed) => netlifyContext('198.51.100.30', (p) => handed.push(p)));
+  await run((handed) => ({ context: netlifyContext('198.51.100.31', (p) => handed.push(p)) }));
+
+  const key = Symbol.for('@vercel/request-context');
+  const handed = [];
+  globalThis[key] = { get: () => ({ waitUntil: (p) => handed.push(p) }) };
+  try {
+    const mem = memoryDestination();
+    const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', clientIp: () => '198.51.100.32', destinations: [mem], logger: quiet });
+    await app.fetch(new Request('https://shop.example.com/.env'));
+    assert.equal(handed.length, 1, "Vercel's request context received the promise");
+    await Promise.all(handed);
+    assert.ok(mem.events.some((e) => e.rule === 'bait.path'));
+  } finally {
+    delete globalThis[key];
+  }
+});
+
+test('on AWS Lambda, delivery finishes before the response is returned, for at most 3 seconds', async () => {
+  const before = process.env.AWS_LAMBDA_FUNCTION_NAME;
+  process.env.AWS_LAMBDA_FUNCTION_NAME = 'lurensic-test';
+  try {
+    const lambda = { event: { requestContext: { http: { sourceIp: '198.51.100.40' } } } };
+    const delivered = [];
+    const slow = { name: 'slow', minSeverity: 'info', write: async (records) => { await new Promise((r) => setTimeout(r, 150)); delivered.push(...records); } };
+    const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', destinations: [slow], logger: quiet });
+    await app.fetch(new Request('https://shop.example.com/.env'), lambda);
+    assert.ok(delivered.some((r) => r.event.rule === 'bait.path'), 'the event was delivered before fetch returned');
+
+    const stuck = { name: 'stuck', minSeverity: 'info', write: () => new Promise(() => {}) };
+    const hung = lurensic(buildApp(), { secret: SECRET, mode: 'protect', destinations: [stuck], logger: quiet });
+    const started = Date.now();
+    const res = await hung.fetch(new Request('https://shop.example.com/.env'), lambda);
+    const took = Date.now() - started;
+    assert.equal(res.status, 200);
+    assert.ok(took >= 2900 && took < 4500, `a destination that never answers holds the response for about 3 s, took ${took} ms`);
+    // Once a wait has hit the limit, later requests on that copy do not wait for the same stuck delivery.
+    for (const path of ['/', '/.git/config']) {
+      const t0 = Date.now();
+      await hung.fetch(new Request(`https://shop.example.com${path}`), lambda);
+      assert.ok(Date.now() - t0 < 500, `${path} after a stuck delivery took ${Date.now() - t0} ms`);
+    }
+
+    // The engine is created when the app loads, so it reads the settings as they were then.
+    process.env.LURENSIC_SECRET = SECRET;
+    process.env.LURENSIC_MODE = 'protect';
+    const early = lurensic(buildApp(), { destinations: [], logger: quiet });
+    process.env.LURENSIC_MODE = 'observe';
+    assert.match(await (await early.fetch(new Request('https://shop.example.com/.env'), lambda)).text(), /^PORT=\d+$/m, 'created at load on Lambda');
+  } finally {
+    delete process.env.LURENSIC_SECRET;
+    delete process.env.LURENSIC_MODE;
+    if (before === undefined) delete process.env.AWS_LAMBDA_FUNCTION_NAME;
+    else process.env.AWS_LAMBDA_FUNCTION_NAME = before;
+  }
+});
+
+test('a long-running server returns the response without waiting for delivery', async () => {
+  const delivered = [];
+  const slow = { name: 'slow', minSeverity: 'info', write: async (records) => { await new Promise((r) => setTimeout(r, 300)); delivered.push(...records); } };
+  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', clientIp: () => '198.51.100.50', destinations: [slow], logger: quiet });
+  await app.fetch(new Request('https://shop.example.com/.env'));
+  assert.equal(delivered.length, 0, 'nothing was delivered yet when fetch returned');
+  await app.lurensic.flush();
+  assert.ok(delivered.some((r) => r.event.rule === 'bait.path'));
+
+  // Off Lambda the engine waits for the first request, so settings loaded after the app module still count.
+  try {
+    const late = lurensic(buildApp(), { clientIp: () => '198.51.100.51', destinations: [], logger: quiet });
+    process.env.LURENSIC_SECRET = SECRET;
+    process.env.LURENSIC_MODE = 'protect';
+    assert.match(await (await late.fetch(new Request('https://shop.example.com/.env'))).text(), /^PORT=\d+$/m, 'created on the first request');
+  } finally {
+    delete process.env.LURENSIC_SECRET;
+    delete process.env.LURENSIC_MODE;
+  }
 });
 
 test('without a client address Lurensic steps aside instead of treating everyone as one machine', async () => {
   const warnings = [];
-  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, sinks: [], logger: { warn: (m) => warnings.push(m) } });
+  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, destinations: [], logger: { warn: (m) => warnings.push(m) } });
   const field = app.lurensic.manifest().decoys.json_field;
   const bare = (path) => app.fetch(new Request(`https://shop.example.com${path}`));
   await bare(`/api/products?${field}=admin`);
   assert.equal((await bare('/')).status, 200, 'nobody is contained');
   assert.equal(app.lurensic.contained().length, 0);
   assert.equal(warnings.filter((w) => w.includes('client address is unknown')).length, 1, 'warned once');
-  const withIp = lurensic(buildApp(), { secret: SECRET, mode: 'protect', clientIp: (r) => r.headers.get('x-nf-client-connection-ip'), sinks: [], logger: quiet });
+  const withIp = lurensic(buildApp(), { secret: SECRET, mode: 'protect', clientIp: (r) => r.headers.get('x-nf-client-connection-ip'), destinations: [], logger: quiet });
   const res = await withIp.fetch(new Request('https://shop.example.com/.env', { headers: { 'x-nf-client-connection-ip': '198.51.100.8' } }));
   assert.match(await res.text(), /^PORT=\d+$/m, 'clientIp makes Lurensic work');
 });
@@ -233,7 +378,7 @@ test('the subject option labels events and onDetect receives them', async () => 
   const app = lurensic(buildApp(), {
     secret: SECRET,
     mode: 'protect',
-    sinks: [],
+    destinations: [],
     logger: quiet,
     subject: (request) => request.headers.get('x-account') ?? undefined,
     onDetect: (event) => {
@@ -243,19 +388,19 @@ test('the subject option labels events and onDetect receives them', async () => 
   await call(app, '/.env', { headers: { 'x-account': 'acct_3', 'user-agent': 'python-requests/2.32' } });
   await app.lurensic.flush();
   assert.ok(seen.length > 0);
-  assert.ok(seen.every((e) => e.subject === 'acct_3' && e.kind !== 'system'));
+  assert.ok(seen.every((e) => e.subject === 'acct_3' && e.type !== 'system'));
 });
 
-test('an onDetect call that never settles cannot hold up the other sinks', async () => {
-  const { detectSink, memorySink: mem } = await import('../dist/index.js');
-  const event = { kind: 'detection', severity: 'high', rule: 'bait.path' };
-  const sink = detectSink(() => new Promise(() => {}), 'low', 50);
+test('an onDetect call that never settles cannot hold up the other destinations', async () => {
+  const { detectDestination, memoryDestination: mem } = await import('../dist/index.js');
+  const event = { type: 'detection', severity: 'high', rule: 'bait.path' };
+  const sink = detectDestination(() => new Promise(() => {}), 'low', 50);
   const started = Date.now();
   await assert.rejects(sink.write([{ line: '{}', event }, { line: '{}', event }]), /within 50 ms/);
   assert.ok(Date.now() - started < 1000);
-  // Through the engine, the other sinks still receive every event.
+  // Through the engine, the other destinations still receive every event.
   const after = mem();
-  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', sinks: [after], logger: quiet, onDetect: () => new Promise(() => {}) });
+  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', destinations: [after], logger: quiet, onDetect: () => new Promise(() => {}) });
   assert.equal(after.name, 'memory');
   await call(app, '/.env', { headers: { 'user-agent': 'python-requests/2.32' } });
   await call(app, '/.git/config');

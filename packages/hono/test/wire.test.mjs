@@ -45,7 +45,7 @@ async function call(app, path, ip, headers = {}) {
 const names = (h) => Object.keys(h).filter((k) => !VOLATILE.has(k)).sort();
 
 async function setUp() {
-  const mw = lurensic({ secret: SECRET, mode: 'protect', logger: quiet, sinks: [], decoys: { spec: true } });
+  const mw = lurensic({ secret: SECRET, mode: 'protect', logger: quiet, destinations: [], decoys: { spec: true } });
   const app = buildApp(mw);
   for (let n = 0; n < 9; n++) {
     await call(app, '/api/orders', `198.51.100.${n + 1}`, { 'user-agent': 'Mozilla/5.0' });
