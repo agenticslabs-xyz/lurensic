@@ -48,6 +48,7 @@ const FETCH_FILES: Record<string, string> = {
   '/.env': 'env',
   '/.git/config': 'git-config',
   '/.aws/credentials': 'aws-credentials',
+  '/.npmrc': 'npmrc',
   // A deployment serves its database dump at one of these, as the core's DUMP_PATHS.
   '/backup.sql': 'db-dump',
   '/dump.sql': 'db-dump',

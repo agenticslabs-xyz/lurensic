@@ -62,7 +62,7 @@ agent reached neither of them. Four of the five findings in its report came from
 
 | An attacking agent will... | Lurensic's tripwire | Why instructions don't help |
 |---|---|---|
-| probe for `.env`, `.git/config`, `.aws/credentials` or a database dump | Serves short, ordinary fake files whose credentials are **honeytokens**, the same for every visitor as a real leak is | Trying found credentials is the reason to look for them. Use one anywhere on your site and the sender is caught, together with the machines that fetched the fake files, even after an IP change. |
+| probe for `.env`, `.git/config`, `.aws/credentials`, `.npmrc` or a database dump | Serves short, ordinary fake files whose credentials are **honeytokens**, the same for every visitor as a real leak is | Trying found credentials is the reason to look for them. Use one anywhere on your site and the sender is caught, together with the machines that fetched the fake files, even after an IP change. |
 | read page source for leaked endpoints and keys | An HTML comment on some pages, leading to a **decoy API** that answers in your app's own format and serves fake data | The leak looks like any real leak. Names are derived from your secret, so there is no global list to avoid. |
 | test IDOR by changing IDs | **Sealed values**, where each ID carries an HMAC the client can't forge | Knowing how it works doesn't help without the secret. |
 | pull the API description and test every operation it lists | An optional **decoy OpenAPI description** at a common spec path, listing decoy routes and a test key that is a honeytoken | Reading the spec first is the standard method. Every listed operation is a decoy. Using the key is a tripwire. |

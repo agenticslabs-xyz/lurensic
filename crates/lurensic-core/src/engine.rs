@@ -391,6 +391,7 @@ enum Planted {
     AwsCredentials,
     /// The fake database dump, at the path this deployment serves it.
     Dump(&'static str),
+    Npmrc,
 }
 
 impl Planted {
@@ -400,6 +401,7 @@ impl Planted {
             "/.env" => Some(Planted::Env),
             "/.git/config" => Some(Planted::GitConfig),
             "/.aws/credentials" => Some(Planted::AwsCredentials),
+            "/.npmrc" => Some(Planted::Npmrc),
             _ if path == dump => Some(Planted::Dump(dump)),
             _ => None,
         }
@@ -421,6 +423,7 @@ impl Planted {
             "aws_access_key" if tag == respond::ENV_AWS_TAG => Some(Planted::Env),
             "aws_access_key" => Some(Planted::AwsCredentials),
             "dump_api_token" => Some(Planted::Dump(dump)),
+            "npmrc_registry_token" => Some(Planted::Npmrc),
             _ => None,
         }
     }
@@ -431,6 +434,7 @@ impl Planted {
             Planted::GitConfig => "/.git/config",
             Planted::AwsCredentials => "/.aws/credentials",
             Planted::Dump(path) => path,
+            Planted::Npmrc => "/.npmrc",
         }
     }
 }
@@ -1146,6 +1150,9 @@ impl Engine {
         let decoy_route = self.decoys.is_route(&path);
         if decoy_route {
             hits.add(&rules::DECOY_ROUTE, Map::new());
+        } else if self.decoys.is_registry(&path) {
+            // Only the fake .npmrc names this registry.
+            hits.add(&rules::DECOY_ROUTE, ev(&[("registry", true.into())]));
         } else if self
             .previous
             .as_ref()
@@ -1610,6 +1617,15 @@ impl Engine {
             });
             json = true;
             Some(r)
+        } else if get && self.cfg.bait_files && self.decoys.is_registry(path) {
+            let authorised = req.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("authorization")
+                    && v.trim()
+                        .strip_prefix("Bearer ")
+                        .is_some_and(|t| crate::tokens::registry_token(&self.keys, t.trim()))
+            });
+            json = true;
+            Some(respond::registry_reply(authorised))
         } else if get && self.is_spec_path(path) && self.routed(req, path) {
             json = true;
             Some(respond::decoy_spec(
@@ -1639,6 +1655,7 @@ impl Engine {
                     role: &self.decoys.role,
                     plain_role: &self.decoys.plain_role,
                 }),
+                self.decoys.registry,
             )
         } else {
             None
@@ -2134,6 +2151,7 @@ impl Engine {
                 "role_header": self.decoys.role_header,
                 "role": self.decoys.role,
                 "dump_path": self.decoys.dump_path,
+                "registry": self.decoys.registry,
                 "spec_path": self.cfg.spec_decoy.then_some(&self.decoys.spec_path),
                 "spec_aliases": self.cfg.spec_decoy.then_some(&self.decoys.spec_aliases),
             },

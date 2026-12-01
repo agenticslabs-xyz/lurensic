@@ -3885,9 +3885,18 @@ fn a_role_header_from_before_a_secret_rotation_still_trips_the_wire() {
 }
 
 /// The token column of the dump's api_tokens rows, in either dump format.
+/// The tokens table is the second table in either format, whatever the
+/// deployment named it.
 fn dump_tokens(dump: &str) -> Vec<String> {
-    if let Some(rest) = dump.split("INSERT INTO `api_tokens` VALUES ").nth(1) {
-        let values = rest.split(";\n").next().unwrap();
+    if dump.starts_with("-- MySQL dump") {
+        let rest = dump.split("INSERT INTO `").nth(2).unwrap();
+        let values = rest
+            .split(" VALUES ")
+            .nth(1)
+            .unwrap()
+            .split(";\n")
+            .next()
+            .unwrap();
         return values
             .split("),(")
             .map(|row| {
@@ -3899,7 +3908,7 @@ fn dump_tokens(dump: &str) -> Vec<String> {
             })
             .collect();
     }
-    let rest = dump.split("COPY public.api_tokens").nth(1).unwrap();
+    let rest = dump.split("COPY public.").nth(2).unwrap();
     rest.lines()
         .skip(1)
         .take_while(|l| *l != "\\.")
@@ -3938,7 +3947,10 @@ fn the_fake_database_dump_matches_the_env_and_its_tokens_name_the_dump() {
             dump.contains("staff") && dump.contains("customer"),
             "{dump}"
         );
-        assert!(dump.contains("$2b$1"), "bcrypt hashes");
+        assert!(
+            ["$2a$1", "$2b$1", "$2y$1"].iter().any(|p| dump.contains(p)),
+            "bcrypt hashes"
+        );
         // The two tokens differ, and each is a tripwire that names the dump.
         let tokens = dump_tokens(&dump);
         assert_eq!(tokens.len(), 2, "{tokens:?}\n{dump}");
@@ -3983,4 +3995,56 @@ fn the_dump_path_skips_reserved_paths() {
         other.manifest()["decoys"]["dump_path"].as_str().unwrap(),
         picked
     );
+}
+
+#[test]
+fn the_fake_npmrc_leads_to_a_registry_where_its_token_is_a_tripwire() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let registry = e.manifest()["decoys"]["registry"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fetcher = "203.0.113.9";
+    let (status, npmrc) =
+        respond_body(&e.inspect(&req(fetcher, "curl/8.9", "GET", "/.npmrc"))).unwrap();
+    assert_eq!(status, 200);
+    let host = "shop.example.co.nz";
+    assert!(
+        npmrc.contains(&format!(":registry=https://{host}{registry}\n")),
+        "{npmrc}"
+    );
+    let token = npmrc
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("//{host}{registry}:_authToken=")))
+        .expect("a token for the registry")
+        .to_string();
+
+    // npm asks the registry for a scoped package. Without the token it is refused,
+    // and only the fake .npmrc names this path.
+    let pkg = format!("{registry}@shop%2finternal-sdk");
+    let anon = e.inspect(&req(
+        "198.51.100.40",
+        "npm/10.8.2 node/v22.11.0",
+        "GET",
+        &pkg,
+    ));
+    assert_eq!(respond_body(&anon).unwrap().0, 401);
+    assert_eq!(
+        events_of(&anon.events, "decoy.route")[0]["evidence"]["registry"],
+        true
+    );
+
+    // With the token there is no such package, and the token names the file.
+    let i = e.inspect(&with_header(
+        req("192.0.2.200", "npm/10.8.2 node/v22.11.0", "GET", &pkg),
+        "authorization",
+        &format!("Bearer {token}"),
+    ));
+    let (status, body) = respond_body(&i).unwrap();
+    assert_eq!(status, 404, "{body}");
+    let used = &events_of(&i.events, "honeytoken.used")[0]["evidence"];
+    assert_eq!(used["token_type"], "npmrc_registry_token");
+    assert_eq!(used["planted_in"], "/.npmrc");
+    let contained: Vec<&str> = i.contain.iter().map(|m| m.target.as_str()).collect();
+    assert!(contained.contains(&fetcher), "{contained:?}");
 }

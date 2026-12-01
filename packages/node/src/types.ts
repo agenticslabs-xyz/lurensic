@@ -303,7 +303,7 @@ export interface LurensicOptions {
      * Your form handlers then receive one extra field, so enable it only if they ignore unknown fields.
      */
     forms?: boolean;
-    /** Fake `.env`, `.git/config`, `.aws/credentials` and a database dump such as `/backup.sql` (protect mode). Default true. */
+    /** Fake `.env`, `.git/config`, `.aws/credentials`, `.npmrc` and a database dump such as `/backup.sql` (protect mode). Default true. */
     baitFiles?: boolean;
     /**
      * A decoy OpenAPI description at `/openapi.json` or `/swagger.json`,

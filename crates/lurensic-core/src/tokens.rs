@@ -37,7 +37,7 @@ use crate::crypto::{
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Shape {
     /// The length of each honeytoken variant, indexed by the variant's number.
-    pub mixed: [usize; 10],
+    pub mixed: [usize; 11],
     pub canary: usize,
     /// The length of the random part of a decoy API cursor.
     pub cursor: usize,
@@ -70,14 +70,15 @@ impl Variant {
             | Variant::GitDeployPassword
             | Variant::SmtpPassword
             | Variant::EnvSecret
-            | Variant::DumpToken => &PASSWORD_LENS,
+            | Variant::DumpToken
+            | Variant::RegistryToken => &PASSWORD_LENS,
         }
     }
 }
 
 impl Shape {
     pub fn derive(keys: &Keys) -> Shape {
-        let mut mixed = [0; 10];
+        let mut mixed = [0; 11];
         for (v, len) in mixed.iter_mut().enumerate().skip(1) {
             let Some(variant) = Variant::from_u8(v as u8) else {
                 continue;
@@ -126,6 +127,8 @@ pub enum Variant {
     EnvSecret = 8,
     /// An API token in the fake database dump.
     DumpToken = 9,
+    /// The package registry token in the fake `.npmrc`.
+    RegistryToken = 10,
 }
 
 impl Variant {
@@ -140,6 +143,7 @@ impl Variant {
             7 => Variant::SpecSandboxKey,
             8 => Variant::EnvSecret,
             9 => Variant::DumpToken,
+            10 => Variant::RegistryToken,
             _ => return None,
         })
     }
@@ -155,6 +159,7 @@ impl Variant {
             Variant::SpecSandboxKey => "spec_sandbox_key",
             Variant::EnvSecret => "env_secret",
             Variant::DumpToken => "dump_api_token",
+            Variant::RegistryToken => "npmrc_registry_token",
         }
     }
 }
@@ -426,6 +431,14 @@ pub const SPEC_KEY_PREFIX: &str = "sk_test_";
 /// internal key exactly as the fake `.env` holds it, or `sk_test_` and the key
 /// in the decoy description. Any other prefix, length or kind is refused.
 /// Honeytokens are still detected wherever they appear, by `scan`.
+/// The registry token from the fake `.npmrc`, exactly as it was planted, as
+/// a registry takes it in `Authorization: Bearer`.
+pub fn registry_token(keys: &Keys, value: &str) -> bool {
+    let run = value.as_bytes();
+    run.iter().all(u8::is_ascii_alphanumeric)
+        && verify_mixed(keys, run).is_some_and(|f| f.kind == Variant::RegistryToken.label())
+}
+
 pub fn api_key(keys: &Keys, value: &str) -> bool {
     [
         ("", Variant::InternalApiKey),
