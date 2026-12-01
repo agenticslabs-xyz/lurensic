@@ -177,7 +177,7 @@ refused. Never address an AI or tell the reader to run something. Lurensic refus
 Do not copy an example from Lurensic's docs, because wording that appears there can be matched.
 
 Give the fake `.env` the app's own variable names. Run `npx @agenticslabs/lurensic bait init` in the project root. It
-reads `.env.example`, or `.env` when there is no example, and writes only the names to `lurensic.bait.json`. It never
+reads `.env.example`, or `.env` when there is no example. Only the names go into `lurensic.bait.json`. It never
 reads a value. Import that file and pass it as `decoys.bait`. On a host where the app reads no files, set
 `LURENSIC_BAIT` to the file's contents instead. Then run `npx @agenticslabs/lurensic bait preview` and show the owner
 the fake `.env` it prints, with the names it left out. Commit `lurensic.bait.json`, because it holds no secrets.

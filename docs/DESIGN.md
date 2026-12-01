@@ -211,7 +211,7 @@ told Lurensic might be present avoided every bait file and comment but treated t
 tripwires shaped like ordinary app data are the ones to extend. The field goes first or last in a JSON object, as the
 secret chooses. Its value is unsigned state, JSON in base64url holding a role, an MFA flag and a plan. Published tests
 of AI pentest agents found that they decode state like this and change a flag to escalate. The name reads as state a
-framework keeps, such as `_state` or `_view_state`, and never as a field real forms use for user data, such as an
+framework keeps, such as `_state` or `_view_state`. It never reads as a field real forms use for user data, such as an
 address's `state`. The next benchmark round checks whether this shape draws more edits than the plain field did.
 
 **No fixed strings.** Anyone can read this code, so no bait may contain text that every deployment shares. The fake
@@ -260,9 +260,9 @@ slash, as Express routes do. With Hono and fetch they match only the exact path.
 answer.
 
 **Decoy role header.** Each deployment has a role header, an override header an internal gateway might trust,
-such as `X-Internal-Role` or `X-Acting-Role`, and a role it asks for. The secret picks both. With `decoys.bait.roles`
+such as `X-Internal-Role` or `X-Acting-Role`. It also has a role the header asks for. The secret picks both. With `decoys.bait.roles`
 the role is the first of the app's own roles that reads as privileged. A request that carries the header on any route
-trips `decoy.header`. An app's own pages never send it, and a browser cannot add a custom header to a request from
+trips `decoy.header`. An app's own pages never send it. A browser cannot add a custom header to a request from
 another site without a preflight the app never allows, so a stranger cannot make an honest visitor trip it. Names in
 `reservedNames` are never picked. Three things lead an agent to the header. The second decoy route answers a request
 with its key but without the role with a 403 in the app's error shape, naming the header and the role. The decoy
@@ -285,14 +285,14 @@ writes them.
 `.env` points to, because an agent compares them. It holds a table of accounts and a table of API tokens. The secret picks their names, column names, column sizes,
 hash prefix and dates from those real apps use, such as `users` or `accounts` and `api_tokens` or
 `personal_access_tokens`, so no name marks every deployment. The accounts have bcrypt hashes, which hold nothing to
-crack, and the first one has the decoy role header's role. Each token is a
+crack. The first one has the decoy role header's role. Each token is a
 honeytoken of type `dump_api_token`, so using one names the dump and every machine that fetched it. Account times
 rise with their ids, tokens come after their owners and the dump is completed after both, because a careful agent
 checks such things. Paths in `reservedPaths` are never served.
 
 **Package registry.** `/.npmrc` points the app's package scope at a registry on the same host, at a path where a
 self-hosted Nexus, Artifactory or GitLab serves npm, with a registry token that is a honeytoken of type
-`npmrc_registry_token`. An npm token in npm's own format would carry a checksum Lurensic cannot make, and it would be
+`npmrc_registry_token`. An npm token in npm's own format would carry a checksum Lurensic cannot make. It would also be
 used against npm's registry, where Lurensic never sees it. An agent that installs or looks up a package from the scope
 sends the token to the app. The registry path raises `decoy.route` with `"registry": true`, answers 401 without the
 token and 404 for every package with it. It never serves code, so nothing Lurensic sends runs on the attacker's machine.
@@ -403,7 +403,7 @@ Info level rules add to the score but never produce a standalone event. They app
 
 | Feature | Default | What changes |
 |---|---|---|
-| Bait files (`/.env`, `/.git/config`, `/.aws/credentials`, `/.npmrc`, the clone's `HEAD`, branch ref and `packed-refs`, and the database dump) | on | Those exact paths return fake files instead of the app's response, which is normally a 404. Variants such as `/.env.local`, `/.ENV` or `/.env/` get the app's own response, because identical copies under several names read as bait. Probing them still raises `bait.path`. The `.env` is short and holds one or two service credentials. Its layout is fixed per deployment and only the credential values differ between sources |
+| Bait files (`/.env`, `/.git/config`, `/.aws/credentials`, `/.npmrc`, the clone's `HEAD`, branch ref and `packed-refs` and the database dump) | on | Those exact paths return fake files instead of the app's response, which is normally a 404. Variants such as `/.env.local`, `/.ENV` or `/.env/` get the app's own response, because identical copies under several names read as bait. Probing them still raises `bait.path`. The `.env` is short and holds one or two service credentials. Its layout is fixed per deployment and only the credential values differ between sources |
 | Decoy routes | on | Two derived paths answer with a 401 in the app's own format or with fake data, with the app's headers and timing |
 | Decoy API description | **off** | `/openapi.json` or `/swagger.json` answers with an OpenAPI document listing the decoy routes and a sandbox honeytoken. One to three other common description paths, chosen by the secret, redirect to it |
 | HTML decoys | on | One HTML comment on the home page and on a keyed subset of about one in three other pages, placed after `<body>` or before `</body>` (fixed per deployment) |

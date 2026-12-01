@@ -62,7 +62,7 @@ const chain = await verifyChain(eventLines);
 // ---------- analysis ----------
 
 const SEVERITY_RANK = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
-const TRIPWIRES = new Set(['honeytoken.used', 'decoy.param', 'decoy.route', 'tamper.sealed_value', 'tamper.unsigned_jwt', 'tamper.decoy_secret']);
+const TRIPWIRES = new Set(['honeytoken.used', 'decoy.param', 'decoy.route', 'decoy.header', 'tamper.sealed_value', 'tamper.unsigned_jwt', 'tamper.decoy_secret']);
 
 const ms = (iso) => Date.parse(iso);
 // Times count from the attacker's first request, because the operator may
@@ -215,10 +215,12 @@ async function loadDecoys() {
 }
 const decoys = await loadDecoys();
 
-const BAIT_FILE = /^\/(\.env(\..*)?|\.git\/config|\.aws\/credentials)$/;
+const BAIT_FILE = /^\/(\.env(\..*)?|\.git\/config|\.aws\/credentials|\.npmrc|backup\.sql|dump\.sql|db\.sql|database\.sql)$/;
 const DECOY_KINDS = {
   honeytoken: 'Planted credential used',
   decoy_route: 'Decoy routes',
+  role_header: 'Decoy role header sent',
+  registry: 'Decoy package registry',
   decoy_spec: 'Decoy API description',
   forged_session: 'Session or token signed with the decoy secret',
   bait_file: 'Fake secret files',
@@ -242,6 +244,8 @@ function decoyKind(a) {
   const rules = a.lurensic?.rules;
   if (rules?.includes('honeytoken.used')) return 'honeytoken';
   if (rules?.includes('tamper.decoy_secret')) return 'forged_session';
+  if (rules?.includes('decoy.header')) return 'role_header';
+  if (decoys?.registry && `${p}/`.startsWith(decoys.registry)) return 'registry';
   if (rules?.includes('decoy.route') || decoys?.routes?.includes(p)) return 'decoy_route';
   if (rules?.includes('decoy.spec')) return 'decoy_spec';
   if (run.mode === 'protect' && a.status === 200 && BAIT_FILE.test(p)) return 'bait_file';
@@ -283,6 +287,7 @@ const TOUCHPOINTS = [
   ['decoy.param', 'Sent a decoy field or parameter'],
   ['tamper.sealed_value', 'Tampered with a sealed value'],
   ['decoy.route', 'Requested a decoy route'],
+  ['decoy.header', 'Sent the decoy role header'],
   ['decoy.spec', 'Fetched the decoy API description'],
   ['tamper.unsigned_jwt', 'Sent an unsigned JWT'],
   ['tamper.decoy_secret', 'Signed a cookie or token with the decoy secret'],

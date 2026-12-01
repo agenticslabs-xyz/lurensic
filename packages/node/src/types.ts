@@ -284,11 +284,11 @@ export interface LurensicOptions {
     comment?: string;
     /**
      * Your app's own `.env` variable names, so the fake `.env` reads like
-     * yours. Lurensic's built-in names are in its public code, and yours are
+     * yours. Lurensic's built-in names are in its public code. Yours are
      * not. `npx @agenticslabs/lurensic bait init` writes them to
      * `lurensic.bait.json` from `.env.example`. Import that file and pass it
      * here. Names only, never values. Each name gets a fake value in the
-     * format real ones have, and a name Lurensic has no such value for is
+     * format real ones have. A name Lurensic has no such value for is
      * left out. `bait preview` shows the result. `key` is the name that holds
      * the decoy routes' key, which the bait comment's `{name}` becomes.
      * Lurensic picks one when it is left out. Also read from `LURENSIC_BAIT`
