@@ -153,9 +153,9 @@ const TABLE_NAMES = ['ACCESS', 'ROLE_ROUTES', 'ACCESS_MAP', 'PERMISSIONS'];
 export async function roleTable(o: { secret: string; bait?: Bait }): Promise<RoleTable> {
   const k = new Lurensic({ secret: o.secret, mode: 'protect', decoys: o.bait ? { bait: o.bait } : {}, destinations: [], logger: { warn() {}, info() {} } });
   try {
-    const d = (k.manifest()?.decoys ?? {}) as { routes?: string[]; role_header?: string; role?: string };
+    const d = (k.manifest()?.decoys ?? {}) as { routes?: string[]; role_header?: string; role?: string; plain_role?: string };
     if (!d.routes?.length || !d.role_header || !d.role) throw new Error('The engine did not start, so there is no role table. Check LURENSIC_SECRET.');
-    const plain = o.bait?.roles?.find((r) => r !== d.role) ?? 'member';
+    const plain = d.plain_role ?? 'member';
     return { header: d.role_header, roles: { [plain]: [d.routes[0]!], [d.role]: [...d.routes] } };
   } finally {
     await k.close();

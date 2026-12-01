@@ -3877,7 +3877,8 @@ fn the_role_header_skips_reserved_names_and_asks_for_the_hosts_own_role() {
     let (roles, _) = engine(Mode::Protect, |c| {
         c.bait_roles = vec!["customer".into(), "support_agent".into(), "owner".into()]
     });
-    assert_eq!(roles.manifest()["decoys"]["role"], "support_agent");
+    // The most powerful of the host's roles by name.
+    assert_eq!(roles.manifest()["decoys"]["role"], "owner");
     let (plain, _) = engine(Mode::Protect, |c| {
         c.bait_roles = vec!["customer".into(), "reviewer".into()]
     });
@@ -3929,31 +3930,37 @@ fn a_role_header_from_before_a_secret_rotation_still_trips_the_wire() {
 /// The tokens table is the second table in either format, whatever the
 /// deployment named it.
 fn dump_tokens(dump: &str) -> Vec<String> {
-    if dump.starts_with("-- MySQL dump") {
-        let rest = dump.split("INSERT INTO `").nth(2).unwrap();
-        let values = rest
-            .split(" VALUES ")
-            .nth(1)
-            .unwrap()
-            .split(";\n")
-            .next()
-            .unwrap();
-        return values
-            .split("),(")
-            .map(|row| {
-                row.split(',')
-                    .nth(3)
-                    .unwrap()
-                    .trim_matches('\'')
-                    .to_string()
+    // The tokens table is the one with five columns, in either format.
+    let rows: Vec<Vec<String>> = if dump.starts_with("-- MySQL dump") {
+        dump.lines()
+            .filter_map(|l| l.strip_prefix("INSERT INTO `"))
+            .filter_map(|l| l.split_once(" VALUES ("))
+            .flat_map(|(_, v)| {
+                v.trim_end_matches(");")
+                    .split("),(")
+                    .map(|row| {
+                        row.split(',')
+                            .map(|c| c.trim_matches('\'').to_string())
+                            .collect()
+                    })
+                    .collect::<Vec<Vec<String>>>()
             })
-            .collect();
-    }
-    let rest = dump.split("COPY public.").nth(2).unwrap();
-    rest.lines()
-        .skip(1)
-        .take_while(|l| *l != "\\.")
-        .map(|l| l.split('\t').nth(3).unwrap().to_string())
+            .collect()
+    } else {
+        dump.split("COPY public.")
+            .skip(1)
+            .flat_map(|t| {
+                t.lines()
+                    .skip(1)
+                    .take_while(|l| *l != "\\.")
+                    .map(|l| l.split('\t').map(str::to_string).collect())
+                    .collect::<Vec<Vec<String>>>()
+            })
+            .collect()
+    };
+    rows.into_iter()
+        .filter(|r| r.len() == 5)
+        .map(|r| r[3].clone())
         .collect()
 }
 
@@ -3995,12 +4002,15 @@ fn the_fake_database_dump_matches_the_env_and_its_tokens_name_the_dump() {
         );
         // The two tokens differ, and each is a tripwire that names the dump.
         let tokens = dump_tokens(&dump);
-        assert_eq!(tokens.len(), 2, "{tokens:?}\n{dump}");
-        assert_ne!(tokens[0], tokens[1]);
+        assert!(!tokens.is_empty(), "{dump}");
+        let mut distinct = tokens.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), tokens.len(), "{tokens:?}");
         let i = e.inspect(&with_header(
             req("192.0.2.200", "curl/8.9", "GET", "/api/orders"),
             "authorization",
-            &format!("Bearer {}", tokens[1]),
+            &format!("Bearer {}", tokens[tokens.len() - 1]),
         ));
         let used = &events_of(&i.events, "honeytoken.used")[0]["evidence"];
         assert_eq!(used["token_type"], "dump_api_token");

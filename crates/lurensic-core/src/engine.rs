@@ -620,13 +620,19 @@ impl Engine {
         decoys.env = respond::HostEnv::resolve(&keys, &cfg.bait_env, &cfg.bait_env_key);
         if !cfg.bait_roles.is_empty() {
             decoys.role = decoys::pick_role(&keys, &cfg.bait_roles);
-            if let Some(plain) = cfg.bait_roles.iter().find(|r| **r != decoys.role) {
-                decoys.plain_role = plain.clone();
-            }
+            decoys.plain_role = decoys::pick_plain_role(&keys, &cfg.bait_roles, &decoys.role);
+            decoys.mass_value = decoys::state_value(&keys, &decoys.plain_role);
         }
         let previous = cfg.usable_previous_secret().map(|p| {
             let keys = Keys::new(p);
-            let decoys = decoys::derive(&keys, &cfg.reserved_paths, &cfg.reserved_names);
+            let mut decoys = decoys::derive(&keys, &cfg.reserved_paths, &cfg.reserved_names);
+            // The same roles as the current decoys, so state served before the
+            // rotation is recognised when it comes back.
+            if !cfg.bait_roles.is_empty() {
+                decoys.role = decoys::pick_role(&keys, &cfg.bait_roles);
+                decoys.plain_role = decoys::pick_plain_role(&keys, &cfg.bait_roles, &decoys.role);
+                decoys.mass_value = decoys::state_value(&keys, &decoys.plain_role);
+            }
             Previous { keys, decoys }
         });
         let mut log = EventLog::new(
@@ -2244,6 +2250,7 @@ impl Engine {
                 "own_fields": own_fields,
                 "role_header": self.decoys.role_header,
                 "role": self.decoys.role,
+                "plain_role": self.decoys.plain_role,
                 "dump_path": self.cfg.dump_decoy.then_some(self.decoys.dump_path),
                 "spec_path": self.cfg.spec_decoy.then_some(&self.decoys.spec_path),
                 "spec_aliases": self.cfg.spec_decoy.then_some(&self.decoys.spec_aliases),

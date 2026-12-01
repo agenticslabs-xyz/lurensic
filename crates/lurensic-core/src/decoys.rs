@@ -50,19 +50,22 @@ const ROLE_HEADERS: &[&str] = &[
 ];
 /// Roles the decoy asks for when the host names none.
 const ROLES: &[&str] = &["staff", "admin", "support", "ops", "internal"];
-/// Words that mark a privileged role among the host's own.
+/// Words that mark a privileged role among the host's own, the most
+/// powerful first.
 const PRIVILEGED: &[&str] = &[
-    "admin",
-    "staff",
-    "ops",
-    "support",
-    "internal",
     "superuser",
     "owner",
-    "manager",
-    "employee",
+    "admin",
     "root",
+    "staff",
+    "manager",
+    "ops",
+    "internal",
+    "employee",
+    "support",
 ];
+/// The ordinary role in decoy data when the host names none.
+const PLAIN_ROLES: &[&str] = &["customer", "user", "member"];
 /// How the gated decoy route says which role it wants.
 const ROLE_MESSAGES: &[&str] = &[
     "missing {header} header for role {role}",
@@ -85,19 +88,30 @@ fn pick_role_header(keys: &Keys, reserved: &[String]) -> String {
         })
 }
 
-/// The role the decoy asks for. Among the host's own roles, the first that
-/// reads as privileged, else the last one. Otherwise one the secret picks.
+/// The role the decoy asks for. Among the host's own roles, the most
+/// powerful by name, else the last one. Otherwise one the secret picks.
 pub fn pick_role(keys: &Keys, host_roles: &[String]) -> String {
-    host_roles
+    PRIVILEGED
         .iter()
-        .find(|r| {
-            PRIVILEGED
+        .find_map(|p| {
+            host_roles
                 .iter()
-                .any(|p| r.to_ascii_lowercase().contains(p))
+                .find(|r| r.to_ascii_lowercase().contains(p))
         })
         .or(host_roles.last())
         .cloned()
         .unwrap_or_else(|| keys.pick("decoy/role", &[], ROLES).to_string())
+}
+
+/// The ordinary role in decoy data, the state field, the dump and the role
+/// table alike. Among the host's own roles, the first that is not the decoy
+/// role. Otherwise one the secret picks.
+pub fn pick_plain_role(keys: &Keys, host_roles: &[String], role: &str) -> String {
+    host_roles
+        .iter()
+        .find(|r| *r != role)
+        .cloned()
+        .unwrap_or_else(|| keys.pick("decoy/role/plain", &[], PLAIN_ROLES).to_string())
 }
 
 /// Names for the decoy state field. Each reads as state a framework keeps
@@ -116,7 +130,6 @@ const STATE_NAMES: &[&str] = &[
 /// state like this and flip a role or an MFA flag to escalate, and any change
 /// to the value is a tripwire.
 const STATE_ROLE_KEYS: &[&str] = &["role", "user_role", "access"];
-const STATE_ROLES: &[&str] = &["member", "customer", "user", "basic", "standard"];
 const STATE_MFA_KEYS: &[&str] = &["mfa_required", "mfa", "require_2fa", "two_factor"];
 const STATE_PLAN_KEYS: &[&str] = &["plan", "tier"];
 const STATE_PLANS: &[&str] = &["free", "basic", "standard", "starter"];
@@ -179,7 +192,8 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 /// The decoy state field's value, fixed per deployment.
-fn state_value(keys: &Keys) -> String {
+/// The decoy state field's value for the deployment's ordinary role.
+pub fn state_value(keys: &Keys, plain_role: &str) -> String {
     let pick = |what: &str, from: &[&str]| {
         keys.pick("decoy/field/state", &[what.as_bytes()], from)
             .to_string()
@@ -188,7 +202,7 @@ fn state_value(keys: &Keys) -> String {
         format!(
             "\"{}\":\"{}\"",
             pick("role-key", STATE_ROLE_KEYS),
-            pick("role", STATE_ROLES)
+            plain_role
         ),
         format!("\"{}\":true", pick("mfa-key", STATE_MFA_KEYS)),
         format!(
@@ -314,11 +328,12 @@ pub fn derive(keys: &Keys, reserved_paths: &[String], reserved_names: &[String])
             routes.push(r);
         }
     }
+    let plain_role = pick_plain_role(keys, &[], "");
     Decoys {
         routes,
         debug_param: pick_name(keys, "decoy/param", PARAM_A, PARAM_B, reserved_names),
         mass_field: pick_state_name(keys, reserved_names),
-        mass_value: state_value(keys),
+        mass_value: state_value(keys, &plain_role),
         build_id: hex(&keys.mac("decoy/build", &[])[..4])[..7].to_string(),
         spec_path,
         spec_aliases,
@@ -327,9 +342,7 @@ pub fn derive(keys: &Keys, reserved_paths: &[String], reserved_names: &[String])
         env: None,
         role_header: pick_role_header(keys, reserved_names),
         role: pick_role(keys, &[]),
-        plain_role: keys
-            .pick("decoy/role/plain", &[], &["customer", "user", "member"])
-            .to_string(),
+        plain_role,
         dump_path: {
             let start = keys.u32("decoy/dump", &[]) as usize;
             (0..DUMP_PATHS.len())

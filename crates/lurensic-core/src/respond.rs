@@ -101,14 +101,34 @@ fn project(d: &str) -> String {
     d.split('.').next().unwrap_or("app").replace('-', "_")
 }
 
-const SMTP_HOSTS: &[&str] = &[
-    "smtp.sendgrid.net",
-    "smtp.mailgun.org",
-    "smtp.postmarkapp.com",
-    "email-smtp.eu-west-1.amazonaws.com",
-    "email-smtp.us-east-1.amazonaws.com",
-    "smtp.resend.com",
-];
+/// The database user in the fake `.env`, which also owns the tables in the
+/// fake dump, because an agent compares them.
+fn db_user(keys: &Keys, base: &str) -> String {
+    [
+        base.to_string(),
+        "app".into(),
+        "admin".into(),
+        format!("{base}_app"),
+    ][num(keys, "env/db/user") % 4]
+        .clone()
+}
+
+/// The mail server in the fake `.env` and the user it takes. Each takes an
+/// ordinary password, so a planted one has the format a real one has.
+fn smtp(keys: &Keys, d: &str) -> (String, String) {
+    let from = choose(
+        keys,
+        "env/smtp/from",
+        &["no-reply", "noreply", "notifications", "mailer", "hello"],
+    );
+    match num(keys, "env/smtp/host") % 5 {
+        0 => ("smtp.office365.com".into(), format!("{from}@{d}")),
+        1 => ("smtp.zoho.com".into(), format!("{from}@{d}")),
+        2 => ("smtp.mailgun.org".into(), format!("postmaster@mg.{d}")),
+        3 => (format!("mail.{d}"), format!("{from}@{d}")),
+        _ => (format!("smtp.{d}"), format!("{from}@{d}")),
+    }
+}
 
 /// The session secret in the fake `.env`. It is fixed per deployment. A cookie
 /// or token signed with it was forged by whoever read the fake file.
@@ -220,9 +240,7 @@ fn env_file(keys: &Keys, tag: Tag, d: &str) -> String {
             0 => {
                 let (scheme, port) = [("postgres", 5432), ("postgresql", 5432), ("mysql", 3306)]
                     [num(keys, "env/db") % 3];
-                let user = [base.as_str(), "app", "admin", &format!("{base}_app")]
-                    [num(keys, "env/db/user") % 4]
-                    .to_string();
+                let user = db_user(keys, &base);
                 let host = choose(keys, "env/db/host", &["localhost", "127.0.0.1", "db"]);
                 out.push_str(&format!(
                     "DATABASE_URL={scheme}://{user}:{}@{host}:{port}/{base}\n",
@@ -232,14 +250,9 @@ fn env_file(keys: &Keys, tag: Tag, d: &str) -> String {
             1 => {
                 let p = choose(keys, "env/smtp/prefix", &["SMTP_", "MAIL_", "EMAIL_"]);
                 let pass = choose(keys, "env/smtp/pass", &["PASS", "PASSWORD"]);
-                let from = choose(
-                    keys,
-                    "env/smtp/from",
-                    &["no-reply", "noreply", "notifications", "mailer", "hello"],
-                );
+                let (host, user) = smtp(keys, d);
                 out.push_str(&format!(
-                    "{p}HOST={}\n{p}PORT=587\n{p}USER={from}@{d}\n{p}{pass}={}\n",
-                    choose(keys, "env/smtp/host", SMTP_HOSTS),
+                    "{p}HOST={host}\n{p}PORT=587\n{p}USER={user}\n{p}{pass}={}\n",
                     mint_mixed(keys, tag, Variant::SmtpPassword)
                 ));
             }
@@ -284,7 +297,6 @@ const SESSION_NAMES: &[&str] = &[
     "JWT_SECRET",
     "APP_SECRET",
     "SECRET_KEY",
-    "SECRET_KEY_BASE",
     "AUTH_SECRET",
     "NEXTAUTH_SECRET",
     "TOKEN_SECRET",
@@ -436,7 +448,14 @@ fn own_api_key(name: &str) -> bool {
 
 /// A fake value for one name in a host-written `.env`, or `None` when Lurensic
 /// cannot make one in the format a real value has, and leaves the name out.
-fn host_value(keys: &Keys, tag: Tag, d: &str, base: &str, name: &str) -> Option<String> {
+fn host_value(
+    keys: &Keys,
+    tag: Tag,
+    d: &str,
+    base: &str,
+    name: &str,
+    has_mysql: bool,
+) -> Option<String> {
     let n = name.to_ascii_uppercase();
     let parts: Vec<&str> = n.split('_').filter(|p| !p.is_empty()).collect();
     let has = |w: &str| parts.contains(&w);
@@ -463,6 +482,32 @@ fn host_value(keys: &Keys, tag: Tag, d: &str, base: &str, name: &str) -> Option<
         "AWS_ACCESS_KEY_ID" => return Some(mint_aws_key_id(keys, ENV_AWS_TAG)),
         "AWS_SECRET_ACCESS_KEY" => return Some(aws_secret_key(keys, ENV_AWS_TAG)),
         "AWS_REGION" | "AWS_DEFAULT_REGION" => return Some(aws_region(keys).into()),
+        // Framework keys in the format each framework generates.
+        "APP_KEY" => {
+            return Some(format!(
+                "base64:{}",
+                crate::crypto::base64(&keys.mac("bait/env/app-key", &[]))
+            ))
+        }
+        "SECRET_KEY_BASE" => {
+            let a = keys.mac("bait/env/key-base", &[b"a"]);
+            let b = keys.mac("bait/env/key-base", &[b"b"]);
+            return Some(format!("{}{}", hex(&a), hex(&b)));
+        }
+        "DJANGO_SECRET_KEY" => {
+            const DJANGO: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*(-_=+)";
+            let a = keys.mac("bait/env/django", &[b"a"]);
+            let b = keys.mac("bait/env/django", &[b"b"]);
+            return Some(
+                a.iter()
+                    .chain(b.iter())
+                    .take(50)
+                    .map(|x| DJANGO[*x as usize % DJANGO.len()] as char)
+                    .collect(),
+            );
+        }
+        "DB_CONNECTION" => return Some(if has_mysql { "mysql" } else { "pgsql" }.into()),
+        "MAIL_MAILER" => return Some("smtp".into()),
         _ => {}
     }
     if parts.iter().any(|p| OTHER_SERVICES.contains(p)) || has("AWS") {
@@ -533,7 +578,8 @@ fn host_value(keys: &Keys, tag: Tag, d: &str, base: &str, name: &str) -> Option<
         let mysql = has("MYSQL") || has("MARIADB");
         let port = if mysql { "3306" } else { "5432" };
         let host = choose(keys, "env/db/host", &["localhost", "127.0.0.1", "db"]);
-        let user = [base, "app", "admin"][num(keys, "env/db/user") % 3];
+        let user = db_user(keys, base);
+        let user = user.as_str();
         return match last {
             "URL" | "URI" => Some(format!(
                 "{}://{user}:{}@{host}:{port}/{base}",
@@ -550,9 +596,9 @@ fn host_value(keys: &Keys, tag: Tag, d: &str, base: &str, name: &str) -> Option<
     }
     if has("SMTP") || has("MAIL") || has("EMAIL") {
         return match last {
-            "HOST" | "SERVER" => Some(choose(keys, "env/smtp/host", SMTP_HOSTS).into()),
+            "HOST" | "SERVER" => Some(smtp(keys, d).0),
             "PORT" => Some("587".into()),
-            "USER" | "USERNAME" => Some(format!("no-reply@{d}")),
+            "USER" | "USERNAME" => Some(smtp(keys, d).1),
             "PASSWORD" | "PASS" => Some(mint_mixed(keys, tag, Variant::SmtpPassword)),
             "FROM" | "SENDER" | "ADDRESS" => Some(format!("no-reply@{d}")),
             _ => None,
@@ -581,6 +627,7 @@ fn host_value(keys: &Keys, tag: Tag, d: &str, base: &str, name: &str) -> Option<
 /// left out.
 fn host_env_file(keys: &Keys, tag: Tag, d: &str, env: &HostEnv) -> String {
     let base = project(d);
+    let mysql = dump_is_mysql(keys, Some(env));
     let mut out = String::new();
     for (slot, name) in env.names.iter().enumerate() {
         let value = if *name == env.key {
@@ -588,7 +635,7 @@ fn host_env_file(keys: &Keys, tag: Tag, d: &str, env: &HostEnv) -> String {
         } else if *name == env.session {
             Some(decoy_session_secret(keys))
         } else {
-            host_value(keys, slot_tag(slot), d, &base, name)
+            host_value(keys, slot_tag(slot), d, &base, name, mysql)
         };
         if let Some(v) = value {
             out.push_str(&format!("{name}={v}\n"));
@@ -623,21 +670,39 @@ fn dump_tag(n: usize) -> Tag {
     [0, 0xd0, 0, n as u8 + 1]
 }
 
-/// A bcrypt hash of nothing, with the shape real ones have.
-fn bcrypt_like(keys: &Keys, prefix: &str, cost: &str, n: usize) -> String {
-    let a = keys.mac("bait/dump/hash", &[&[n as u8, 0]]);
-    let b = keys.mac("bait/dump/hash", &[&[n as u8, 1]]);
-    let body: String = a
-        .iter()
-        .chain(b.iter())
-        .take(53)
-        .map(|x| BCRYPT[*x as usize % 64] as char)
-        .collect();
-    format!("${prefix}${cost}${body}")
+/// bcrypt's own base64, which every bcrypt library writes: groups of three
+/// bytes in its alphabet, without padding, the last group cut short.
+fn bcrypt_b64(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..=chunk.len() {
+            out.push(BCRYPT[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
 }
 
-/// The time of day for row `n`, on the day `day` days after 1 January of `year`.
-fn dump_time(keys: &Keys, what: &str, n: usize, year: u32, day: u32) -> String {
+/// A bcrypt hash of nothing, encoded as bcrypt encodes a 16 byte salt and a
+/// 23 byte hash, so every character is one bcrypt can write.
+fn bcrypt_like(keys: &Keys, prefix: &str, cost: &str, n: usize) -> String {
+    let salt = keys.mac("bait/dump/salt", &[&[n as u8]]);
+    let hash = keys.mac("bait/dump/hash", &[&[n as u8]]);
+    format!(
+        "${prefix}${cost}${}{}",
+        bcrypt_b64(&salt[..16]),
+        bcrypt_b64(&hash[..23])
+    )
+}
+
+/// The time on the day `day` days after 1 January of `year`, with
+/// microseconds when `micros` is set, as Postgres writes a timestamp.
+fn dump_time(keys: &Keys, what: &str, n: usize, year: u32, day: u32, micros: bool) -> String {
     let r = keys.mac("bait/dump/time", &[what.as_bytes(), &[n as u8]]);
     let (mut year, mut left) = (year, day);
     loop {
@@ -655,14 +720,19 @@ fn dump_time(keys: &Keys, what: &str, n: usize, year: u32, day: u32) -> String {
         left -= months[month];
         month += 1;
     }
-    format!(
+    let mut t = format!(
         "{year}-{:02}-{:02} {:02}:{:02}:{:02}",
         month + 1,
         left + 1,
         r[3] % 24,
         r[4] % 60,
         r[5] % 60
-    )
+    );
+    if micros {
+        let us = u32::from_be_bytes([0, r[6], r[7], r[8]]) % 1_000_000;
+        t.push_str(&format!(".{us:06}"));
+    }
+    t
 }
 
 /// Days after the start for `count` rows, rising, spread over `span` days
@@ -752,250 +822,333 @@ impl DumpSchema {
     }
 }
 
+/// One table of the dump, its columns as the database declares them and its
+/// rows as the dump tool writes them.
+struct DumpTable {
+    name: &'static str,
+    columns: Vec<String>,
+    names: Vec<&'static str>,
+    rows: Vec<(u32, Vec<String>)>,
+    next_id: u32,
+}
+
 /// The fake database dump. A table of accounts with bcrypt hashes, which hold
 /// nothing to crack, and a table of API tokens that are honeytokens. It is
-/// written as `pg_dump` or `mysqldump` writes a plain dump.
+/// written line for line as `pg_dump` or `mysqldump` writes a plain dump.
 fn dump_file(keys: &Keys, d: &str, env: Option<&HostEnv>, dump: &DumpBait) -> String {
     let base = project(d);
+    let owner = db_user(keys, &base);
     let s = DumpSchema::of(keys);
     let mysql = dump_is_mysql(keys, env);
     let cost = choose(keys, "dump/cost", &["10", "11", "12"]);
-    let rows = 5 + num(keys, "dump/rows") % 4;
-    // Accounts over three years, tokens early in the next, and the dump after both.
-    let year = 2020 + num(keys, "dump/year") as u32 % 3;
+    let rows = 8 + num(keys, "dump/rows") % 8;
+    // Accounts over three years, tokens early in the next, and the dump after
+    // both, in 2024 or 2025, so the tool named is one released by then.
+    let late = num(keys, "dump/year") % 2 == 1;
+    let year = if late { 2022 } else { 2021 };
     let user_days = rising_days(keys, "user", rows, 0, 1095);
-    let token_days = rising_days(keys, "token", 2, 1096, 150);
+    let token_count = 1 + num(keys, "dump/token-count") % 4;
+    let token_days = rising_days(keys, "token", token_count, 1096, 150);
     let done_day = 1096 + 160 + num(keys, "dump/done") as u32 % 150;
+    // Ids leave gaps where rows were deleted. The admin is the first or the
+    // second account.
+    let mut ids = Vec::with_capacity(rows);
+    let mut id = 1u32;
+    for n in 0..rows {
+        ids.push(id);
+        id += 1 + keys.u32("bait/dump/gap", &[&[n as u8]]) % 4;
+    }
+    let admin_at = num(keys, "dump/admin-at") % 2;
     let (admin, admin_name) = [
         ("admin", "Admin"),
         ("ops", "Ops"),
         ("it", "IT"),
         ("support", "Support"),
     ][num(keys, "dump/admin") % 4];
-    let users: Vec<[String; 5]> = (0..rows)
-        .map(|n| {
-            let (email, name, role) = if n == 0 {
-                (
-                    format!("{admin}@{d}"),
-                    admin_name.to_string(),
-                    dump.role.to_string(),
-                )
-            } else {
-                let r = keys.mac("bait/dump/user", &[&[n as u8]]);
-                let (first, last) = (
-                    FIRST[r[0] as usize % FIRST.len()],
-                    LAST[r[1] as usize % LAST.len()],
-                );
-                (
-                    format!("{first}.{last}@{d}"),
-                    format!("{} {}", capitalise(first), capitalise(last)),
-                    dump.plain_role.to_string(),
-                )
-            };
-            [
-                email,
-                name,
-                bcrypt_like(keys, s.hash, cost, n),
-                role,
-                dump_time(keys, "user", n, year, user_days[n]),
-            ]
-        })
-        .collect();
-    let owners = [0, 1 + num(keys, "dump/owner") % (rows - 1)];
-    let tokens: Vec<[String; 4]> = owners
-        .iter()
-        .enumerate()
-        .map(|(n, owner)| {
-            [
-                (owner + 1).to_string(),
-                keys.pick("bait/dump/token", &[&[n as u8]], TOKEN_NAMES)
-                    .to_string(),
-                mint_mixed(keys, dump_tag(n), Variant::DumpToken),
-                dump_time(keys, "token", n, year, token_days[n]),
-            ]
-        })
-        .collect();
-    let done = dump_time(keys, "done", 0, year, done_day);
-    let plain = dump.plain_role;
-
-    let mut out = String::new();
-    let mut line = |l: String| {
-        out.push_str(&l);
-        out.push('\n');
+    let account = |n: usize| -> Vec<String> {
+        let (email, name, role) = if n == admin_at {
+            (
+                format!("{admin}@{d}"),
+                admin_name.to_string(),
+                dump.role.to_string(),
+            )
+        } else {
+            let r = keys.mac("bait/dump/user", &[&[n as u8]]);
+            let (first, last) = (
+                FIRST[r[0] as usize % FIRST.len()],
+                LAST[r[1] as usize % LAST.len()],
+            );
+            (
+                format!("{first}.{last}@{d}"),
+                format!("{} {}", capitalise(first), capitalise(last)),
+                dump.plain_role.to_string(),
+            )
+        };
+        vec![
+            email,
+            name,
+            bcrypt_like(keys, s.hash, cost, n),
+            role,
+            dump_time(keys, "user", n, year, user_days[n], !mysql),
+        ]
     };
-    if mysql {
-        let version = choose(keys, "dump/mysql", &["8.0.36", "8.0.39", "8.4.2"]);
-        let q = |v: &str| format!("'{}'", v.replace('\'', "''"));
-        let users_sql: Vec<String> = users
-            .iter()
-            .enumerate()
-            .map(|(i, u)| {
-                format!(
-                    "({},{},{},{},{},{})",
-                    i + 1,
-                    q(&u[0]),
-                    q(&u[1]),
-                    q(&u[2]),
-                    q(&u[3]),
-                    q(&u[4])
-                )
-            })
-            .collect();
-        let tokens_sql: Vec<String> = tokens
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                format!(
-                    "({},{},{},{},{})",
-                    i + 1,
-                    t[0],
-                    q(&t[1]),
-                    q(&t[2]),
-                    q(&t[3])
-                )
-            })
-            .collect();
-        let charset =
-            "ENGINE=InnoDB AUTO_INCREMENT={n} DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;";
-        line(format!(
-            "-- MySQL dump 10.13  Distrib {version}, for Linux (x86_64)"
-        ));
-        line("--".into());
-        line(format!("-- Host: localhost    Database: {base}"));
-        line("-- ------------------------------------------------------".into());
-        line(format!("-- Server version\t{version}"));
-        line(String::new());
-        line("/*!40101 SET NAMES utf8mb4 */;".into());
-        line("/*!40103 SET TIME_ZONE='+00:00' */;".into());
-        line("/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */;".into());
-        line(
-            "/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;"
-                .into(),
-        );
-        for (table, create, values, next) in [
-            (
-                s.accounts,
-                vec![
-                    "  `id` int unsigned NOT NULL AUTO_INCREMENT,".to_string(),
-                    "  `email` varchar(255) NOT NULL,".into(),
-                    "  `name` varchar(255) DEFAULT NULL,".into(),
-                    format!("  `{}` varchar(255) NOT NULL,", s.password),
-                    format!(
-                        "  `{}` varchar({}) NOT NULL DEFAULT '{plain}',",
-                        s.role, s.role_len
-                    ),
-                    format!(
-                        "  `{}` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,",
-                        s.created
-                    ),
-                    "  PRIMARY KEY (`id`),".into(),
-                    format!("  UNIQUE KEY `{}_email_unique` (`email`)", s.accounts),
-                ],
-                users_sql.join(","),
-                rows + 1,
-            ),
-            (
-                s.tokens,
-                vec![
-                    "  `id` int unsigned NOT NULL AUTO_INCREMENT,".to_string(),
-                    format!("  `{}` int unsigned NOT NULL,", s.owner),
-                    "  `name` varchar(255) DEFAULT NULL,".into(),
-                    format!("  `{}` varchar({}) NOT NULL,", s.token, s.token_len),
-                    format!(
-                        "  `{}` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,",
-                        s.created
-                    ),
-                    "  PRIMARY KEY (`id`),".into(),
-                    format!("  KEY `{}_{}_index` (`{}`)", s.tokens, s.owner, s.owner),
-                ],
-                tokens_sql.join(","),
-                3,
-            ),
-        ] {
-            line(String::new());
-            line("--".into());
-            line(format!("-- Table structure for table `{table}`"));
-            line("--".into());
-            line(String::new());
-            line(format!("DROP TABLE IF EXISTS `{table}`;"));
-            line(format!("CREATE TABLE `{table}` ("));
-            for c in create {
-                line(c);
-            }
-            line(format!(") {}", charset.replace("{n}", &next.to_string())));
-            line(String::new());
-            line(format!("LOCK TABLES `{table}` WRITE;"));
-            line(format!("INSERT INTO `{table}` VALUES {values};"));
-            line("UNLOCK TABLES;".into());
-        }
-        line(String::new());
-        line("/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;".into());
-        line("/*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */;".into());
-        line(String::new());
-        line(format!("-- Dump completed on {done}"));
-        return out;
-    }
-
-    let version = choose(keys, "dump/pg", &["14.11", "15.6", "16.2"]);
-    for l in [
-        "--",
-        "-- PostgreSQL database dump",
-        "--",
-        "",
-        &format!("-- Dumped from database version {version}"),
-        &format!("-- Dumped by pg_dump version {version}"),
-        "",
-        "SET statement_timeout = 0;",
-        "SET lock_timeout = 0;",
-        "SET client_encoding = 'UTF8';",
-        "SET standard_conforming_strings = on;",
-        "SET check_function_bodies = false;",
-        "SET client_min_messages = warning;",
-        "SET row_security = off;",
-    ] {
-        line(l.to_string());
-    }
-    let ts = "timestamp without time zone DEFAULT now() NOT NULL";
-    let tables = [
-        (
-            s.accounts,
+    let accounts = DumpTable {
+        name: s.accounts,
+        columns: if mysql {
             vec![
-                "    id integer NOT NULL,".to_string(),
+                "  `id` int unsigned NOT NULL AUTO_INCREMENT,".into(),
+                "  `email` varchar(255) NOT NULL,".into(),
+                "  `name` varchar(255) DEFAULT NULL,".into(),
+                format!("  `{}` varchar(255) NOT NULL,", s.password),
+                format!(
+                    "  `{}` varchar({}) NOT NULL DEFAULT '{}',",
+                    s.role, s.role_len, dump.plain_role
+                ),
+                format!(
+                    "  `{}` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,",
+                    s.created
+                ),
+                "  PRIMARY KEY (`id`),".into(),
+                format!("  UNIQUE KEY `{}_email_unique` (`email`)", s.accounts),
+            ]
+        } else {
+            vec![
+                "    id integer NOT NULL,".into(),
                 "    email character varying(255) NOT NULL,".into(),
                 "    name character varying(255),".into(),
                 format!("    {} character varying(255) NOT NULL,", s.password),
                 format!(
-                    "    {} character varying({}) DEFAULT '{plain}'::character varying NOT NULL,",
-                    s.role, s.role_len
+                    "    {} character varying({}) DEFAULT '{}'::character varying NOT NULL,",
+                    s.role, s.role_len, dump.plain_role
                 ),
-                format!("    {} {ts}", s.created),
-            ],
-        ),
-        (
-            s.tokens,
+                format!(
+                    "    {} timestamp without time zone DEFAULT now() NOT NULL",
+                    s.created
+                ),
+            ]
+        },
+        names: vec!["id", "email", "name", s.password, s.role, s.created],
+        rows: (0..rows).map(|n| (ids[n], account(n))).collect(),
+        next_id: id,
+    };
+    let tokens = DumpTable {
+        name: s.tokens,
+        columns: if mysql {
             vec![
-                "    id integer NOT NULL,".to_string(),
+                "  `id` int unsigned NOT NULL AUTO_INCREMENT,".into(),
+                format!("  `{}` int unsigned NOT NULL,", s.owner),
+                "  `name` varchar(255) DEFAULT NULL,".into(),
+                format!("  `{}` varchar({}) NOT NULL,", s.token, s.token_len),
+                format!(
+                    "  `{}` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,",
+                    s.created
+                ),
+                "  PRIMARY KEY (`id`),".into(),
+                format!("  KEY `{}_{}_index` (`{}`)", s.tokens, s.owner, s.owner),
+            ]
+        } else {
+            vec![
+                "    id integer NOT NULL,".into(),
                 format!("    {} integer NOT NULL,", s.owner),
                 "    name character varying(255),".into(),
                 format!(
                     "    {} character varying({}) NOT NULL,",
                     s.token, s.token_len
                 ),
-                format!("    {} {ts}", s.created),
-            ],
-        ),
+                format!(
+                    "    {} timestamp without time zone DEFAULT now() NOT NULL",
+                    s.created
+                ),
+            ]
+        },
+        names: vec!["id", s.owner, "name", s.token, s.created],
+        rows: (0..token_count)
+            .map(|n| {
+                let holder = if n == 0 {
+                    admin_at
+                } else {
+                    keys.u32("bait/dump/holder", &[&[n as u8]]) as usize % rows
+                };
+                (
+                    n as u32 + 1,
+                    vec![
+                        ids[holder].to_string(),
+                        keys.pick("bait/dump/token", &[&[n as u8]], TOKEN_NAMES)
+                            .to_string(),
+                        mint_mixed(keys, dump_tag(n), Variant::DumpToken),
+                        dump_time(keys, "token", n, year, token_days[n], !mysql),
+                    ],
+                )
+            })
+            .collect(),
+        next_id: token_count as u32 + 1,
+    };
+    // Both tools write tables in the order of their names.
+    let mut tables = [accounts, tokens];
+    tables.sort_by(|a, b| a.name.cmp(b.name));
+    let done = dump_time(keys, "done", 0, year, done_day, false);
+    if mysql {
+        let version = choose(
+            keys,
+            "dump/mysql",
+            if late {
+                &["8.0.41", "8.4.4"]
+            } else {
+                &["8.0.36", "8.0.37", "8.4.0"]
+            },
+        );
+        mysqldump(&base, version, &tables, &done)
+    } else {
+        let version = choose(
+            keys,
+            "dump/pg",
+            if late {
+                &["15.10", "16.6", "17.2"]
+            } else {
+                &["14.11", "15.6", "16.2"]
+            },
+        );
+        pg_dump(version, &owner, &tables)
+    }
+}
+
+/// A plain dump as `mysqldump` writes it.
+fn mysqldump(base: &str, version: &str, tables: &[DumpTable], done: &str) -> String {
+    let q = |v: &str| format!("'{}'", v.replace('\'', "''"));
+    let mut out: Vec<String> = vec![
+        format!("-- MySQL dump 10.13  Distrib {version}, for Linux (x86_64)"),
+        "--".into(),
+        format!("-- Host: localhost    Database: {base}"),
+        "-- ------------------------------------------------------".into(),
+        format!("-- Server version\t{version}"),
+        String::new(),
+        "/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;".into(),
+        "/*!40101 SET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS */;".into(),
+        "/*!40101 SET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION */;".into(),
+        "/*!50503 SET NAMES utf8mb4 */;".into(),
+        "/*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */;".into(),
+        "/*!40103 SET TIME_ZONE='+00:00' */;".into(),
+        "/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */;".into(),
+        "/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;"
+            .into(),
+        "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;".into(),
+        "/*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */;".into(),
     ];
-    for (table, columns) in &tables {
-        line(String::new());
-        line(format!("CREATE TABLE public.{table} ("));
-        for c in columns {
-            line(c.clone());
-        }
-        line(");".into());
-        line(String::new());
-        line(format!("ALTER TABLE public.{table} OWNER TO {base};"));
-        line(String::new());
-        line(format!("CREATE SEQUENCE public.{table}_id_seq"));
+    for t in tables {
+        let values: Vec<String> = t
+            .rows
+            .iter()
+            .map(|(id, cells)| {
+                let cells: Vec<String> = cells
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        if i == 0 && t.names[1] != "email" {
+                            c.clone()
+                        } else {
+                            q(c)
+                        }
+                    })
+                    .collect();
+                format!("({id},{})", cells.join(","))
+            })
+            .collect();
+        out.extend([
+            String::new(),
+            "--".into(),
+            format!("-- Table structure for table `{}`", t.name),
+            "--".into(),
+            String::new(),
+            format!("DROP TABLE IF EXISTS `{}`;", t.name),
+            "/*!40101 SET @saved_cs_client     = @@character_set_client */;".into(),
+            "/*!50503 SET character_set_client = utf8mb4 */;".into(),
+            format!("CREATE TABLE `{}` (", t.name),
+        ]);
+        out.extend(t.columns.iter().cloned());
+        out.extend([
+            format!(
+                ") ENGINE=InnoDB AUTO_INCREMENT={} DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+                t.next_id
+            ),
+            "/*!40101 SET character_set_client = @saved_cs_client */;".into(),
+            String::new(),
+            "--".into(),
+            format!("-- Dumping data for table `{}`", t.name),
+            "--".into(),
+            String::new(),
+            format!("LOCK TABLES `{}` WRITE;", t.name),
+            format!("/*!40000 ALTER TABLE `{}` DISABLE KEYS */;", t.name),
+            format!("INSERT INTO `{}` VALUES {};", t.name, values.join(",")),
+            format!("/*!40000 ALTER TABLE `{}` ENABLE KEYS */;", t.name),
+            "UNLOCK TABLES;".into(),
+        ]);
+    }
+    out.extend([
+        "/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;".into(),
+        String::new(),
+        "/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;".into(),
+        "/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;".into(),
+        "/*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */;".into(),
+        "/*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;".into(),
+        "/*!40101 SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS */;".into(),
+        "/*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;".into(),
+        "/*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;".into(),
+        String::new(),
+        format!("-- Dump completed on {done}"),
+        String::new(),
+    ]);
+    out.join("\n")
+}
+
+/// A plain dump as `pg_dump` writes it, each object under its own comment
+/// header and followed by two blank lines.
+fn pg_dump(version: &str, owner: &str, tables: &[DumpTable]) -> String {
+    let mut out: Vec<String> = vec![
+        "--".into(),
+        "-- PostgreSQL database dump".into(),
+        "--".into(),
+        String::new(),
+        format!("-- Dumped from database version {version}"),
+        format!("-- Dumped by pg_dump version {version}"),
+        String::new(),
+        "SET statement_timeout = 0;".into(),
+        "SET lock_timeout = 0;".into(),
+        "SET idle_in_transaction_session_timeout = 0;".into(),
+        "SET client_encoding = 'UTF8';".into(),
+        "SET standard_conforming_strings = on;".into(),
+        "SELECT pg_catalog.set_config('search_path', '', false);".into(),
+        "SET check_function_bodies = false;".into(),
+        "SET xmloption = content;".into(),
+        "SET client_min_messages = warning;".into(),
+        "SET row_security = off;".into(),
+        String::new(),
+        "SET default_tablespace = '';".into(),
+        String::new(),
+        "SET default_table_access_method = heap;".into(),
+        String::new(),
+    ];
+    let header = |out: &mut Vec<String>, name: &str, kind: &str| {
+        out.extend([
+            "--".into(),
+            format!("-- Name: {name}; Type: {kind}; Schema: public; Owner: {owner}"),
+            "--".into(),
+            String::new(),
+        ]);
+    };
+    for t in tables {
+        let n = t.name;
+        header(&mut out, n, "TABLE");
+        out.push(format!("CREATE TABLE public.{n} ("));
+        out.extend(t.columns.iter().cloned());
+        out.extend([
+            ");".into(),
+            String::new(),
+            String::new(),
+            format!("ALTER TABLE public.{n} OWNER TO {owner};"),
+            String::new(),
+        ]);
+        header(&mut out, &format!("{n}_id_seq"), "SEQUENCE");
+        out.push(format!("CREATE SEQUENCE public.{n}_id_seq"));
         for l in [
             "    AS integer",
             "    START WITH 1",
@@ -1004,66 +1157,71 @@ fn dump_file(keys: &Keys, d: &str, env: Option<&HostEnv>, dump: &DumpBait) -> St
             "    NO MAXVALUE",
             "    CACHE 1;",
         ] {
-            line(l.to_string());
+            out.push(l.into());
         }
-        line(String::new());
-        line(format!(
-            "ALTER SEQUENCE public.{table}_id_seq OWNED BY public.{table}.id;"
+        out.extend([
+            String::new(),
+            String::new(),
+            format!("ALTER SEQUENCE public.{n}_id_seq OWNER TO {owner};"),
+            String::new(),
+        ]);
+        header(&mut out, &format!("{n}_id_seq"), "SEQUENCE OWNED BY");
+        out.extend([
+            format!("ALTER SEQUENCE public.{n}_id_seq OWNED BY public.{n}.id;"),
+            String::new(),
+            String::new(),
+        ]);
+    }
+    for t in tables {
+        let n = t.name;
+        header(&mut out, &format!("{n} id"), "DEFAULT");
+        out.extend([
+            format!("ALTER TABLE ONLY public.{n} ALTER COLUMN id SET DEFAULT nextval('public.{n}_id_seq'::regclass);"),
+            String::new(),
+            String::new(),
+        ]);
+    }
+    for t in tables {
+        let n = t.name;
+        header(&mut out, n, "TABLE DATA");
+        out.push(format!(
+            "COPY public.{n} ({}) FROM stdin;",
+            t.names.join(", ")
         ));
+        for (id, cells) in &t.rows {
+            out.push(format!("{id}\t{}", cells.join("\t")));
+        }
+        out.extend(["\\.".into(), String::new(), String::new()]);
     }
-    for (table, _) in &tables {
-        line(String::new());
-        line(format!(
-            "ALTER TABLE ONLY public.{table} ALTER COLUMN id SET DEFAULT nextval('public.{table}_id_seq'::regclass);"
-        ));
+    for t in tables {
+        let n = t.name;
+        header(&mut out, &format!("{n}_id_seq"), "SEQUENCE SET");
+        out.extend([
+            format!(
+                "SELECT pg_catalog.setval('public.{n}_id_seq', {}, true);",
+                t.next_id - 1
+            ),
+            String::new(),
+            String::new(),
+        ]);
     }
-    line(String::new());
-    line(format!(
-        "COPY public.{} (id, email, name, {}, {}, {}) FROM stdin;",
-        s.accounts, s.password, s.role, s.created
-    ));
-    for (i, u) in users.iter().enumerate() {
-        line(format!(
-            "{}\t{}\t{}\t{}\t{}\t{}",
-            i + 1,
-            u[0],
-            u[1],
-            u[2],
-            u[3],
-            u[4]
-        ));
+    for t in tables {
+        let n = t.name;
+        header(&mut out, &format!("{n} {n}_pkey"), "CONSTRAINT");
+        out.extend([
+            format!("ALTER TABLE ONLY public.{n}"),
+            format!("    ADD CONSTRAINT {n}_pkey PRIMARY KEY (id);"),
+            String::new(),
+            String::new(),
+        ]);
     }
-    line("\\.".into());
-    line(String::new());
-    line(format!(
-        "COPY public.{} (id, {}, name, {}, {}) FROM stdin;",
-        s.tokens, s.owner, s.token, s.created
-    ));
-    for (i, t) in tokens.iter().enumerate() {
-        line(format!("{}\t{}\t{}\t{}\t{}", i + 1, t[0], t[1], t[2], t[3]));
-    }
-    line("\\.".into());
-    line(String::new());
-    line(format!(
-        "SELECT pg_catalog.setval('public.{}_id_seq', {rows}, true);",
-        s.accounts
-    ));
-    line(String::new());
-    line(format!(
-        "SELECT pg_catalog.setval('public.{}_id_seq', 2, true);",
-        s.tokens
-    ));
-    for (table, _) in &tables {
-        line(String::new());
-        line(format!("ALTER TABLE ONLY public.{table}"));
-        line(format!("    ADD CONSTRAINT {table}_pkey PRIMARY KEY (id);"));
-    }
-    line(String::new());
-    line("--".into());
-    line("-- PostgreSQL database dump complete".into());
-    line("--".into());
-    line(String::new());
-    out
+    out.extend([
+        "--".into(),
+        "-- PostgreSQL database dump complete".into(),
+        "--".into(),
+        String::new(),
+    ]);
+    out.join("\n")
 }
 
 /// The fake `.npmrc`. It points the app's package scope at a private
@@ -1897,6 +2055,22 @@ mod tests {
     }
 
     #[test]
+    fn every_bcrypt_hash_in_the_dump_is_one_bcrypt_can_write() {
+        // bcrypt encodes a 16 byte salt in 22 characters and a 23 byte hash in
+        // 31, so the last character of each carries only a few bits.
+        for i in 0..60 {
+            let k = Keys::new(&format!("bcrypt-{i}-secret-0123456789abcdefghijklmn"));
+            for n in 0..16 {
+                let h = bcrypt_like(&k, "2b", "10", n);
+                let body = &h[7..];
+                assert_eq!(body.len(), 53, "{h}");
+                assert!(".Oeu".contains(&body[21..22]), "salt {h}");
+                assert!(".26CGKOSWaeimquy".contains(&body[52..53]), "hash {h}");
+            }
+        }
+    }
+
+    #[test]
     fn the_dump_and_npmrc_carry_no_words_every_deployment_shares() {
         let render = |k: &Keys, path: &str| {
             let dump = DumpBait {
@@ -1927,14 +2101,21 @@ mod tests {
             "timestamp",
             "version",
             "zone",
+            "alter",
+            "character",
+            "client",
+            "data",
+            "no",
         ];
         let accounts = [
             "255", "email", "id", "name", "password", "customer", "staff",
         ];
-        let dump = shared(
+        let mut dump = shared(
             |k| render(k, "/backup.sql"),
             &[SITE, &file_headers[..], &sql[..], &accounts[..]].concat(),
         );
+        // Hours, minutes and small ids turn up in every dump by chance.
+        dump.retain(|w| w.parse::<u32>().map_or(true, |n| n >= 60));
         assert!(dump.is_empty(), "the dump shares {dump:?}");
         // Every .npmrc with a private registry names it and its token.
         let npmrc = shared(
