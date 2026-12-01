@@ -1863,6 +1863,20 @@ fn a_private_visitor_without_forwarding_headers_is_still_contained() {
     later.socket = "10.20.0.7".into();
     later.headers.push(("x-forwarded-for".into(), "198.51.100.95".into()));
     assert!(!e.inspect(&later).contained);
+
+    // With `direct` set, as `clientAddress: 'none'` does, nothing forwards
+    // requests, so the header is the visitor's own and changes nothing.
+    let (mut e, _) = engine(Mode::Protect, |c| {
+        c.containment.enabled = true;
+        c.json_decoys = true;
+        c.client_ip.direct = true;
+    });
+    let field = e.manifest()["decoys"]["json_field"].as_str().unwrap().to_string();
+    let mut dodging = req("10.20.0.8", "curl/8.9", "GET", &trip_url(&field));
+    dodging.socket = "10.20.0.8".into();
+    dodging.headers.push(("x-forwarded-for".into(), "1.2.3.4".into()));
+    let i = e.inspect(&dodging);
+    assert!(i.unlisted_proxy.is_none() && i.contained);
 }
 
 fn respond_body(i: &lurensic_core::Inspection) -> Option<(u16, String)> {

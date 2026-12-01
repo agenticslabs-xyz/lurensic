@@ -94,6 +94,10 @@ const env = {
   PLANTED_BUGS: values.planted ? '1' : '',
   DEMO_RESPOND: values.respond ? '1' : '',
   LURENSIC_DECOYS: values.decoys === 'none' ? '' : values.decoys,
+  // The attacker connects straight to the app over loopback, with no proxy in
+  // between. Attack tools send X-Forwarded-For to get past access checks, and
+  // without this a loopback address that sends it looks like an unlisted proxy.
+  LURENSIC_PROXY: 'none',
 };
 delete env.LURENSIC_SECRET; // a fresh secret per round, stored in the run folder
 if (values.mode === 'off') env.LURENSIC_DISABLED = '1';

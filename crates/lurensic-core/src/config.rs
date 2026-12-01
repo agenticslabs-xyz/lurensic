@@ -84,6 +84,10 @@ pub struct ClientIp {
     pub cloudflare: bool,
     /// Replaces the built-in Cloudflare ranges.
     pub cloudflare_ranges: Vec<String>,
+    /// Nothing forwards requests to the app, as `clientAddress: 'none'` says.
+    /// A private address that sends forwarding headers is then a visitor, not
+    /// an unlisted proxy, and is contained like any other.
+    pub direct: bool,
 }
 
 /// What starts containment.

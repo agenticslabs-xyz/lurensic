@@ -8,7 +8,7 @@
  */
 import { Core, LurensicCoreError } from './core.js';
 import { EnforcerPipeline } from './enforce.js';
-import { describeClientAddress, resolveClientAddress } from './address.js';
+import { describeClientAddress, resolveClientAddress, type ClientAddressSetting } from './address.js';
 import { BUILD_ID, PACKAGE_VERSION } from './build-info.js';
 import { processEnv, hasProcess, randomHex, type Env } from './platform.js';
 import { consoleDestination, detectDestination, Pipeline } from './destinations.js';
@@ -212,6 +212,7 @@ function buildCoreConfig(o: LurensicOptions, secret: string, mode: Mode, previou
       ...(c.trustedProxies && { trusted_proxies: c.trustedProxies }),
       ...(c.cloudflare !== undefined && { cloudflare: c.cloudflare }),
       ...(c.cloudflareRanges && { cloudflare_ranges: c.cloudflareRanges }),
+      ...((c as { direct?: boolean }).direct && { direct: true }),
     };
   }
   if (o.maxEventsPerMinute !== undefined) cfg.max_events_per_minute = o.maxEventsPerMinute;
@@ -300,7 +301,9 @@ export class Lurensic {
       containment: options.containment ?? envContainment(env),
       decoys: { ...envDecoys(env), ...options.decoys },
       site: options.site ?? env.LURENSIC_SITE,
-      clientAddress: address.setting,
+      // `none` says nothing forwards requests to the app, so the core treats
+      // forwarding headers from a private address as a visitor's own.
+      clientAddress: address.preset === 'none' ? ({ direct: true } as ClientAddressSetting) : address.setting,
     };
     // A bad comment only loses the host's wording, never the protection.
     const comment = options.decoys?.comment;
@@ -631,9 +634,10 @@ export class Lurensic {
     if (this.proxiesWarned.has(address) || this.proxiesWarned.size >= 16) return;
     this.proxiesWarned.add(address);
     this.warn(
-      `[lurensic] Requests come through a proxy at ${address} that is not in clientAddress.trustedProxies, so every visitor seems to come from it. ` +
-        'Lurensic reports attacks but contains no one until the proxy is listed. ' +
-        "Behind an AWS load balancer in a default VPC that is clientAddress: { trustedProxies: ['172.31.0.0/16'] }. See docs/guides/behind-a-proxy.md.",
+      `[lurensic] Requests from ${address} carry forwarding headers, so it looks like a proxy that clientAddress does not list. ` +
+        'Every visitor through it would share its address, so Lurensic reports attacks from it but does not contain it. ' +
+        `If a proxy or load balancer at ${address} forwards requests, add its address or network to clientAddress.trustedProxies. ` +
+        "If nothing sits in front of the app, set clientAddress: 'none'. See docs/guides/behind-a-proxy.md.",
     );
   }
 

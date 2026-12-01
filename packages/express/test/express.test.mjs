@@ -342,7 +342,7 @@ test('clientAddress lets the core resolve the client address and ignores forged 
       const field = mw.lurensic.manifest().decoys.json_field;
       await fetchRaw(server.base, `/api/me?${field}=admin`, { headers });
       assert.deepEqual(mw.lurensic.contained().map((m) => m.target), expected ? [expected] : [], JSON.stringify(clientAddress));
-      assert.equal(warnings.some((w) => w.includes('not in clientAddress.trustedProxies')), expected === null, 'the unlisted proxy is named once');
+      assert.equal(warnings.some((w) => w.includes('clientAddress does not list')), expected === null, 'the unlisted proxy is named once');
     } finally {
       await server.close();
       await mw.lurensic.close();
@@ -358,9 +358,11 @@ test('on Render, Lurensic uses the Render setting by itself, and LURENSIC_PROXY 
     [{ env: { RENDER: 'true' } }, '198.51.100.23'],
     [{ env: { LURENSIC_PROXY: 'render' } }, '198.51.100.23'],
     [{ env: {}, clientAddress: 'render' }, '198.51.100.23'],
-    // Without the Render setting, Render's proxy on loopback is every
-    // visitor's address, so no one is contained.
-    [{ env: { RENDER: 'true', LURENSIC_PROXY: 'none' } }, null],
+    // `none` says nothing forwards requests, so the connection's address is
+    // the visitor's, and it is contained even though it sent forwarding headers.
+    [{ env: { RENDER: 'true', LURENSIC_PROXY: 'none' } }, '127.0.0.1'],
+    // Without any setting, a loopback address that sends forwarding headers
+    // looks like an unlisted proxy, which every visitor would share.
     [{ env: {} }, null],
   ];
   for (const [options, expected] of cases) {

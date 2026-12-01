@@ -690,6 +690,9 @@ impl Engine {
     /// Remember the proxy this request came through when the configuration
     /// does not list it, and return its machine.
     fn note_proxy(&mut self, req: &Request) -> Option<String> {
+        if self.cfg.client_ip.direct {
+            return None;
+        }
         let machine = req.unlisted_proxy()?;
         if !self.proxies.contains(&machine) {
             if self.proxies.len() >= 64 {
