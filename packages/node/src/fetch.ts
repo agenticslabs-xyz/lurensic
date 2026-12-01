@@ -160,7 +160,9 @@ export function hostWaitUntil(platform: unknown): WaitUntil | undefined {
 const FREEZE_FLUSH_MS = 3000;
 
 function freezesAfterResponse(): boolean {
-  return Boolean(processEnv().AWS_LAMBDA_FUNCTION_NAME);
+  const env = processEnv();
+  // A Lambda Web Function runs a server that keeps going between requests.
+  return Boolean(env.AWS_LAMBDA_FUNCTION_NAME) && !env.AWS_LAMBDA_HTTP_ENDPOINT;
 }
 
 /** Lurensic settings from Cloudflare Workers bindings, which arrive with each request instead of in process.env. */

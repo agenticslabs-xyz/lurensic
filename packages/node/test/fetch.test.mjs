@@ -240,6 +240,18 @@ test('behind a proxy that clientAddress does not list, attacks are reported and 
   assert.deepEqual(fixed.lurensic.contained().map((m) => m.target), ['198.51.100.72']);
 });
 
+test('on an AWS Lambda Web Function the visitor address is found without any setting', async () => {
+  // As recorded on a live Web Function. The server is reached from
+  // 169.254.100.1, and Lambda adds the visitor's address last.
+  const webfn = { incoming: { socket: { remoteAddress: '169.254.100.1' } } };
+  const headers = { 'x-forwarded-for': '203.0.113.66, 198.51.100.80' };
+  const env = { LURENSIC_SECRET: SECRET, LURENSIC_MODE: 'protect', AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:8080', AWS_LAMBDA_FUNCTION_NAME: 'shop' };
+  const app = lurensic(buildApp(), { decoys: { json: true }, containment: true, env, destinations: [], logger: quiet });
+  const field = app.lurensic.manifest().decoys.json_field;
+  await app.fetch(new Request(`https://shop.example.com/api/products?${field}=admin`, { headers }), webfn);
+  assert.deepEqual(app.lurensic.contained().map((m) => m.target), ['198.51.100.80'], 'the address Lambda added, not the forged one');
+});
+
 /** The context Netlify Functions pass as the second argument, reduced to what Lurensic reads. */
 const netlifyContext = (ip, waitUntil) => ({ ip, requestId: '01JTESTREQUEST', geo: {}, site: { id: 'site' }, deploy: {}, waitUntil });
 

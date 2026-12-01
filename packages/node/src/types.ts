@@ -303,9 +303,11 @@ export interface LurensicOptions {
    * Adapters then pass `peer`. This matters for containment, because a
    * trusted forged header would let an attacker get an innocent address blocked.
    *
-   * Use a preset name (`'cloudflare'`, `'render'` or `'none'`) or write the
-   * setting out. Without this option Lurensic reads `LURENSIC_PROXY`, and on
-   * Render, where `RENDER=true`, it uses the Render preset by itself.
+   * Use a preset name (`'cloudflare'`, `'render'`, `'lambda-web'` or `'none'`)
+   * or write the setting out. Without this option Lurensic reads
+   * `LURENSIC_PROXY`. On Render, where `RENDER=true`, it uses the Render preset
+   * by itself. On an AWS Lambda Web Function, where `AWS_LAMBDA_HTTP_ENDPOINT`
+   * is set, it uses the lambda-web preset by itself.
    */
   clientAddress?: ClientAddressPreset | ClientAddressSetting;
   /** How client IPs appear in events. Default `raw`. */
