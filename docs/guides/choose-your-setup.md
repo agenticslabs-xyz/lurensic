@@ -22,15 +22,15 @@ Start in observe mode, which never changes a response. Switch to protect mode wh
 
 | Your app | Install | Add | Containment memory | Tested |
 |---|---|---|---|---|
-| [Express on a server](#express-on-a-server) (VPS, Docker, Railway, Fly.io, EC2) | `@agenticslabs/lurensic-express` | `app.use(lurensic())` | The server's memory | Yes, including live on EC2 behind an AWS Application Load Balancer |
+| [Express on a server](#express-on-a-server) on Node, Bun or Deno (VPS, Docker, Railway, Fly.io, Heroku, EC2) | `@agenticslabs/lurensic-express` | `app.use(lurensic())` | The server's memory | Yes, including live on EC2 behind an AWS Application Load Balancer |
 | [Render](#render) | `@agenticslabs/lurensic-express` or `@agenticslabs/lurensic-hono` | `app.use(lurensic())` | The server's memory, lost when the service sleeps | Yes, live with Hono and with Express, through the onrender.com address and a custom domain on Cloudflare, with Render Key Value and Upstash as the store |
 | [Hono on Node, Bun or Deno](#hono-on-node-bun-or-deno) | `@agenticslabs/lurensic-hono` | `app.use(lurensic())` | The server's memory | Yes, with real servers on all three |
 | [Any `fetch` app on Node, Bun or Deno](#any-fetch-app-on-node-bun-or-deno) | `@agenticslabs/lurensic` | `export default lurensic(app)` | The server's memory | Yes |
 | [Cloudflare Workers](#cloudflare-workers) | `@agenticslabs/lurensic-hono` or `@agenticslabs/lurensic` | `app.use(lurensic())` or `export default lurensic(app)` | Each copy of the Worker. A KV store makes it shared | Yes, live with Workers KV as the store |
 | [AWS Lambda](#aws-lambda) | `@agenticslabs/lurensic-hono` | `app.use(lurensic())` | Each copy of the function. A store makes it shared | Yes, live behind a function URL, an HTTP API, a REST API and an Application Load Balancer, with ElastiCache as the store |
-| [AWS Lambda Web Functions](#aws-lambda-web-functions) | `@agenticslabs/lurensic-express` | `app.use(lurensic())` | Each running copy. A store makes it shared | Yes, live with Express |
-| [Vercel](#vercel) | `@agenticslabs/lurensic-hono` or `@agenticslabs/lurensic-express` | `app.use(lurensic({ clientIp }))` | Each copy of the function. A store makes it shared | Yes, live with Hono and with Express |
-| [Netlify](#netlify) | `@agenticslabs/lurensic-hono` | `app.use(lurensic())` | Each copy of the function. Netlify Blobs makes it shared | Yes, live on Functions with Netlify Blobs and on Edge Functions |
+| [AWS Lambda Web Functions](#aws-lambda-web-functions) | `@agenticslabs/lurensic-express`, `@agenticslabs/lurensic-hono` or `@agenticslabs/lurensic` | `app.use(lurensic())` or `lurensic(app)` | Each running copy. A store makes it shared | Yes, live with Express |
+| [Vercel](#vercel) | `@agenticslabs/lurensic-hono`, `@agenticslabs/lurensic-express` or `@agenticslabs/lurensic` | `app.use(lurensic({ clientIp }))` or `export default lurensic(app, { clientIp })` | Each copy of the function. A store makes it shared | Yes, live with Hono and with Express |
+| [Netlify](#netlify) | `@agenticslabs/lurensic-hono` or `@agenticslabs/lurensic` | `app.use(lurensic())` or `lurensic(app)` | Each copy of the function. Netlify Blobs makes it shared | Yes, live on Functions with Netlify Blobs and on Edge Functions |
 | Next.js, static sites, Vercel Edge | [Not supported](#not-supported) | | | |
 
 ## Settings every path uses
@@ -322,7 +322,8 @@ A function in a VPC reaches the internet only through a NAT gateway, so a webhoo
 
 ## AWS Lambda Web Functions
 
-A Web Function runs a Node.js server as it is. Use Express, listening on the address Lambda gives the server.
+A Web Function runs a Node.js server as it is. Any of the three adapters works. The server listens on the address
+Lambda gives it. Express is shown here.
 
 ```bash
 npm install express @agenticslabs/lurensic-express
@@ -340,6 +341,9 @@ const [host, port] = (process.env.AWS_LAMBDA_HTTP_ENDPOINT || 'localhost:3000').
 app.listen(Number(port), host);
 ```
 
+With Hono or a plain `fetch` app, serve it with `@hono/node-server` on the same address, as
+`serve({ fetch: app.fetch, port: Number(port), hostname: host })`.
+
 **The visitor's address.** Nothing is needed. Lambda connects to the server from a link-local address and adds the
 visitor's address to `X-Forwarded-For`. Lurensic sees `AWS_LAMBDA_HTTP_ENDPOINT` and uses its `lambda-web` setting by
 itself. That setting takes the address Lambda added and ignores any a client sent. The
@@ -355,8 +359,8 @@ We checked this with Express on the function's own endpoint.
 
 ## Vercel
 
-Use Hono or Express on Vercel's Node.js runtime, the default for functions. The Edge runtime is not supported. Vercel
-finds a Hono app in a file such as `src/index.js` that imports `hono` and exports the app.
+Use Hono, Express or a plain `fetch` handler on Vercel's Node.js runtime, the default for functions. The Edge runtime
+is not supported. Vercel finds a Hono app in a file such as `src/index.js` that imports `hono` and exports the app.
 
 ```bash
 npm install hono @agenticslabs/lurensic-hono
@@ -376,6 +380,26 @@ export default app;
 With Express, pass `clientIp: (req) => String(req.headers['x-forwarded-for'] ?? '').split(',')[0].trim()` to
 `lurensic()` from `@agenticslabs/lurensic-express`. Export the Express app the same way.
 
+A plain `fetch` handler goes in `api/index.mjs`, which Vercel serves as it is. A rewrite in `vercel.json` sends every
+path to it, so Lurensic sees every request.
+
+```js
+// api/index.mjs
+import { lurensic } from '@agenticslabs/lurensic';
+
+async function handler(request) {
+  return new Response('Hello');
+}
+
+export default lurensic(handler, {
+  clientIp: (request) => request.headers.get('x-forwarded-for')?.split(',')[0].trim(),
+});
+```
+
+```json
+{ "rewrites": [{ "source": "/(.*)", "destination": "/api" }] }
+```
+
 **The visitor's address.** Vercel's runtime does not report it, so `clientIp` reads it from `X-Forwarded-For`. Vercel
 replaces that header on every request, so a client cannot fake it. Read the header this way only on Vercel. A host
 that passes the header on unchanged would let a client choose its own address.
@@ -390,7 +414,7 @@ function goes idle.
 
 ## Netlify
 
-Use Hono on Netlify Functions or on Netlify Edge Functions.
+Use Hono or a plain `fetch` handler on Netlify Functions or on Netlify Edge Functions.
 
 ```bash
 npm install hono @agenticslabs/lurensic-hono
@@ -430,6 +454,22 @@ export const config = { path: '/*' };
 ```
 
 Keep shared modules outside `netlify/edge-functions`, because Netlify treats every file there as a function.
+
+A plain `fetch` handler needs only `@agenticslabs/lurensic`, in either folder.
+
+```js
+// netlify/functions/app.mjs or netlify/edge-functions/app.js
+import { lurensic } from '@agenticslabs/lurensic';
+
+async function handler(request) {
+  return new Response('Hello');
+}
+
+const app = lurensic(handler);
+
+export default (request, context) => app.fetch(request, context);
+export const config = { path: '/*' };
+```
 
 **The visitor's address.** Nothing is needed. Netlify passes the visitor's address in the context next to each request.
 Lurensic reads it there. A client cannot change it.
@@ -524,6 +564,11 @@ A site with many first-time visitors costs about one read per visitor per copy. 
   themselves. Protecting those is a CDN's job.
 - **Vercel Edge and similar edge runtimes.** They only run WebAssembly prepared at build time, in a way Lurensic supports
   on Cloudflare Workers only. Use Vercel's Node.js runtime instead.
+- **Express on Netlify, AWS Lambda and Cloudflare Workers.** These platforms freeze a function once it answers. Only the
+  Hono and `fetch` adapters hand Lurensic's remaining work to the platform first. Express runs on Vercel and on Lambda
+  Web Functions.
+- **A plain `fetch` handler on AWS Lambda.** Lambda passes an event rather than a request. Use Hono and its Lambda
+  adapter there.
 
 ## Checking your setup
 
