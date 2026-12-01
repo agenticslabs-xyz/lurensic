@@ -96,6 +96,13 @@ export interface HttpRequest {
    */
   peer?: string;
   /**
+   * The address of the connection itself, whatever `ip` and `peer` say.
+   * Adapters pass it whenever they know it. Lurensic compares it with the
+   * client address to notice a proxy that `clientAddress` does not list, and
+   * then contains no one, because every visitor would share the proxy's address.
+   */
+  socket?: string;
+  /**
    * Your app's id for the sender, such as an account id. It is copied into
    * every event the request produces, so never pass a cookie, token or
    * session secret. It is a label and never changes how Lurensic groups requests.

@@ -412,6 +412,7 @@ export class FetchGuard {
     return {
       ip: this.options.clientIp?.(request, platform) ?? peer,
       ...(this.resolveInCore && { peer }),
+      ...(peer && { socket: peer }),
       ...(subject !== undefined && { subject }),
       method: request.method,
       host: request.headers.get('host') ?? url.host,

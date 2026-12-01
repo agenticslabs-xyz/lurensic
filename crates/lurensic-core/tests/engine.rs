@@ -1747,6 +1747,124 @@ fn the_core_resolves_the_client_address_from_the_peer() {
     );
 }
 
+/// A request that reached the app through a proxy: the connection is the
+/// proxy's, and the proxy added X-Forwarded-For after what the client sent.
+fn via_proxy(proxy: &str, xff: &str, ua: &str, target: &str) -> Request {
+    let mut r = req("", ua, "GET", target);
+    r.peer = proxy.into();
+    r.socket = proxy.into();
+    r.headers.push(("x-forwarded-for".into(), xff.into()));
+    r
+}
+
+#[test]
+fn a_proxy_missing_from_trusted_proxies_is_never_contained() {
+    // An Application Load Balancer in an AWS default VPC, 172.31.0.0/16, with
+    // the ranges set for a different network. Every visitor's address is the
+    // load balancer's.
+    let tweak = |c: &mut Config| {
+        c.containment.enabled = true;
+        c.tarpit.enabled = true;
+        c.json_decoys = true;
+        c.client_ip.trusted_proxies = vec!["10.0.0.0/8".into()];
+    };
+    let (mut e, _) = engine(Mode::Protect, tweak);
+    let field = e.manifest()["decoys"]["json_field"].as_str().unwrap().to_string();
+    let mut trip = via_proxy("172.31.3.214", "203.0.113.66, 198.51.100.90", "curl/8.9", &trip_url(&field));
+    e.resolve_client_ip(&mut trip);
+    assert_eq!(trip.ip, "172.31.3.214", "the address is the proxy's");
+    let i = e.inspect(&trip);
+    assert_eq!(i.unlisted_proxy.as_deref(), Some("172.31.3.214"), "the host is told, so it can warn");
+    assert!(rules_of(&i.events).contains(&"decoy.param".to_string()), "the attack is still reported");
+    assert!(!rules_of(&i.events).contains(&"containment.started".to_string()));
+    assert!(i.contain.is_empty() && !i.contained && i.delay_ms == 0);
+    assert!(e.contained_list(T0 + 2000).is_empty());
+
+    // Another visitor through the same load balancer is served as usual.
+    let mut next = via_proxy("172.31.3.214", "198.51.100.91", BROWSER, "/");
+    e.resolve_client_ip(&mut next);
+    let i = e.inspect(&next);
+    assert!(!i.contained && matches!(i.action, Action::Pass));
+
+    // A key from a fake .env fetched through the proxy links no one.
+    let mut env = via_proxy("172.31.3.214", "198.51.100.92", "curl/8.9", "/.env");
+    e.resolve_client_ip(&mut env);
+    let i = e.inspect(&env);
+    assert!(i.fetched.is_none(), "no fetch record names the proxy");
+
+    // With the load balancer's range listed, the real client is contained.
+    let (mut e, _) = engine(Mode::Protect, |c| {
+        tweak(c);
+        c.client_ip.trusted_proxies = vec!["172.31.0.0/16".into()];
+    });
+    let mut trip = via_proxy("172.31.3.214", "203.0.113.66, 198.51.100.90", "curl/8.9", &trip_url(&field));
+    e.resolve_client_ip(&mut trip);
+    assert_eq!(trip.ip, "198.51.100.90");
+    let i = e.inspect(&trip);
+    assert!(i.unlisted_proxy.is_none() && i.contained);
+
+    // A visitor on the private network behind a listed proxy is contained too.
+    let mut inside = via_proxy("172.31.3.214", "10.1.2.3", "curl/8.9", &trip_url(&field));
+    e.resolve_client_ip(&mut inside);
+    assert_eq!(inside.ip, "10.1.2.3");
+    assert!(e.inspect(&inside).contained);
+}
+
+#[test]
+fn hosts_that_resolve_the_address_themselves_are_covered_too() {
+    // Express without `trust proxy` behind nginx on the same host: the address
+    // is the socket's, 127.0.0.1, and nginx sets X-Real-IP.
+    let (mut e, _) = engine(Mode::Protect, |c| {
+        c.containment.enabled = true;
+        c.json_decoys = true;
+    });
+    let field = e.manifest()["decoys"]["json_field"].as_str().unwrap().to_string();
+    let mut r = req("127.0.0.1", "curl/8.9", "GET", &trip_url(&field));
+    r.socket = "::ffff:127.0.0.1".into();
+    r.headers.push(("x-real-ip".into(), "198.51.100.93".into()));
+    let i = e.inspect(&r);
+    assert_eq!(i.unlisted_proxy.as_deref(), Some("127.0.0.1"));
+    assert!(!i.contained && i.contain.is_empty());
+
+    // A clientIp function that reads a header gives an address that is not
+    // the socket's, so Lurensic acts on it.
+    let mut r = req("198.51.100.94", "curl/8.9", "GET", &trip_url(&field));
+    r.socket = "127.0.0.1".into();
+    r.headers.push(("x-real-ip".into(), "198.51.100.94".into()));
+    let i = e.inspect(&r);
+    assert!(i.unlisted_proxy.is_none() && i.contained);
+}
+
+#[test]
+fn a_private_visitor_without_forwarding_headers_is_still_contained() {
+    // An app on a private network, reached directly. Nothing says a proxy is
+    // involved, so the visitor's own address is acted on. A visitor there who
+    // adds X-Forwarded-For is reported but not contained, which the threat
+    // model states.
+    let (mut e, _) = engine(Mode::Protect, |c| {
+        c.containment.enabled = true;
+        c.json_decoys = true;
+    });
+    let field = e.manifest()["decoys"]["json_field"].as_str().unwrap().to_string();
+    let mut direct = req("10.20.0.7", "curl/8.9", "GET", &trip_url(&field));
+    direct.socket = "10.20.0.7".into();
+    assert!(e.inspect(&direct).contained);
+
+    let mut dodging = req("10.20.0.8", "curl/8.9", "GET", &trip_url(&field));
+    dodging.socket = "10.20.0.8".into();
+    dodging.headers.push(("x-forwarded-for".into(), "1.2.3.4".into()));
+    let i = e.inspect(&dodging);
+    assert!(rules_of(&i.events).contains(&"decoy.param".to_string()));
+    assert!(!i.contained);
+
+    // Once a machine is known to forward requests, a containment it already
+    // had is not enforced, because it would block every visitor.
+    let mut later = req("10.20.0.7", BROWSER, "GET", "/");
+    later.socket = "10.20.0.7".into();
+    later.headers.push(("x-forwarded-for".into(), "198.51.100.95".into()));
+    assert!(!e.inspect(&later).contained);
+}
+
 fn respond_body(i: &lurensic_core::Inspection) -> Option<(u16, String)> {
     match &i.action {
         Action::Respond { status, body, .. } => Some((*status, body.clone())),

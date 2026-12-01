@@ -39,6 +39,10 @@ pub struct Request {
     /// following `client_ip` in the configuration. This is the safe default
     /// for new adapters, because it keeps every language consistent.
     pub peer: String,
+    /// The address of the connection itself, when the host knows it, whatever
+    /// `ip` and `peer` say. It is only compared with the client address, to
+    /// notice a proxy that the configuration does not list.
+    pub socket: String,
     /// The app's own id for whoever sent the request, such as an account id,
     /// as returned by the developer's `subject` function. It is
     /// copied into every event this request produces, so the developer knows
@@ -135,6 +139,27 @@ impl Request {
         !origin_host.eq_ignore_ascii_case(host.trim())
     }
 
+    /// The request reached the app through a proxy that the configuration does
+    /// not list. The client address is then the proxy's own, which every
+    /// visitor shares. That shows as a client address that is the connection's
+    /// own, is not public, and arrives with a header only proxies add. Returns
+    /// the proxy's machine.
+    fn unlisted_proxy(&self) -> Option<String> {
+        let conn = if self.peer.trim().is_empty() {
+            self.socket.trim()
+        } else {
+            self.peer.trim()
+        };
+        if conn.is_empty() || net::machine(conn) != net::machine(&self.ip) {
+            return None;
+        }
+        let private = net::parse_ip(conn).is_some_and(|a| !net::is_public(&a));
+        let forwarded = ["x-forwarded-for", "x-real-ip", "forwarded"]
+            .iter()
+            .any(|h| self.header(h).is_some_and(|v| !v.trim().is_empty()));
+        (private && forwarded).then(|| net::machine(conn))
+    }
+
     /// The machine asked for this itself. A browser that loads a URL for
     /// another site, through an image tag, a frame or a link on someone else's
     /// page, says so in `Sec-Fetch-Site`, `Sec-Fetch-Dest`, `Origin` or
@@ -227,6 +252,12 @@ pub struct Inspection {
     /// so scanners that fetch the same file again cause no writes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fetched: Option<FetchRecord>,
+    /// The request came through a proxy that the configuration does not list,
+    /// at this address. Lurensic then contains, blocks and slows down no one,
+    /// because the proxy's address is every visitor's. The host should warn
+    /// once that the proxy belongs in `trusted_proxies`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unlisted_proxy: Option<String>,
 }
 
 /// A first-hand fetch of a planted file, as hosts keep it in a shared store.
@@ -433,6 +464,10 @@ pub struct Engine {
     /// Host names seen before one is settled, each with the machines that
     /// used it.
     site_candidates: Vec<(String, Vec<String>)>,
+    /// Machines seen forwarding requests without being listed as proxies.
+    /// Their address is every visitor's, so they are never contained, blocked
+    /// or slowed down. Events still name them.
+    proxies: Vec<String>,
     /// How long the app's real API answers take, for timing decoy answers.
     latency: mimic::Latency,
     /// The headers on the app's real JSON answers, for decoy answers.
@@ -602,6 +637,7 @@ impl Engine {
                 resolver,
                 site: None,
                 site_candidates: Vec::new(),
+                proxies: Vec::new(),
                 latency: mimic::Latency::default(),
                 profile: mimic::HeaderProfile::default(),
             },
@@ -651,7 +687,26 @@ impl Engine {
         hex(&self.keys.mac("source", &[machine.as_bytes()])[..8])
     }
 
-    /// Contain the machine behind `source`, unless its address is allowlisted.
+    /// Remember the proxy this request came through when the configuration
+    /// does not list it, and return its machine.
+    fn note_proxy(&mut self, req: &Request) -> Option<String> {
+        let machine = req.unlisted_proxy()?;
+        if !self.proxies.contains(&machine) {
+            if self.proxies.len() >= 64 {
+                self.proxies.remove(0);
+            }
+            self.proxies.push(machine.clone());
+        }
+        Some(machine)
+    }
+
+    /// The address belongs to a proxy seen forwarding requests unlisted.
+    fn is_proxy(&self, ip: &str) -> bool {
+        !ip.trim().is_empty() && self.proxies.contains(&net::machine(ip))
+    }
+
+    /// Contain the machine behind `source`, unless its address is allowlisted
+    /// or belongs to an unlisted proxy.
     /// Emits `containment.started` the first time. Returns the entry for
     /// enforcers when the containment is new and enforced.
     /// `sid` is the session whose request triggered it. With `linked` the
@@ -670,7 +725,7 @@ impl Engine {
         out: &mut Vec<String>,
     ) -> Option<Entry> {
         let c = &self.cfg.containment;
-        if !c.enabled || (!ip.is_empty() && net::allowed(&self.allow, ip)) {
+        if !c.enabled || (!ip.is_empty() && net::allowed(&self.allow, ip)) || self.is_proxy(ip) {
             return None;
         }
         let target = if ip.is_empty() {
@@ -1036,10 +1091,12 @@ impl Engine {
                 contain: Vec::new(),
                 events: Vec::new(),
                 fetched: None,
+                unlisted_proxy: None,
             };
         }
 
         let source = self.source_id(&req.ip);
+        let proxy = self.note_proxy(req);
         let mut hits = Hits::default();
 
         if let Some((header, value)) = rules::forged_forwarding(&req.headers) {
@@ -1313,9 +1370,12 @@ impl Engine {
                 }
             }
         }
+        // A proxy's containment, from an older version or another instance,
+        // would block every visitor, so it is not enforced.
         let contained = self.cfg.containment.enabled
             && self.contained.is_contained(&source, now)
-            && !net::allowed(&self.allow, &req.ip);
+            && !net::allowed(&self.allow, &req.ip)
+            && !self.is_proxy(&req.ip);
 
         let mut inspection = Inspection {
             session: sid,
@@ -1333,6 +1393,7 @@ impl Engine {
             contain,
             events,
             fetched: None,
+            unlisted_proxy: proxy,
         };
         if self.cfg.mode == Mode::Protect {
             if let Some(file) = self.protect(
@@ -1343,7 +1404,11 @@ impl Engine {
                 authorised,
                 &mut inspection,
             ) {
-                inspection.fetched = self.note_fetch(&source, req, file, now);
+                // A fetch through an unlisted proxy names every visitor, so
+                // nothing is recorded to link a planted value to.
+                if inspection.unlisted_proxy.is_none() {
+                    inspection.fetched = self.note_fetch(&source, req, file, now);
+                }
             }
         }
         inspection
@@ -1546,7 +1611,8 @@ impl Engine {
             delay = self.latency.delay(class, r).unwrap_or(0);
         }
         let t = &self.cfg.tarpit;
-        if t.enabled && i.state == State::Flagged {
+        // Slowing an unlisted proxy down would slow every visitor down.
+        if t.enabled && i.state == State::Flagged && i.unlisted_proxy.is_none() {
             let span = t.max_ms - t.min_ms + 1;
             let jitter = self
                 .keys
@@ -1909,6 +1975,7 @@ impl Engine {
             ]),
         };
         let mut events = Vec::new();
+        self.note_proxy(req);
         self.apply(&sid, &source, req.now_ms, vec![hit], &ctx, &mut events);
         self.sessions.note_ip(&sid, &req.ip);
         // The request is already inside the application, which is calling

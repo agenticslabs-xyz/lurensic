@@ -94,6 +94,7 @@ function toHttpRequest(
   return {
     ip: clientIp?.(req) ?? req.ip ?? req.socket?.remoteAddress ?? '',
     ...(resolveInCore && { peer: req.socket?.remoteAddress ?? '' }),
+    ...(req.socket?.remoteAddress && { socket: req.socket.remoteAddress }),
     ...(subject !== undefined && { subject }),
     method: req.method,
     host: req.get('host') ?? '',

@@ -103,6 +103,7 @@ interface CoreInspection {
   contain?: CoreEntry[];
   events: string[];
   fetched?: FetchRecord;
+  unlisted_proxy?: string;
 }
 
 const machine = (e: CoreEntry): ContainedMachine => ({
@@ -456,6 +457,7 @@ export class Lurensic {
       content_type: req.contentType ?? '',
       body_error: req.bodyError ?? '',
       peer: req.peer ?? '',
+      socket: req.socket ?? '',
       subject: req.subject ?? '',
       body,
       ...extra,
@@ -590,6 +592,23 @@ export class Lurensic {
     }
   }
 
+  private readonly proxiesWarned = new Set<string>();
+
+  /**
+   * A proxy that `clientAddress` does not list forwards the requests, so every
+   * visitor arrives with its address. The core then contains no one. Warn once
+   * for each proxy, because the fix is one setting.
+   */
+  private unlistedProxy(address: string): void {
+    if (this.proxiesWarned.has(address) || this.proxiesWarned.size >= 16) return;
+    this.proxiesWarned.add(address);
+    this.warn(
+      `[lurensic] Requests come through a proxy at ${address} that is not in clientAddress.trustedProxies, so every visitor seems to come from it. ` +
+        'Lurensic reports attacks but contains no one until the proxy is listed. ' +
+        "Behind an AWS load balancer in a default VPC that is clientAddress: { trustedProxies: ['172.31.0.0/16'] }. See docs/guides/behind-a-proxy.md.",
+    );
+  }
+
   /** Inspect a request. Never throws; on any problem returns a pass verdict. */
   inspect(req: HttpRequest): Verdict {
     const core = this.live();
@@ -598,6 +617,7 @@ export class Lurensic {
       const r = core.call<CoreInspection>('inspect', this.wire(req));
       if (r.events.length) this.pipeline.push(r.events);
       if (r.fetched) this.shareFetch(r.fetched);
+      if (r.unlisted_proxy) this.unlistedProxy(r.unlisted_proxy);
       const containment = (r.contain ?? []).map(machine);
       this.contain(containment);
       return {

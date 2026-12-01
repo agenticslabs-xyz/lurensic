@@ -218,6 +218,28 @@ test('AWS Lambda through Hono passes the address in the request context', () => 
   assert.equal(peerAddress(alb, {}), '', 'without the ALB request context the header is not trusted');
 });
 
+test('behind a proxy that clientAddress does not list, attacks are reported and no one is contained', async () => {
+  // @hono/node-server behind nginx on the same host, with no clientAddress.
+  const nginx = { incoming: { socket: { remoteAddress: '127.0.0.1' } } };
+  const warnings = [];
+  const mem = memoryDestination();
+  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, destinations: [mem], logger: { warn: (m) => warnings.push(m) } });
+  const field = app.lurensic.manifest().decoys.json_field;
+  const via = (path, client) => app.fetch(new Request(`https://shop.example.com${path}`, { headers: { 'x-forwarded-for': client, 'x-real-ip': client } }), nginx);
+  await via(`/api/products?${field}=admin`, '198.51.100.70');
+  assert.equal((await via('/', '198.51.100.71')).status, 200, 'another visitor is served');
+  assert.equal(app.lurensic.contained().length, 0);
+  await app.lurensic.flush();
+  assert.ok(mem.events.some((e) => e.rule === 'decoy.param'), 'the attack is reported');
+  assert.equal(warnings.filter((w) => w.includes('127.0.0.1') && w.includes('trustedProxies')).length, 1, 'warned once');
+
+  // Listing the proxy fixes it.
+  const fixed = lurensic(buildApp(), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, clientAddress: { trustedProxies: ['127.0.0.1'] }, destinations: [], logger: quiet });
+  const f2 = fixed.lurensic.manifest().decoys.json_field;
+  await fixed.fetch(new Request(`https://shop.example.com/api/products?${f2}=admin`, { headers: { 'x-forwarded-for': '198.51.100.72' } }), nginx);
+  assert.deepEqual(fixed.lurensic.contained().map((m) => m.target), ['198.51.100.72']);
+});
+
 /** The context Netlify Functions pass as the second argument, reduced to what Lurensic reads. */
 const netlifyContext = (ip, waitUntil) => ({ ip, requestId: '01JTESTREQUEST', geo: {}, site: { id: 'site' }, deploy: {}, waitUntil });
 

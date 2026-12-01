@@ -328,15 +328,21 @@ test('clientAddress lets the core resolve the client address and ignores forged 
     // Trusted local proxy: the address it forwards is used.
     [{ trustedProxies: ['127.0.0.1', '::1'] }, { 'x-forwarded-for': '198.51.100.9' }, '198.51.100.9'],
     // Cloudflare enabled, but the connection is not from Cloudflare: the forged header is ignored.
-    [{ cloudflare: true }, { 'cf-connecting-ip': '8.8.8.8', 'x-forwarded-for': '8.8.4.4' }, '127.0.0.1'],
+    [{ cloudflare: true }, { 'cf-connecting-ip': '8.8.8.8' }, '127.0.0.1'],
+    // The same, with X-Forwarded-For as well. Something on loopback forwards
+    // requests without being listed, so 127.0.0.1 is every visitor's address
+    // and no one is contained.
+    [{ cloudflare: true }, { 'cf-connecting-ip': '8.8.8.8', 'x-forwarded-for': '8.8.4.4' }, null],
   ];
   for (const [clientAddress, headers, expected] of cases) {
-    const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, clientAddress, destinations: [], logger: quiet });
+    const warnings = [];
+    const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, clientAddress, destinations: [], logger: { warn: (m) => warnings.push(m) } });
     const server = await listen(buildApp(mw));
     try {
       const field = mw.lurensic.manifest().decoys.json_field;
       await fetchRaw(server.base, `/api/me?${field}=admin`, { headers });
-      assert.deepEqual(mw.lurensic.contained().map((m) => m.target), [expected], JSON.stringify(clientAddress));
+      assert.deepEqual(mw.lurensic.contained().map((m) => m.target), expected ? [expected] : [], JSON.stringify(clientAddress));
+      assert.equal(warnings.some((w) => w.includes('not in clientAddress.trustedProxies')), expected === null, 'the unlisted proxy is named once');
     } finally {
       await server.close();
       await mw.lurensic.close();
@@ -352,8 +358,10 @@ test('on Render, Lurensic uses the Render setting by itself, and LURENSIC_PROXY 
     [{ env: { RENDER: 'true' } }, '198.51.100.23'],
     [{ env: { LURENSIC_PROXY: 'render' } }, '198.51.100.23'],
     [{ env: {}, clientAddress: 'render' }, '198.51.100.23'],
-    [{ env: { RENDER: 'true', LURENSIC_PROXY: 'none' } }, '127.0.0.1'],
-    [{ env: {} }, '127.0.0.1'],
+    // Without the Render setting, Render's proxy on loopback is every
+    // visitor's address, so no one is contained.
+    [{ env: { RENDER: 'true', LURENSIC_PROXY: 'none' } }, null],
+    [{ env: {} }, null],
   ];
   for (const [options, expected] of cases) {
     const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, destinations: [], logger: quiet, ...options });
@@ -361,7 +369,7 @@ test('on Render, Lurensic uses the Render setting by itself, and LURENSIC_PROXY 
     try {
       const field = mw.lurensic.manifest().decoys.json_field;
       await fetchRaw(server.base, `/api/me?${field}=admin`, { headers });
-      assert.deepEqual(mw.lurensic.contained().map((m) => m.target), [expected], JSON.stringify(options));
+      assert.deepEqual(mw.lurensic.contained().map((m) => m.target), expected ? [expected] : [], JSON.stringify(options));
     } finally {
       await server.close();
       await mw.lurensic.close();
