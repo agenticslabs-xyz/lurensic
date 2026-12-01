@@ -471,3 +471,23 @@ test('a failing onDetect or subject function never affects requests', async () =
   assert.ok(mw.lurensic.stats().destinationErrors >= 1);
   assert.ok(warnings.some((m) => m.includes('onDetect')));
 });
+
+test("on Vercel, delivery after the response goes to the request context's waitUntil", async () => {
+  const key = Symbol.for('@vercel/request-context');
+  const handed = [];
+  globalThis[key] = { get: () => ({ waitUntil: (p) => handed.push(p) }) };
+  const mem = memoryDestination();
+  const mw = lurensic({ secret: SECRET, mode: 'protect', destinations: [mem], logger: quiet });
+  const srv = await listen(buildApp(mw));
+  try {
+    const res = await fetchRaw(srv.base, '/.env');
+    assert.match(res.body, /^PORT=\d+$/m);
+    assert.equal(handed.length, 1, 'one promise was handed to waitUntil');
+    await Promise.all(handed);
+    assert.ok(mem.events.some((e) => e.rule === 'bait.path'), 'it settles once the event is delivered');
+  } finally {
+    delete globalThis[key];
+    await srv.close();
+    await mw.lurensic.close();
+  }
+});

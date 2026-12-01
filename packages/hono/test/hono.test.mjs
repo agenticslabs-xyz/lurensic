@@ -130,6 +130,25 @@ test('on Workers, settings come from the bindings and background work goes to wa
   assert.match(await res.text(), /^PORT=\d+$/m);
   assert.equal(waited, 1);
 });
+
+test("on Netlify, the address and waitUntil come from Netlify's context, however it is passed", async () => {
+  const netlify = (ip, handed) => ({ ip, requestId: '01JTESTREQUEST', geo: {}, site: { id: 'site' }, deploy: {}, waitUntil: (p) => handed.push(p) });
+  const forged = { 'x-forwarded-for': '203.0.113.66', 'x-nf-client-connection-ip': '203.0.113.66' };
+  // `(request, context) => app.fetch(request, context)` and Hono's own `handle(app)`, which passes `{ context }`.
+  for (const [how, env] of [
+    ['the context as env', (h) => netlify('198.51.100.60', h)],
+    ['{ context }', (h) => ({ context: netlify('198.51.100.60', h) })],
+  ]) {
+    const handed = [];
+    const mem = memoryDestination();
+    const mw = lurensic({ secret: SECRET, mode: 'protect', destinations: [mem], logger: quiet });
+    const res = await buildApp(mw).request('/.env', { headers: forged }, env(handed));
+    assert.match(await res.text(), /^PORT=\d+$/m, how);
+    assert.equal(handed.length, 1, `${how}: delivery went to waitUntil`);
+    await Promise.all(handed);
+    assert.equal(mem.events.find((e) => e.rule === 'bait.path')?.source.ip, '198.51.100.60', `${how}: the address came from the context`);
+  }
+});
 // Headers recorded from a real Render service, through a custom domain on
 // Cloudflare and through the onrender.com address. Render's own edge is
 // Cloudflare, and its proxy reaches the app over loopback.

@@ -10,7 +10,7 @@
  * the request continues to your app untouched.
  */
 import type { ErrorRequestHandler, Request, RequestHandler, Response } from 'express';
-import { Lurensic, subjectOf, type HttpRequest, type LurensicOptions, type Verdict } from '@agenticslabs/lurensic';
+import { hostWaitUntil, Lurensic, subjectOf, type HttpRequest, type LurensicOptions, type Verdict } from '@agenticslabs/lurensic';
 
 export * from '@agenticslabs/lurensic';
 
@@ -242,6 +242,14 @@ export function lurensic(options: LurensicExpressOptions = {}): LurensicMiddlewa
         /* fail open */
       }
     });
+    try {
+      // Vercel can freeze the function once the response ends. Its waitUntil
+      // keeps it running until the events of this request are delivered.
+      const keep = hostWaitUntil(undefined);
+      if (keep) keep(new Promise<void>((resolve) => res.once('close', () => resolve())).then(() => k.flush()));
+    } catch {
+      /* fail open */
+    }
     const action = verdict.action;
     if (action.type === 'respond') {
       answered = true;

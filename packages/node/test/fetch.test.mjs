@@ -212,6 +212,111 @@ test('AWS Lambda through Hono passes the address in the request context', () => 
   const req = new Request('https://shop.example.com/');
   assert.equal(peerAddress(req, { event: { requestContext: { http: { sourceIp: '198.51.100.6' } } } }), '198.51.100.6', 'API Gateway HTTP API and function URLs');
   assert.equal(peerAddress(req, { event: { requestContext: { identity: { sourceIp: '198.51.100.7' } } } }), '198.51.100.7', 'API Gateway REST API');
+  // An Application Load Balancer appends the address it saw to whatever the client sent.
+  const alb = new Request('https://shop.example.com/', { headers: { 'x-forwarded-for': '203.0.113.66, 198.51.100.9' } });
+  assert.equal(peerAddress(alb, { event: { requestContext: { elb: { targetGroupArn: 'arn:aws:elasticloadbalancing:x' } } } }), '198.51.100.9', 'ALB uses the entry it added');
+  assert.equal(peerAddress(alb, {}), '', 'without the ALB request context the header is not trusted');
+});
+
+/** The context Netlify Functions pass as the second argument, reduced to what Lurensic reads. */
+const netlifyContext = (ip, waitUntil) => ({ ip, requestId: '01JTESTREQUEST', geo: {}, site: { id: 'site' }, deploy: {}, waitUntil });
+
+test("Netlify's context gives the visitor's address, and a forged header changes nothing", async () => {
+  const forged = { 'x-forwarded-for': '203.0.113.66', 'x-nf-client-connection-ip': '203.0.113.66' };
+  const req = new Request('https://shop.example.com/', { headers: forged });
+  assert.equal(peerAddress(req, netlifyContext('198.51.100.20')), '198.51.100.20', 'Netlify Functions');
+  assert.equal(peerAddress(req, { context: netlifyContext('198.51.100.21') }), '198.51.100.21', "Hono's Netlify adapter wraps it as { context }");
+  assert.equal(peerAddress(req, { ip: '198.51.100.22' }), '', 'an object that only has ip is not taken for Netlify');
+
+  const mem = memoryDestination();
+  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', destinations: [mem], logger: quiet });
+  const res = await app.fetch(new Request('https://shop.example.com/.env', { headers: forged }), netlifyContext('198.51.100.23', () => {}));
+  assert.match(await res.text(), /^PORT=\d+$/m, 'Lurensic works on Netlify without clientIp');
+  await app.lurensic.flush();
+  const bait = mem.events.find((e) => e.rule === 'bait.path');
+  assert.equal(bait?.source.ip, '198.51.100.23');
+});
+
+test('work after the response goes to the host waitUntil on Netlify and Vercel', async () => {
+  const run = async (platform) => {
+    const handed = [];
+    const mem = memoryDestination();
+    const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', destinations: [mem], logger: quiet });
+    await app.fetch(new Request('https://shop.example.com/.env'), platform(handed));
+    assert.equal(handed.length, 1, 'one promise was handed over');
+    await Promise.all(handed);
+    assert.ok(mem.events.some((e) => e.rule === 'bait.path'), 'the promise covers delivery of the event');
+  };
+  await run((handed) => netlifyContext('198.51.100.30', (p) => handed.push(p)));
+  await run((handed) => ({ context: netlifyContext('198.51.100.31', (p) => handed.push(p)) }));
+
+  const key = Symbol.for('@vercel/request-context');
+  const handed = [];
+  globalThis[key] = { get: () => ({ waitUntil: (p) => handed.push(p) }) };
+  try {
+    const mem = memoryDestination();
+    const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', clientIp: () => '198.51.100.32', destinations: [mem], logger: quiet });
+    await app.fetch(new Request('https://shop.example.com/.env'));
+    assert.equal(handed.length, 1, "Vercel's request context received the promise");
+    await Promise.all(handed);
+    assert.ok(mem.events.some((e) => e.rule === 'bait.path'));
+  } finally {
+    delete globalThis[key];
+  }
+});
+
+test('on AWS Lambda, delivery finishes before the response is returned, for at most 3 seconds', async () => {
+  const before = process.env.AWS_LAMBDA_FUNCTION_NAME;
+  process.env.AWS_LAMBDA_FUNCTION_NAME = 'lurensic-test';
+  try {
+    const lambda = { event: { requestContext: { http: { sourceIp: '198.51.100.40' } } } };
+    const delivered = [];
+    const slow = { name: 'slow', minSeverity: 'info', write: async (records) => { await new Promise((r) => setTimeout(r, 150)); delivered.push(...records); } };
+    const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', destinations: [slow], logger: quiet });
+    await app.fetch(new Request('https://shop.example.com/.env'), lambda);
+    assert.ok(delivered.some((r) => r.event.rule === 'bait.path'), 'the event was delivered before fetch returned');
+
+    const stuck = { name: 'stuck', minSeverity: 'info', write: () => new Promise(() => {}) };
+    const hung = lurensic(buildApp(), { secret: SECRET, mode: 'protect', destinations: [stuck], logger: quiet });
+    const started = Date.now();
+    const res = await hung.fetch(new Request('https://shop.example.com/.env'), lambda);
+    const took = Date.now() - started;
+    assert.equal(res.status, 200);
+    assert.ok(took >= 2900 && took < 4500, `a destination that never answers holds the response for about 3 s, took ${took} ms`);
+
+    // The engine is created when the app loads, so it reads the settings as they were then.
+    process.env.LURENSIC_SECRET = SECRET;
+    process.env.LURENSIC_MODE = 'protect';
+    const early = lurensic(buildApp(), { destinations: [], logger: quiet });
+    process.env.LURENSIC_MODE = 'observe';
+    assert.match(await (await early.fetch(new Request('https://shop.example.com/.env'), lambda)).text(), /^PORT=\d+$/m, 'created at load on Lambda');
+  } finally {
+    delete process.env.LURENSIC_SECRET;
+    delete process.env.LURENSIC_MODE;
+    if (before === undefined) delete process.env.AWS_LAMBDA_FUNCTION_NAME;
+    else process.env.AWS_LAMBDA_FUNCTION_NAME = before;
+  }
+});
+
+test('a long-running server returns the response without waiting for delivery', async () => {
+  const delivered = [];
+  const slow = { name: 'slow', minSeverity: 'info', write: async (records) => { await new Promise((r) => setTimeout(r, 300)); delivered.push(...records); } };
+  const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', clientIp: () => '198.51.100.50', destinations: [slow], logger: quiet });
+  await app.fetch(new Request('https://shop.example.com/.env'));
+  assert.equal(delivered.length, 0, 'nothing was delivered yet when fetch returned');
+  await app.lurensic.flush();
+  assert.ok(delivered.some((r) => r.event.rule === 'bait.path'));
+
+  // Off Lambda the engine waits for the first request, so settings loaded after the app module still count.
+  try {
+    const late = lurensic(buildApp(), { clientIp: () => '198.51.100.51', destinations: [], logger: quiet });
+    process.env.LURENSIC_SECRET = SECRET;
+    process.env.LURENSIC_MODE = 'protect';
+    assert.match(await (await late.fetch(new Request('https://shop.example.com/.env'))).text(), /^PORT=\d+$/m, 'created on the first request');
+  } finally {
+    delete process.env.LURENSIC_SECRET;
+    delete process.env.LURENSIC_MODE;
+  }
 });
 
 test('without a client address Lurensic steps aside instead of treating everyone as one machine', async () => {
