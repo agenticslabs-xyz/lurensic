@@ -100,8 +100,9 @@ enforcer pipelines, plus a thin adapter per framework. Python (wasmtime), Go (wa
 
 ### 4.2 Request lifecycle
 
-1. **inspect.** The adapter passes the method, host, path, raw query, headers, body (truncated to `maxBodyBytes`, 16 KiB by default) and the connection's raw `peer` address. The core then does the following.
+1. **inspect.** The adapter passes the method, host, path, raw query, headers, body (truncated to `maxBodyBytes`, 16 KiB by default) and the connection's address. It passes that address as `socket` whenever it knows it. It also passes it as `peer` when the core resolves the client address. The core then does the following.
    - With `client_ip` configured, it resolves the client address from `peer`, walking `X-Forwarded-For` back only through trusted proxies and trusting `CF-Connecting-IP` only from Cloudflare's ranges.
+   - It looks for an unlisted proxy. When the client address is the connection's own, is not public and arrives with `X-Forwarded-For`, `X-Real-IP` or `Forwarded`, a proxy that the setting does not list is in front, so every visitor shares that address. The core remembers it, still reports attacks from it and never contains, blocks or slows it. The inspection names it, so the runtime can warn once. `clientAddress: 'none'` says nothing is in front of the app and turns this check off.
    - It derives the session id as `HMAC(secret, "session", machine, user_agent)[:8]`, where a machine is an IPv4 address or an IPv6 /64.
    - It normalises the input (multi-layer percent decoding, case folding, comment and whitespace collapsing) and extracts parameters from the path, query, form or JSON body, cookies and headers.
    - It runs the rules, applies scores and appends events.
@@ -460,8 +461,10 @@ keys are named by time, with the value in the key's metadata on Workers KV. Old 
 Blobs, which has no expiry, so old records there are deleted as new ones are written. A store with only `get`, `put`
 and `delete` cannot list its keys. It shares containment but not fetches.
 
-*Failures and delays.* Every read waits at most 300 ms. A failure is counted in `stats().storeErrors`. That request
-is then checked against the instance's own memory. Detection, decoys and containment keep working. On Workers KV
+*Failures and delays.* A read waits at most 300 ms. The first three reads of an instance may wait up to 1.5 seconds,
+because they also open the connection. A new AWS Lambda copy took longer than 300 ms for its first read from an
+ElastiCache cluster over TLS. A failure is counted in `stats().storeErrors`. That request is then checked against
+the instance's own memory. A machine whose lookup failed is looked up again after five seconds. Detection, decoys and containment keep working. On Workers KV
 a write can take up to 60 seconds or more to reach other locations, as Cloudflare documents, so a key used from
 another location within that time may name no fetcher. Its sender is caught either way.
 
@@ -495,12 +498,20 @@ Hosts write them verbatim.
 |---|---|---|
 | `consoleDestination` | low | JSON lines to stdout (the default destination) |
 | `fileDestination` | info | Append only, created with mode 0600 |
-| `webhookDestination` | medium | HTTPS only (plain http is allowed only for localhost), signed with a `lurensic-signature` header carrying a timestamp and an HMAC of the body, redirects never followed, 5 second timeout, 1 retry |
+| `webhookDestination` | medium | HTTPS only (plain http is allowed only for localhost), signed with a `lurensic-signature` header carrying a timestamp and an HMAC of the body, redirects never followed, 5 second timeout, 1 retry. A retry after a timeout can deliver an event twice, so receivers should ignore an `id` they have seen |
 | `slackDestination` | high | Escaped summary only, link unfurling disabled, no attacker text that could create mentions or links |
 | `detectDestination` | low | Behind the `onDetect` option. Skips `system` events. One failing call never drops the rest of a batch |
 | `callbackDestination`, `memoryDestination` | info | In-process integrations and tests |
 
 Delivery is asynchronous and bounded to a queue of 10 000 events. Overflow is counted and dropped. A failing destination never affects requests.
+
+Events, enforcers and store writes run after the response. A serverless host can freeze the function as soon as the
+response is sent, which would hold that work until a later request wakes the copy. The fetch and Hono adapters hand
+it to the host's `waitUntil`. Cloudflare Workers pass one to the handler. Netlify puts one on the context it passes.
+Vercel keeps one in its request context, which the Express adapter uses as well. AWS Lambda has none, so on Lambda the
+adapter finishes the work before it returns the response, for at most 3 seconds. Lambda Web Functions keep their
+server running, so nothing waits there. On Lambda the adapter also creates the engine while the module loads, because
+Lambda runs that phase with more CPU than requests get.
 
 ## 9. Operational guarantees (tested)
 
@@ -516,6 +527,8 @@ Delivery is asynchronous and bounded to a queue of 10 000 events. Overflow is co
 | Tokens are attributed across IP and user agent changes | `bait_file_honeytoken_is_attributed_across_sessions` |
 | Decoys look like the app on the wire | the wire tests in `packages/express/test` and `packages/hono/test` and the list of attacker assumptions in [THREAT_MODEL.md](THREAT_MODEL.md#21-what-every-adversary-is-assumed-to-do) |
 | Bait from before a rotation is still caught | `what_the_previous_secret_planted_is_still_caught` |
+| A proxy that the setting does not list is never contained | `a_proxy_missing_from_trusted_proxies_is_never_contained` and `behind a proxy that clientAddress does not list, attacks are reported and no one is contained` |
+| Events reach destinations on serverless hosts | `work after the response goes to the host waitUntil on Netlify and Vercel` and `on AWS Lambda, delivery finishes before the response is returned, for at most 3 seconds`, plus live checks on each host |
 
 ## 10. Performance
 
@@ -529,7 +542,12 @@ These figures were measured in Node 24 on a Windows laptop.
 | The same two POSTs with a previous secret set | about 70 µs and 215 µs |
 
 Most of that time is spent on the JSON envelope and pattern matching.
-The WASM module is about 320 KiB and is compiled once per process.
+The WASM module is about 570 KiB and is compiled once per process.
+
+On AWS Lambda (arm64, Node.js 24, 128 MB, behind a function URL) a cold copy's first request took about 0.3 seconds
+longer with Lurensic than the same Hono app without it, averaged over three cold starts each. Its init phase took
+about 20 ms longer. Warm requests showed no measurable difference. More memory brings more CPU. At 1,769 MB the whole
+first request took about 135 ms.
 
 The next planned optimisations are a binary envelope and Aho-Corasick matching for the payload tables.
 
@@ -552,7 +570,7 @@ The next planned optimisations are a binary envelope and Aho-Corasick matching f
 | `tarpit` | `false` | `true` or `{ minMs, maxMs }` |
 | `thresholds` | `{ suspicious: 30, flagged: 70 }` | |
 | `ignorePaths` | `[]` | Paths skipped entirely, such as health checks and static assets |
-| `clientAddress` | `LURENSIC_PROXY`, else `render` when `RENDER=true`, else none | A preset (`cloudflare`, `render` or `none`) or `{ trustedProxies, cloudflare, cloudflareRanges }`. The core resolves the client address from the peer and trusted headers. See [Behind a proxy or CDN](guides/behind-a-proxy.md). |
+| `clientAddress` | `LURENSIC_PROXY`, else `render` when `RENDER=true`, else `lambda-web` when `AWS_LAMBDA_HTTP_ENDPOINT` is set, else none | A preset (`cloudflare`, `render`, `lambda-web` or `none`) or `{ trustedProxies, cloudflare, cloudflareRanges }`. The core resolves the client address from the peer and trusted headers. `none` also says nothing is in front of the app, which turns off the unlisted proxy check. See [Behind a proxy or CDN](guides/behind-a-proxy.md). |
 | `ipLogging` | `raw` | `raw`, `hashed` (keyed per deployment) or `omit` |
 | `destinations` | `[consoleDestination()]` | Called `sinks` before 0.4.0. That name still works |
 | `containment` | `LURENSIC_CONTAINMENT` or off | `true`, or `{ trigger, action, ttlSeconds, allow, maxEntries, shadowCacheBytes }` with defaults `tripwire`, `shadow`, 86400, `[]`, 10000, 4 MiB |

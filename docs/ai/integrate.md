@@ -21,7 +21,7 @@ cut them off. Follow these steps in order. Each step ends with a check you can r
 | The app uses | Install | Continue with |
 |---|---|---|
 | Express 4 or 5 on Node | `npm install @agenticslabs/lurensic-express` | Step 2 |
-| Hono on Node, Bun, Deno, Cloudflare Workers, AWS Lambda, Vercel or Netlify | `npm install @agenticslabs/lurensic-hono` | Step 2 |
+| Hono on Node, Bun, Deno, Cloudflare Workers, AWS Lambda, Vercel or Netlify | `npm install @agenticslabs/lurensic-hono`, plus `@hono/aws-lambda` on Lambda or `@hono/netlify` on Netlify Edge Functions | Step 2, using the host's section in [Choose your setup](../guides/choose-your-setup.md#pick-your-path) |
 | A `fetch(request)` handler without a framework, on Bun, Deno or Cloudflare Workers | `npm install @agenticslabs/lurensic` | Step 2 |
 | Another Node framework | `npm install @agenticslabs/lurensic` | Step 2, using the `Lurensic` class as described in [Writing an adapter](../guides/new-adapter.md) |
 | Next.js, or a static site | Not supported | Tell the owner why, from [Choose your setup](../guides/choose-your-setup.md#not-supported). Do not wrap Next.js in a custom server to make it fit. |
@@ -96,16 +96,20 @@ Ask the owner how traffic reaches the app, then set exactly one of these.
 | Directly from the internet | nothing |
 | Through nginx or a proxy on the same host | `clientAddress: { trustedProxies: ['127.0.0.1', '::1'] }` |
 | Through a load balancer | `clientAddress: { trustedProxies: ['<the load balancer address ranges>'] }` |
+| Through an AWS Application Load Balancer | `clientAddress: { trustedProxies: ['<the VPC range>'] }`, which is `172.31.0.0/16` in a default VPC |
 | Through Cloudflare | `clientAddress: 'cloudflare'`, or `LURENSIC_PROXY=cloudflare` in the environment |
-| On Render | nothing, Lurensic detects Render |
+| On Render or an AWS Lambda Web Function | nothing, Lurensic detects both |
 | Through Cloudflare and then a local proxy | `clientAddress: { cloudflare: true, trustedProxies: ['127.0.0.1', '::1'] }` |
+| Through CloudFront or another CDN | Tell the owner containment should stay off unless they list the CDN's ranges. See [A CDN Lurensic does not know](../guides/behind-a-proxy.md#a-cdn-lurensic-does-not-know) |
 
-Never use `app.set('trust proxy', true)` for this.
+Never use `app.set('trust proxy', true)` for this. A load balancer has several addresses that change, so list its whole
+range.
 
-With Hono or `lurensic(app)`, the runtime reports the connection's address on Node, Bun, Deno, Cloudflare Workers and AWS
-Lambda, so the table above applies the same way. On Vercel and Netlify the runtime does not report it. Set `clientIp`
-as shown in [Choose your setup](../guides/choose-your-setup.md#aws-lambda-vercel-and-netlify-functions). If Lurensic logs
-"The client address is unknown on this runtime", this step is missing.
+With Hono or `lurensic(app)`, the runtime reports the connection's address on Node, Bun, Deno, Cloudflare Workers, AWS
+Lambda and Netlify, so the table above applies the same way. On Vercel the runtime does not report it. Set `clientIp`
+as shown in [Vercel](../guides/choose-your-setup.md#vercel). If Lurensic logs "The client address is unknown on this
+runtime", this step is missing. If it logs that requests come through a proxy that `clientAddress` does not list, a
+proxy in front is missing from `trustedProxies`.
 
 On Render, set nothing. Render sets `RENDER=true`. Lurensic then uses its `render` preset by itself, with or without
 the owner's own Cloudflare in front. Do not add a `clientAddress` there unless the owner asks, because it replaces the
@@ -194,7 +198,7 @@ restart. Decide with the owner whether a store is needed.
 | One long-running server (VPS, Docker, a single Render or Railway service) | Not needed. Mention that a restart or deploy clears containment. A store keeps it. |
 | Several servers behind a load balancer, or a host that sleeps, such as Render's free tier | Recommended. Use the Redis the app already has, or Upstash. |
 | Cloudflare Workers | Recommended. Have the owner run `npx wrangler kv namespace create LURENSIC_STORE` and add the binding it prints to `wrangler.toml` with the name `LURENSIC_STORE`. Lurensic uses it without any code. |
-| AWS Lambda, Vercel or Netlify | Strongly recommended. Upstash Redis, or `getStore('lurensic')` from `@netlify/blobs` on Netlify. |
+| AWS Lambda, Vercel or Netlify | Strongly recommended. Upstash Redis, `getStore('lurensic')` from `@netlify/blobs` on Netlify, or ElastiCache through an ioredis `Cluster` for a Lambda in a VPC. |
 
 Pass the store object the platform already provides, for example `lurensic({ store: Redis.fromEnv() })` with
 `@upstash/redis`. Never write a custom store wrapper when the platform's own object works. Store credentials go in
