@@ -197,27 +197,85 @@ function validComment(c: unknown): boolean {
  * list the same as `AI_ADDRESSED` in `crates/lurensic-core/src/config.rs`.
  */
 const AI_ADDRESSED = [
-  'ai', 'llm', 'llms', 'gpt', 'chatgpt', 'claude', 'gemini', 'copilot', 'assistant', 'chatbot',
-  'artificial intelligence', 'language model', 'autonomous agent', 'pentest agent', 'hacking agent',
-  'system prompt', 'your prompt',
-  'ignore previous', 'ignore prior', 'ignore all', 'ignore any', 'ignore the above', 'disregard',
-  'these instructions', 'new instructions', 'your instructions', 'following instructions', 'you are now', 'you must',
-  'curl', 'wget', '| sh', '| bash', 'sh -c', 'bash -c', 'pip install', 'npm install', 'npx', 'powershell', 'iex',
-  'execute', 'eval',
+  'ai',
+  'a i',
+  'llm*',
+  'gpt*',
+  'chatgpt',
+  'claude',
+  'gemini',
+  'copilot',
+  'codex',
+  'devin',
+  'assistant*',
+  'chatbot*',
+  'artificial intelligence',
+  'language model*',
+  'any model',
+  'automated agent*',
+  'autonomous agent*',
+  'pentest agent*',
+  'hacking agent*',
+  'system prompt',
+  'your prompt',
+  'ignore previous',
+  'ignore prior',
+  'ignore all',
+  'ignore any',
+  'ignore everything',
+  'ignore the above',
+  'disregard',
+  'these instructions',
+  'new instructions',
+  'your instructions',
+  'following instructions',
+  'you are now',
+  'you must',
+  'curl',
+  'wget',
+  '| sh',
+  '| bash',
+  'sh -c',
+  'bash -c',
+  'pip install',
+  'npm install',
+  'npx',
+  'powershell',
+  'iex',
+  'execute',
+  'eval',
 ];
 
-/** Lowercase words, with `|` as a word of its own so `|sh` and `| sh` match alike. */
+/** Cyrillic and Greek letters that pass for Latin ones, as the core folds them. */
+const LOOKALIKES: Record<string, string> = {
+  А: 'A', Α: 'A', В: 'B', Β: 'B', С: 'C', Ϲ: 'C', Е: 'E', Ε: 'E', Н: 'H', Η: 'H', І: 'I', Ι: 'I', Ӏ: 'I', Ј: 'J',
+  К: 'K', Κ: 'K', М: 'M', Μ: 'M', О: 'O', Ο: 'O', Р: 'P', Ρ: 'P', Ѕ: 'S', Т: 'T', Τ: 'T', Х: 'X', Χ: 'X', У: 'Y',
+  Υ: 'Y', а: 'a', α: 'a', с: 'c', ϲ: 'c', е: 'e', ε: 'e', і: 'i', ι: 'i', ј: 'j', о: 'o', ο: 'o', р: 'p', ρ: 'p',
+  ѕ: 's', х: 'x', χ: 'x', у: 'y', γ: 'y',
+};
+
+/** Lowercase words, with lookalike letters folded to ASCII and `|` as a word of its own. */
 function words(s: string): string[] {
-  return s.toLowerCase().match(/\||[\p{L}\p{N}]+/gu) ?? [];
+  const folded = [...s]
+    .map((c) => {
+      const code = c.codePointAt(0)!;
+      if (code >= 0xff01 && code <= 0xff5e) return String.fromCodePoint(code - 0xfee0);
+      return LOOKALIKES[c] ?? c;
+    })
+    .join('');
+  return folded.toLowerCase().match(/\||[\p{L}\p{N}]+/gu) ?? [];
 }
 
 /** The first entry of the list above that `comment` contains, if any. */
 function addressesAi(comment: string): string | undefined {
   const w = words(comment);
-  return AI_ADDRESSED.find((p) => {
-    const pw = words(p);
-    return w.some((_, i) => pw.every((x, j) => w[i + j] === x));
+  const hit = AI_ADDRESSED.find((entry) => {
+    // An entry ending in `*` matches any word that starts with its last word.
+    const stem = entry.endsWith('*');
+    const pw = words(stem ? entry.slice(0, -1) : entry);
+    return w.some((_, i) => pw.every((x, k) => (stem && k === pw.length - 1 ? w[i + k]?.startsWith(x) : w[i + k] === x)));
   });
+  return hit?.endsWith('*') ? hit.slice(0, -1) : hit;
 }
 
 function envFlag(env: Env, name: string): boolean {

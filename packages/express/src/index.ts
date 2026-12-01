@@ -173,12 +173,16 @@ function allHeaders(res: Response): Array<[string, string]> {
 /** Names Express and common middleware spell other than word by word. */
 const SPELLING: Record<string, string> = { etag: 'ETag', 'x-xss-protection': 'X-XSS-Protection', 'www-authenticate': 'WWW-Authenticate' };
 
+/** The headers Lurensic writes itself, which Express spells word by word. */
+const OWN_HEADERS = new Set(['content-type', 'content-length', 'cache-control', 'location', 'etag']);
+
 /**
  * How Express writes a header Lurensic made itself, such as `Content-Type`.
- * A name the engine copied from the app keeps the app's spelling.
+ * A name the engine copied from the app keeps the app's spelling, lowercase
+ * included.
  */
 function expressSpelling(name: string): string {
-  if (name !== name.toLowerCase()) return name;
+  if (name !== name.toLowerCase() || !OWN_HEADERS.has(name)) return name;
   return SPELLING[name] ?? name.replace(/(^|-)([a-z])/g, (_m, dash: string, c: string) => dash + c.toUpperCase());
 }
 
@@ -278,7 +282,9 @@ export function lurensic(options: LurensicExpressOptions = {}): LurensicMiddlewa
         }
         res.status(action.status);
         for (const [name, value] of action.headers) res.setHeader(expressSpelling(name), value);
-        res.send(action.body);
+        // Bytes, because Express adds a charset to the type of a string body,
+        // which no static server does for a file.
+        res.send(Buffer.from(action.body));
         return true;
       } catch {
         if (res.headersSent) return true;

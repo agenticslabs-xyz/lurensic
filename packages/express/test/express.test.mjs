@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { request as httpRequest } from 'node:http';
 import { test } from 'node:test';
 import express from 'express';
 import { lurensic, memoryDestination } from '../dist/index.js';
@@ -545,6 +546,43 @@ test('the app never receives the decoy field, so a strict validator accepts a re
     });
     await mw.lurensic.flush();
     assert.deepEqual(mem.events.filter((e) => e.rule === 'decoy.param').map((e) => e.source.user_agent), ['agent']);
+  } finally {
+    await server.close();
+  }
+});
+
+/** The header names exactly as the server wrote them, case included. */
+function rawHeaderNames(base, path) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(base + path, { headers: { 'user-agent': 'curl/8.9' } }, (res) => {
+      res.resume();
+      res.on('end', () => resolve({ names: res.rawHeaders.filter((_, i) => i % 2 === 0), type: res.headers['content-type'] }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('Lurensic answers keep the app\'s own header spelling and add no charset to a file', async () => {
+  const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { dump: true }, destinations: [], logger: quiet });
+  const app = express();
+  app.use((_req, res, next) => {
+    res.setHeader('x-robots-tag', 'noindex');
+    next();
+  });
+  app.use(mw);
+  app.get('/', (_req, res) => res.send('<!doctype html><html><body>shop</body></html>'));
+  const server = await listen(app);
+  try {
+    // Let the engine learn the app's own headers first.
+    for (let i = 0; i < 10; i++) await fetchRaw(server.base, '/');
+    const dump = mw.lurensic.manifest().decoys.dump_path;
+    for (const path of ['/.env', '/.npmrc', dump]) {
+      const { names, type } = await rawHeaderNames(server.base, path);
+      assert.ok(names.includes('x-robots-tag'), `${path}: ${names}`);
+      assert.ok(!names.includes('X-Robots-Tag'), `${path}: ${names}`);
+      assert.ok(!/octet-stream;\s*charset/i.test(type ?? ''), `${path}: ${type}`);
+    }
   } finally {
     await server.close();
   }

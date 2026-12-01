@@ -45,16 +45,26 @@ fn shuffle<T>(keys: &Keys, what: &str, items: &mut [T]) {
 /// headers. `ETag`, `Last-Modified` or `Accept-Ranges` would invite the `304`
 /// and `206` follow-ups a static file server answers, and a whole `200` to
 /// those would give the bait away.
-fn file_reply(keys: &Keys, body: String) -> Reply {
-    let content_type = choose(
-        keys,
-        "file/type",
-        &[
-            "application/octet-stream",
-            "text/plain",
-            "text/plain; charset=utf-8",
-        ],
-    );
+fn file_reply(keys: &Keys, path: &str, body: String) -> Reply {
+    // A SQL file gets what static servers send for one, Express's own type or
+    // nginx's default. Files without an extension get a type picked once.
+    let content_type = if path.ends_with(".sql") {
+        choose(
+            keys,
+            "file/type/sql",
+            &["application/sql", "application/octet-stream"],
+        )
+    } else {
+        choose(
+            keys,
+            "file/type",
+            &[
+                "application/octet-stream",
+                "text/plain",
+                "text/plain; charset=utf-8",
+            ],
+        )
+    };
     Reply {
         status: 200,
         headers: vec![("content-type".into(), content_type.into())],
@@ -1443,7 +1453,7 @@ pub fn bait_file(
         p if dump.is_some_and(|x| x.path == p) => dump_file(keys, &d, env, dump?),
         _ => git_text_file(keys, path, &d)?,
     };
-    Some(file_reply(keys, body))
+    Some(file_reply(keys, path, body))
 }
 
 const FIRST: &[&str] = &[
@@ -2106,6 +2116,7 @@ mod tests {
             "client",
             "data",
             "no",
+            "application",
         ];
         let accounts = [
             "255", "email", "id", "name", "password", "customer", "staff",

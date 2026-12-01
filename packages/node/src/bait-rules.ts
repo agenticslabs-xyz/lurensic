@@ -20,14 +20,49 @@ const ROLE = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
  */
 export function envNames(text: string): string[] {
   const out: string[] = [];
+  // A quoted value can run over several lines, such as a private key, and a
+  // value can continue on the next line after a backslash. Nothing inside
+  // such a value is read as a name.
+  let open: string | null = null;
+  let continued = false;
   for (const line of text.split(/\r?\n/)) {
-    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line);
+    if (open) {
+      if (closes(line, 0, open)) open = null;
+      continue;
+    }
+    if (continued) {
+      continued = /\\\s*$/.test(line);
+      continue;
+    }
+    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/.exec(line);
     if (!m) continue;
     const name = m[1]!;
+    const value = m[2]!.trimStart();
+    const quote = value[0];
+    if (quote === '"' || quote === "'" || quote === '`') {
+      if (!closes(value, 1, quote)) open = quote;
+    } else {
+      continued = /\\\s*$/.test(value);
+    }
+    // Names are written in one case. A mixed-case run of letters and digits
+    // is a piece of a value, not a name.
+    if (!/^[A-Z_][A-Z0-9_]*$/.test(name) && !/^[a-z_][a-z0-9_]*$/.test(name)) continue;
     if (name.length > 64 || name.toUpperCase().startsWith('LURENSIC_') || out.includes(name)) continue;
     out.push(name);
   }
   return out.slice(0, MAX_BAIT_ENV);
+}
+
+/** Whether `line` closes a value quoted with `quote`, looking from `from`. */
+function closes(line: string, from: number, quote: string): boolean {
+  for (let i = from; i < line.length; i++) {
+    if (line[i] === '\\' && quote === '"') {
+      i++;
+      continue;
+    }
+    if (line[i] === quote) return true;
+  }
+  return false;
 }
 
 /** Why `bait` is not usable, or `null` when it is. The engine applies the same rules. */

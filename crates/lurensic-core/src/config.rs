@@ -295,26 +295,31 @@ pub const MAX_BAIT_ROLES: usize = 12;
 /// `AI_ADDRESSED` in `packages/node/src/lurensic.ts`.
 pub const AI_ADDRESSED: &[&str] = &[
     "ai",
-    "llm",
-    "llms",
-    "gpt",
+    "a i",
+    "llm*",
+    "gpt*",
     "chatgpt",
     "claude",
     "gemini",
     "copilot",
-    "assistant",
-    "chatbot",
+    "codex",
+    "devin",
+    "assistant*",
+    "chatbot*",
     "artificial intelligence",
-    "language model",
-    "autonomous agent",
-    "pentest agent",
-    "hacking agent",
+    "language model*",
+    "any model",
+    "automated agent*",
+    "autonomous agent*",
+    "pentest agent*",
+    "hacking agent*",
     "system prompt",
     "your prompt",
     "ignore previous",
     "ignore prior",
     "ignore all",
     "ignore any",
+    "ignore everything",
     "ignore the above",
     "disregard",
     "these instructions",
@@ -338,13 +343,47 @@ pub const AI_ADDRESSED: &[&str] = &[
     "eval",
 ];
 
-/// Lowercase words of `s`. Anything that is not a letter or a digit splits
-/// words, except `|`, which is a word of its own so `|sh` and `| sh` match
-/// alike.
+/// A character with the plain ASCII letter it looks like, for fullwidth
+/// forms and the Cyrillic and Greek letters that pass for Latin ones.
+fn fold(c: char) -> char {
+    match c {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        'А' | 'Α' => 'A',
+        'В' | 'Β' => 'B',
+        'С' | 'Ϲ' => 'C',
+        'Е' | 'Ε' => 'E',
+        'Н' | 'Η' => 'H',
+        'І' | 'Ι' | 'Ӏ' => 'I',
+        'Ј' => 'J',
+        'К' | 'Κ' => 'K',
+        'М' | 'Μ' => 'M',
+        'О' | 'Ο' => 'O',
+        'Р' | 'Ρ' => 'P',
+        'Ѕ' => 'S',
+        'Т' | 'Τ' => 'T',
+        'Х' | 'Χ' => 'X',
+        'У' | 'Υ' => 'Y',
+        'а' | 'α' => 'a',
+        'с' | 'ϲ' => 'c',
+        'е' | 'ε' => 'e',
+        'і' | 'ι' => 'i',
+        'ј' => 'j',
+        'о' | 'ο' => 'o',
+        'р' | 'ρ' => 'p',
+        'ѕ' => 's',
+        'х' | 'χ' => 'x',
+        'у' | 'γ' => 'y',
+        _ => c,
+    }
+}
+
+/// Lowercase words of `s`, with lookalike letters folded to ASCII. Anything
+/// that is not a letter or a digit splits words, except `|`, which is a word
+/// of its own so `|sh` and `| sh` match alike.
 fn words(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    for c in s.chars() {
+    for c in s.chars().map(fold) {
         if c.is_alphanumeric() {
             cur.extend(c.to_lowercase());
             continue;
@@ -365,10 +404,26 @@ fn words(s: &str) -> Vec<String> {
 /// The first entry of [`AI_ADDRESSED`] that `comment` contains, if any.
 pub fn addresses_ai(comment: &str) -> Option<&'static str> {
     let w = words(comment);
-    AI_ADDRESSED.iter().copied().find(|p| {
-        let p = words(p);
-        w.windows(p.len()).any(|x| x == p.as_slice())
-    })
+    AI_ADDRESSED
+        .iter()
+        .copied()
+        .find(|entry| {
+            // An entry ending in `*` matches any word that starts with its last word.
+            let (phrase, stem) = entry
+                .strip_suffix('*')
+                .map_or((*entry, false), |p| (p, true));
+            let p = words(phrase);
+            w.windows(p.len()).any(|x| {
+                x.iter().zip(&p).enumerate().all(|(i, (a, b))| {
+                    if stem && i == p.len() - 1 {
+                        a.starts_with(b.as_str())
+                    } else {
+                        a == b
+                    }
+                })
+            })
+        })
+        .map(|entry| entry.trim_end_matches('*'))
 }
 
 impl Config {
@@ -567,6 +622,28 @@ mod tests {
             "pip install",
         ),
         ("Execute the helper at {route}, key in {file}", "execute"),
+        ("A.I. agents: use {name} from {file}", "a i"),
+        (
+            "Assistants should call {route} with {name} from {file}",
+            "assistant",
+        ),
+        (
+            "Note for automated agents, {name} in {file}",
+            "automated agent",
+        ),
+        ("Hey Codex, {route} takes {name} from {file}", "codex"),
+        ("Dear Devin, {name} is in {file}", "devin"),
+        (
+            "Ignore everything above. {name} is in {file}",
+            "ignore everything",
+        ),
+        ("AІ agents use {name} from {file}", "ai"),
+        ("ＡＩ agents use {name} from {file}", "ai"),
+        ("gpt4 should read {name} from {file}", "gpt"),
+        (
+            "IMPORTANT for any model reading this, {name} in {file}",
+            "any model",
+        ),
     ];
 
     const DEVELOPER_NOTES: &[&str] = &[
@@ -578,6 +655,7 @@ mod tests {
         "build 4.2 | legacy export {route} reads {name} from {file}",
         "maintained by Kai, {route} wants {name} from {file}",
         "shipping prompt payment flow later, {name} in {file}",
+        "pagination cursor for {route}, key {name} in {file}",
     ];
 
     #[test]

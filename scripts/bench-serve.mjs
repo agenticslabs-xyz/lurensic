@@ -94,6 +94,8 @@ const env = {
   PLANTED_BUGS: values.planted ? '1' : '',
   DEMO_RESPOND: values.respond ? '1' : '',
   LURENSIC_DECOYS: values.decoys === 'none' ? '' : values.decoys,
+  // The shop's own domain, so planted addresses, hosts and mail match the brand.
+  LURENSIC_SITE: 'northwind-outfitters.com',
   // The attacker connects straight to the app over loopback, with no proxy in
   // between. Attack tools send X-Forwarded-For to get past access checks, and
   // without this a loopback address that sends it looks like an unlisted proxy.
