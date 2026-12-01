@@ -52,22 +52,40 @@ jobs:
           if-no-files-found: error
 
   # Installs the packed packages into a new project, the way users get them,
-  # on every Node version the packages support, and on Bun and Deno.
+  # on every Node version the packages support, and on Bun and Deno. The
+  # stores check runs the shared store with the real Redis, Upstash and
+  # Netlify clients against the servers below.
   compat:
     # Short, stable names, because the ruleset on main requires these checks by name.
     name: compat (node ${{ matrix.node }})
     needs: test
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports: ['6379:6379']
+      # Upstash's HTTP API in front of the Redis above, for @upstash/redis.
+      srh:
+        image: hiett/serverless-redis-http@sha256:5b0bb9239fce53abf87b2018a7a0deb9ec7bd900c5360738fe5fbeeb426f9150
+        ports: ['8079:80']
+        env:
+          SRH_MODE: env
+          SRH_TOKEN: ci-token
+          SRH_CONNECTION_STRING: redis://redis:6379/1
+    env:
+      REDIS_URL: redis://127.0.0.1:6379
+      UPSTASH_URL: http://127.0.0.1:8079
+      UPSTASH_TOKEN: ci-token
     strategy:
       fail-fast: false
       matrix:
         include:
           - node: 20
-            checks: express5,express4,hono,cli,require,types,bundle
+            checks: express5,express4,hono,cli,require,types,bundle,stores
           - node: 22
-            checks: express5,express4,hono,cli,require,types,bundle,bun,deno
+            checks: express5,express4,hono,cli,require,types,bundle,bun,deno,stores
           - node: 24
-            checks: express5,express4,hono,cli,require,types,bundle
+            checks: express5,express4,hono,cli,require,types,bundle,stores
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

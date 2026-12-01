@@ -12,13 +12,26 @@ import { describeClientAddress, resolveClientAddress } from './address.js';
 import { BUILD_ID, PACKAGE_VERSION } from './build-info.js';
 import { processEnv, hasProcess, randomHex, type Env } from './platform.js';
 import { consoleSink, detectSink, Pipeline } from './sinks.js';
-import { parseStored, storeDriver, storeEnforcer, storeKey, withTimeout, type StoreDriver } from './store.js';
+import { fetchIndex, parseFetch, parseStored, storeDriver, storeEnforcer, storeKey, withTimeout, type FetchRecord, type StoreDriver } from './store.js';
 
 /** How long a machine's store lookup is remembered before it is checked again. */
 const STORE_RECHECK_MS = 60_000;
 /** How long a request waits for the store before Lurensic carries on without it. */
 const STORE_TIMEOUT_MS = 300;
 const STORE_CACHE_MAX = 10_000;
+/** How long a fetch record lives in the store, the engine's session lifetime. */
+const FETCH_TTL_SECONDS = 6 * 60 * 60;
+/** How many records of one file a lookup reads, newest first. */
+const FETCH_READ_LIMIT = 64;
+/** How long one instance reuses a file's records before reading them again. */
+const FETCH_CACHE_MS = 5_000;
+/**
+ * At most this many fetch records are written by one instance, per minute and
+ * per day. Each new machine that fetches a planted file is one write, and a free
+ * Workers KV plan allows 1,000 writes a day for everything Lurensic stores.
+ */
+const FETCH_WRITES_PER_MINUTE = 30;
+const FETCH_WRITES_PER_DAY = 500;
 import type {
   CanaryOptions,
   CanaryPromptOptions,
@@ -89,6 +102,7 @@ interface CoreInspection {
   profile?: boolean;
   contain?: CoreEntry[];
   events: string[];
+  fetched?: FetchRecord;
 }
 
 const machine = (e: CoreEntry): ContainedMachine => ({
@@ -237,6 +251,14 @@ export class Lurensic {
   private readonly storeChecked = new Map<string, number>();
   private storeErrors = 0;
   private lastStoreWarn = 0;
+  /** Fetch records being written, so `flush` waits for them. */
+  private readonly fetchWrites = new Set<Promise<void>>();
+  private fetchWriteMinute = 0;
+  private fetchWritesThisMinute = 0;
+  private fetchWriteDay = 0;
+  private fetchWritesToday = 0;
+  /** Each file's records as last read from the store, reused for a few seconds. */
+  private readonly fetchCache = new Map<string, { at: number; records: Promise<FetchRecord[]> }>();
 
   constructor(options: LurensicOptions = {}) {
     const logger = options.logger ?? console;
@@ -286,7 +308,14 @@ export class Lurensic {
         this.warn(`[lurensic] The store is not used. ${(err as Error)?.message ?? err}`);
       }
       if (this.store && !options.containment) {
-        this.warn('[lurensic] A store is set but containment is off, so nothing is stored. Set `containment: true` or LURENSIC_CONTAINMENT=on.');
+        this.warn(
+          '[lurensic] A store is set but containment is off, so the store only shares who fetched which planted file. Set `containment: true` or LURENSIC_CONTAINMENT=on to share contained machines too.',
+        );
+      }
+      if (this.store && !this.store.fetches) {
+        this.warn(
+          `[lurensic] The store (${this.store.kind}) cannot list its keys, so a planted key used on one instance is linked only to fetches that instance saw. Workers KV, Deno KV, Netlify Blobs and Redis can list.`,
+        );
       }
     }
     // Enforcers only start when Lurensic runs, so the kill switch also stops them.
@@ -448,12 +477,21 @@ export class Lurensic {
     const core = this.live();
     if (!store || !core) return;
     let source: string;
+    let planted: string[];
     try {
-      source = core.call<{ source: string }>('source', this.wire(req)).source;
+      const r = core.call<{ source: string; planted?: string[] }>('source', this.wire(req));
+      source = r.source;
+      planted = Array.isArray(r.planted) ? r.planted : [];
     } catch (err) {
       this.fault(err);
       return;
     }
+    // Both lookups run at once, under the same short wait.
+    await Promise.all([this.loadContainment(store, source), ...planted.map((file) => this.loadFetches(store, file))]);
+  }
+
+  /** Load this machine's containment from the store, at most once a minute per machine. */
+  private async loadContainment(store: StoreDriver, source: string): Promise<void> {
     const now = Date.now();
     const last = this.storeChecked.get(source);
     if (last !== undefined && now - last < STORE_RECHECK_MS) return;
@@ -476,11 +514,78 @@ export class Lurensic {
         }
       }
     } catch (err) {
-      this.storeErrors++;
-      if (Date.now() - this.lastStoreWarn > 60_000) {
-        this.lastStoreWarn = Date.now();
-        this.warn(`[lurensic] Reading the store failed, so this request was checked against this instance's memory only. ${(err as Error)?.message ?? err}`);
-      }
+      this.storeFailed('Reading the store failed, so this request was checked against this instance\'s memory only.', err);
+    }
+  }
+
+  /**
+   * The request carries a value planted in `file`. Load who fetched that file
+   * on any instance, so the value is linked to them as well. Each file's
+   * records are read at most once every few seconds per instance, so a
+   * sender who repeats the value cannot make every request read the store.
+   */
+  private async loadFetches(store: StoreDriver, file: string): Promise<void> {
+    if (!store.fetches || !this.deploymentId) return;
+    const index = fetchIndex(this.deploymentId, file);
+    if (!index) return;
+    const now = Date.now();
+    let cached = this.fetchCache.get(index);
+    if (!cached || now - cached.at >= FETCH_CACHE_MS) {
+      // Requests that arrive while the read is running wait for the same read.
+      const fetches = store.fetches;
+      const records = withTimeout(fetches.recent(index, FETCH_READ_LIMIT), STORE_TIMEOUT_MS).then(
+        (raw) => (Array.isArray(raw) ? raw : []).map(parseFetch).filter((r): r is FetchRecord => r !== undefined),
+        (err) => {
+          this.storeFailed('Reading who fetched a planted file failed, so this request was linked to this instance\'s own records only.', err);
+          return [] as FetchRecord[];
+        },
+      );
+      cached = { at: now, records };
+      if (this.fetchCache.size >= 16) this.fetchCache.clear();
+      this.fetchCache.set(index, cached);
+    }
+    const records = await cached.records;
+    if (!records.length) return;
+    try {
+      this.live()?.call('restore_fetches', { fetches: records, now_ms: Date.now() });
+    } catch (err) {
+      this.fault(err);
+    }
+  }
+
+  /** Write a fetch of a planted file to the store, off the request path. */
+  private shareFetch(record: FetchRecord): void {
+    const store = this.store;
+    if (!store?.fetches || !this.deploymentId) return;
+    const index = fetchIndex(this.deploymentId, record.file);
+    if (!index) return;
+    // Caps per minute and per day, so a flood of new addresses cannot flood
+    // the store or use up its write allowance.
+    const minute = Math.floor(Date.now() / 60_000);
+    if (minute !== this.fetchWriteMinute) {
+      this.fetchWriteMinute = minute;
+      this.fetchWritesThisMinute = 0;
+    }
+    const day = Math.floor(minute / 1440);
+    if (day !== this.fetchWriteDay) {
+      this.fetchWriteDay = day;
+      this.fetchWritesToday = 0;
+    }
+    if (this.fetchWritesThisMinute >= FETCH_WRITES_PER_MINUTE || this.fetchWritesToday >= FETCH_WRITES_PER_DAY) return;
+    this.fetchWritesThisMinute++;
+    this.fetchWritesToday++;
+    const write = store.fetches
+      .add(index, record.at, record.source, JSON.stringify(record), FETCH_TTL_SECONDS)
+      .catch((err) => this.storeFailed('Writing who fetched a planted file to the store failed.', err))
+      .finally(() => this.fetchWrites.delete(write));
+    this.fetchWrites.add(write);
+  }
+
+  private storeFailed(message: string, err: unknown): void {
+    this.storeErrors++;
+    if (Date.now() - this.lastStoreWarn > 60_000) {
+      this.lastStoreWarn = Date.now();
+      this.warn(`[lurensic] ${message} ${(err as Error)?.message ?? err}`);
     }
   }
 
@@ -491,6 +596,7 @@ export class Lurensic {
     try {
       const r = core.call<CoreInspection>('inspect', this.wire(req));
       if (r.events.length) this.pipeline.push(r.events);
+      if (r.fetched) this.shareFetch(r.fetched);
       const containment = (r.contain ?? []).map(machine);
       this.contain(containment);
       return {
@@ -758,7 +864,7 @@ export class Lurensic {
 
   /** Wait for queued events and enforcement to finish. */
   async flush(): Promise<void> {
-    await Promise.all([this.pipeline.flush(), this.enforcement.flush()]);
+    await Promise.all([this.pipeline.flush(), this.enforcement.flush(), ...this.fetchWrites]);
   }
 
   /** Flush and close sinks and enforcers. Call this on shutdown. */

@@ -1,7 +1,7 @@
 # Security policy
 
 Lurensic is security software, so a vulnerability in it has two kinds of impact. It can expose the
-applications Lurensic protects, and it can hide attacks from the people who rely on Lurensic to see them.
+applications Lurensic protects. It can hide attacks from the people who rely on Lurensic to see them.
 
 ## Reporting a vulnerability
 
@@ -9,7 +9,7 @@ Please **do not open a public issue**. Report it privately with GitHub's
 "Report a vulnerability" button (Security Advisories) on this repository.
 
 Include as much as you can, such as the affected version or commit, a description, reproduction steps or a
-proof of concept, and the impact you expect. We aim to acknowledge reports within 3 working days and to agree
+proof of concept and the impact you expect. We aim to acknowledge reports within 3 working days and to agree
 a disclosure timeline with you. The default is 90 days, or sooner once a fix ships.
 
 ## In scope

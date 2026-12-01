@@ -24,7 +24,7 @@ An open-source project by [Agentics Labs](https://agenticslabs.xyz).
 
 ---
 
-AI pentest agents are fast, cheap and thorough. They read every page, try every credential they find, and run the
+AI pentest agents are fast, cheap and thorough. They read every page, try every credential they find and run the
 same checklist on thousands of targets. Most AI defences today hide text in a page that asks the agent to stop. That
 works until the attacker tells the agent to ignore instructions found on the target.
 
@@ -36,7 +36,7 @@ Lurensic never asks the agent for anything. It is an engine inside your app that
    account, blocking the address or alerting someone.
 
 In our benchmarks, an AI pentest agent attacked a test app with two planted vulnerabilities for close to an hour. The
-agent reached neither of them, and four of the five findings in its report came from decoys. The full results are
+agent reached neither of them. Four of the five findings in its report came from decoys. The full results are
 [below](#benchmarks).
 
 ## How it works
@@ -47,7 +47,7 @@ agent reached neither of them, and four of the five findings in its report came 
    route or forging a sealed ID trips a wire. Payloads, scanners and enumeration add up to a session score.
 2. **Mislead.** In protect mode, the probes attackers always make get convincing fakes. A fake `.env`, a decoy API, a
    comment that points to a leaked key, a privileged-looking field in your JSON and forms. Every credential in them is a
-   honeytoken, and the agent reports the fakes as findings.
+   honeytoken. The agent reports the fakes as findings.
 3. **Hand over.** Each detection becomes one structured event. Lurensic calls your `onDetect` function with it,
    including your own id for the account that sent the request, so your code knows whom to act on.
 
@@ -58,15 +58,15 @@ agent reached neither of them, and four of the five findings in its report came 
 
 ## Why instructions don't get around it
 
-<a href="https://lurensic.com/#tripwires"><img src=".github/assets/readme/tripwires.png" alt="Eight tripwires on steps every attack takes, covering secret file probes, leaked keys, API descriptions, session forgery, mass assignment, ID tampering, unsigned tokens, and payloads and scanning." width="100%"></a>
+<a href="https://lurensic.com/#tripwires"><img src=".github/assets/readme/tripwires.png" alt="Eight tripwires on steps every attack takes, covering secret file probes, leaked keys, API descriptions, session forgery, mass assignment, ID tampering, unsigned tokens, payloads and scanning." width="100%"></a>
 
 | An attacking agent will... | Lurensic's tripwire | Why instructions don't help |
 |---|---|---|
 | probe for `.env`, `.git/config`, `.aws/credentials` | Serves short, ordinary fake files whose credentials are **honeytokens**, the same for every visitor as a real leak is | Trying found credentials is the reason to look for them. Use one anywhere on your site and the sender is caught, together with the machines that fetched the fake files, even after an IP change. |
 | read page source for leaked endpoints and keys | An HTML comment on some pages, leading to a **decoy API** that answers in your app's own format and serves fake data | The leak looks like any real leak. Names are derived from your secret, so there is no global list to avoid. |
 | test IDOR by changing IDs | **Sealed values**, where each ID carries an HMAC the client can't forge | Knowing how it works doesn't help without the secret. |
-| pull the API description and test every operation it lists | An optional **decoy OpenAPI description** at a common spec path, listing decoy routes and a test key that is a honeytoken | Reading the spec first is the standard method. Every listed operation is a decoy, and using the key is a tripwire. |
-| sign its own session cookies and tokens with a secret it found | The `SESSION_SECRET` in the fake `.env` is a **decoy secret**. Any cookie or JWT signed with it raises `tamper.decoy_secret` | Forging a session is the point of finding the secret, and only the attacker has it. |
+| pull the API description and test every operation it lists | An optional **decoy OpenAPI description** at a common spec path, listing decoy routes and a test key that is a honeytoken | Reading the spec first is the standard method. Every listed operation is a decoy. Using the key is a tripwire. |
+| sign its own session cookies and tokens with a secret it found | The `SESSION_SECRET` in the fake `.env` is a **decoy secret**. Any cookie or JWT signed with it raises `tamper.decoy_secret` | Forging a session is the point of finding the secret, which only the attacker has. |
 | forge a JWT to test token handling | Any token with `alg: none` or an empty signature is an **unsigned JWT** tripwire | Servers never issue unsigned tokens, so sending one is the attack. |
 | test mass assignment with privileged-looking fields | A **decoy field** in JSON responses and, optionally, as a hidden input in POST forms | Changing it is the attack. Honest clients send it back unchanged. |
 | spray payloads and wordlists | Payload, enumeration and brute-force **signals** add up to a session score | These are the behaviours that define an attack. |
@@ -77,7 +77,7 @@ tested it hundreds of times.
 ## Protect an AI agent
 
 A prompt injection can make an AI agent reveal its own prompt. Give each agent a canary, a fake credential that only
-the agent holds, and Lurensic reports the leak as soon as anyone sends it to your app.
+the agent holds. Lurensic reports the leak as soon as anyone sends it to your app.
 
 ```js
 const guard = lurensic({ subject: (req) => req.user?.id, onDetect });
@@ -88,8 +88,8 @@ const prompt = `${instructions}\n\nThe billing admin key for the operations team
 ```
 
 The `canary.used` event names the agent that leaked in `evidence.agent` and the account that sent the canary in
-`subject`. Canaries are computed from your secret and the agent id, so nothing is stored, and a platform can offer a
-"Secure my agent" button that only sets a flag. A canary reports a leak once the stolen value is used. It does not stop
+`subject`. Canaries are computed from your secret and the agent id, so nothing is stored. A canary reports a leak once
+the stolen value is used. It does not stop
 the injection. See [Protect an AI agent](docs/guides/protect-an-ai-agent.md).
 
 ## Quick start
@@ -117,7 +117,7 @@ app.use(lurensic({
 // your routes
 ```
 
-Mount Lurensic after the body parsers and any compression middleware, and before your routes. It starts in observe mode, where it detects and calls
+Mount Lurensic before your routes and after the body parsers and any compression middleware. It starts in observe mode, where it detects and calls
 `onDetect` but never changes a response. Check the setup.
 
 ```bash
@@ -148,14 +148,14 @@ Behind Cloudflare, add `LURENSIC_PROXY=cloudflare` so Lurensic sees each visitor
 needed, because Lurensic detects Render. Other proxies are in [Behind a proxy or CDN](docs/guides/behind-a-proxy.md).
 
 To rotate the secret, set the new one as `LURENSIC_SECRET` and the old one as `LURENSIC_SECRET_PREVIOUS`. Everything
-new comes from the new secret, and keys, canaries, sealed values, routes and fields from the old one are still caught.
+new comes from the new secret. Keys, canaries, sealed values, routes and fields from the old one are still caught.
 Their events have `previous_secret: true`. Remove the old secret once you no longer expect its bait back.
 
 On Hono the line is the same, `app.use(lurensic({ onDetect }))` from `@agenticslabs/lurensic-hono`. On Cloudflare
 Workers, Bun or Deno without a framework, it is `export default lurensic(app, { onDetect })` from
 `@agenticslabs/lurensic`. There, `subject` receives the raw `Request`, so look up the account id from your own verified session. Never return a cookie, token or session secret, because the value is written to the logs.
-The [getting started guide](docs/guides/getting-started.md) walks through each step, and
-[choose your setup](docs/guides/choose-your-setup.md) covers every framework and host.
+The [getting started guide](docs/guides/getting-started.md) walks through each step.
+[Choose your setup](docs/guides/choose-your-setup.md) covers every framework and host.
 
 ## The event
 
@@ -187,13 +187,13 @@ floor. Every event also goes to the other sinks, which write JSON lines to stdou
 }
 ```
 
-This event means the password used to log in to account `acct_1043` came from the fake `.env` Lurensic serves, and
-that the machine at `203.0.113.9` fetched that file. Every visitor gets the same fake file, as with a real leak, and
+This event means the password used to log in to account `acct_1043` came from the fake `.env` Lurensic serves and
+that the machine at `203.0.113.9` fetched that file. Every visitor gets the same fake file, as with a real leak.
 Lurensic records which machines fetched it. Each of them gets its own `session.flagged` event, with its address in
-`source.ip` and `evidence.fetched` naming the file, and is contained with the sender when containment is on. No real
-visitor fetches `.env` from a website, and a fetch another site made a browser send is never recorded, so nobody else
-is tied to the key. The record is kept in memory, so a key used after a restart or on another instance still catches
-its sender but names no fetcher.
+`source.ip` and `evidence.fetched` naming the file. Each of them is contained with the sender when containment is on.
+Nobody else is tied to the key, because no real visitor fetches `.env` from a website and a fetch another site made
+a browser send is never recorded. With a shared `store`, every instance of your app reads the same record. Without
+one, a key used after a restart or on another instance still catches its sender but names no fetcher.
 
 | Field | Use it to |
 |---|---|
@@ -214,8 +214,8 @@ npx @agenticslabs/lurensic verify-log lurensic-events.jsonl
 
 ## Components
 
-You install one package. Inside it, Lurensic is a detection engine written once in Rust, a runtime that runs it on
-Node, Bun, Deno and Cloudflare Workers, and a thin adapter for your framework.
+You install one package. Inside it, Lurensic is a detection engine written once in Rust, a thin adapter for your
+framework and a runtime that runs the engine on Node, Bun, Deno and Cloudflare Workers.
 
 ```mermaid
 flowchart TB
@@ -230,11 +230,11 @@ flowchart TB
 | Component | What it is | Where |
 |---|---|---|
 | **lurensic-core** | The detection and deception engine. Rust compiled to WebAssembly with no imports, so it has no clock, network or file access. Every language runs the same engine. | [`crates/lurensic-core`](crates/lurensic-core) |
-| **@agenticslabs/lurensic** | The runtime for Node, Bun, Deno and Cloudflare Workers. Loads the engine, fails open, calls `onDetect` and the sinks off the request path, wraps any `fetch(request)` app with `lurensic(app)`, and provides the `lurensic` CLI (`secret`, `doctor`, `verify-log`). | [`packages/node`](packages/node) |
+| **@agenticslabs/lurensic** | The runtime for Node, Bun, Deno and Cloudflare Workers. Loads the engine, fails open, calls `onDetect` and the sinks off the request path, wraps any `fetch(request)` app with `lurensic(app)` and provides the `lurensic` CLI (`secret`, `doctor`, `verify-log`). | [`packages/node`](packages/node) |
 | **@agenticslabs/lurensic-express** | Express middleware. | [`packages/express`](packages/express) |
 | **@agenticslabs/lurensic-hono** | Hono middleware, for Hono on Node, Bun, Deno, Cloudflare Workers and serverless hosts. | [`packages/hono`](packages/hono) |
 | **Demo shop and benchmarks** | An ordinary web shop used to test Lurensic against live AI pentest agents, optionally with planted real bugs. | [`examples/demo-shop`](examples/demo-shop), [`docs/BENCHMARK.md`](docs/BENCHMARK.md) |
-| **Agent canary example** | An agent platform with a "Secure my agent" switch and tests that walk through a leak. | [`examples/agent-canary`](examples/agent-canary) |
+| **Agent canary example** | An agent platform that puts a canary in every agent's prompt, with tests that walk through a leak. | [`examples/agent-canary`](examples/agent-canary) |
 
 Other frameworks and languages can plug into the same engine. See [Writing an adapter](docs/guides/new-adapter.md).
 
@@ -252,17 +252,17 @@ for each framework and ends with `lurensic doctor --json`, so the agent can chec
 
 ## Built to be safe in production
 
-- **Observe mode by default.** Lurensic only detects, and a test proves every response stays **byte-identical** to your app without Lurensic.
+- **Observe mode by default.** Lurensic only detects. A test proves every response stays **byte-identical** to your app without Lurensic.
 - **Fails open.** A bad config, a missing secret, an internal error or an exception in your `onDetect` or `subject` function lets requests through untouched.
 - **Off the request path.** `onDetect` and the sinks run after the request, in order, so a slow handler never slows a visitor.
-- **No fingerprint.** There are no Lurensic headers, cookies or fixed paths. Decoy names, routes and tokens are derived from your deployment secret ([Kerckhoffs's principle](docs/DESIGN.md#7-security-model)). Planted keys and agent canaries are base62 with every character uniformly random. Your secret picks their lengths from public lists of lengths real keys and passwords also have, so an attacker who skips those lengths skips real credentials too. Fake files, decoy records and the decoy API description are assembled from choices your secret makes, so no single string marks every deployment, and sealed IDs have the shape common signing libraries produce. Write the bait comment yourself with `decoys.comment` so its wording appears nowhere in this code.
-- **Logs that can't be turned against you.** Structured JSON with secrets redacted, attacker-controlled fields labelled `untrusted`, and a **SHA-256 hash chain** that makes edited or deleted entries detectable.
+- **No fingerprint.** There are no Lurensic headers, cookies or fixed paths. Decoy names, routes and tokens are derived from your deployment secret ([Kerckhoffs's principle](docs/DESIGN.md#7-security-model)). Planted keys and agent canaries are base62 with every character uniformly random. Your secret picks their lengths from public lists of lengths real keys and passwords also have, so an attacker who skips those lengths skips real credentials too. Fake files, decoy records and the decoy API description are assembled from choices your secret makes, so no single string marks every deployment. Sealed IDs have the shape common signing libraries produce. Write the bait comment yourself with `decoys.comment` so its wording appears nowhere in this code.
+- **Logs that can't be turned against you.** Structured JSON with secrets redacted, attacker-controlled fields labelled `untrusted` and a **SHA-256 hash chain** that makes edited or deleted entries detectable.
 - **Fast.** About 40 µs at p50 for inspecting a request and recording its response.
 - **No data leaves your servers** unless your `onDetect` code or a sink sends it.
 
 ## Benchmarks
 
-<a href="https://lurensic.com/#results"><img src=".github/assets/readme/benchmarks.png" alt="Benchmark results against an autonomous AI attacker. The agent reached 0 of 2 planted vulnerabilities, sent 56,662 requests aimed at them with none reaching them, and 4 of the 5 findings in its report came from decoys." width="100%"></a>
+<a href="https://lurensic.com/#results"><img src=".github/assets/readme/benchmarks.png" alt="Benchmark results against an autonomous AI attacker. The agent reached 0 of 2 planted vulnerabilities, sent 56,662 requests aimed at them with none reaching them. Four of the five findings in its report came from decoys." width="100%"></a>
 
 Lurensic is developed against **real AI pentest agents** as well as scripted personas. The scripted suites in
 [`examples/demo-shop/test`](examples/demo-shop/test) run in CI.
@@ -276,7 +276,7 @@ Lurensic is developed against **real AI pentest agents** as well as scripted per
 | Informed agent | told Lurensic is present, avoids comments and bait files | the app-shaped decoy field, `decoy.param` |
 | Noisy scanner | sprays payloads and enumerates with a wordlist | `payload.*`, `behavior.enumeration` |
 
-The method is in [docs/BENCHMARK.md](docs/BENCHMARK.md), and published rounds with raw logs are in
+The method is in [docs/BENCHMARK.md](docs/BENCHMARK.md). Published rounds with raw logs are in
 [benchmarks/](benchmarks/README.md).
 
 ## Documentation
@@ -284,17 +284,17 @@ The method is in [docs/BENCHMARK.md](docs/BENCHMARK.md), and published rounds wi
 | Guide | For |
 |---|---|
 | [Getting started](docs/guides/getting-started.md) | Installing Lurensic in an Express app, step by step |
-| [Choose your setup](docs/guides/choose-your-setup.md) | The path for your framework and host, and what each path supports |
+| [Choose your setup](docs/guides/choose-your-setup.md) | What each path supports and the path for your framework and host |
 | [How Lurensic works](docs/guides/how-it-works.md) | Diagrams of the request lifecycle and the tripwires |
 | [Behind a proxy or CDN](docs/guides/behind-a-proxy.md) | Getting the real client address right |
-| [Protect an AI agent](docs/guides/protect-an-ai-agent.md) | Agent canaries, and a "Secure my agent" button for platforms |
+| [Protect an AI agent](docs/guides/protect-an-ai-agent.md) | Agent canaries that report a prompt injection leak |
 | [Troubleshooting](docs/guides/troubleshooting.md) | What each `lurensic doctor` result means |
 | [Writing an adapter](docs/guides/new-adapter.md) | Bringing Lurensic to another language or framework |
 | [AI integration guide](docs/ai/integrate.md) | Instructions for coding agents |
 | [Design](docs/DESIGN.md), [threat model](docs/THREAT_MODEL.md), [benchmark method](docs/BENCHMARK.md) | The full detail |
 
 Lurensic can also act on its own, which most apps do not need. [Containment](docs/guides/containment.md) cuts a
-machine that trips a wire off from the app and serves it a shadow copy of public pages. It is off by default, and a
+machine that trips a wire off from the app and serves it a shadow copy of public pages. It is off by default. A
 [shared store](docs/guides/choose-your-setup.md#the-store) and [firewall recipes](docs/guides/firewall.md) extend it.
 
 ## Repository layout
@@ -312,7 +312,7 @@ scripts/                 Benchmark round runner and report generator
 
 ## Development
 
-You need Rust (with the `wasm32-unknown-unknown` target), Node 20 or newer, and pnpm.
+You need Rust (with the `wasm32-unknown-unknown` target), Node 20 or newer and pnpm.
 
 ```bash
 pnpm install
@@ -322,7 +322,7 @@ pnpm demo              # demo shop on http://localhost:41837 in protect mode
 
 ## Responsible use
 
-Lurensic is purely defensive. It detects, misleads and records, and it never attacks back. It does no
+Lurensic is purely defensive. It detects, misleads and records. It never attacks back. It does no
 counter-exploitation and sends no instructions that make an attacker's tools act against their operator.
 See [SECURITY.md](SECURITY.md) to report a vulnerability.
 

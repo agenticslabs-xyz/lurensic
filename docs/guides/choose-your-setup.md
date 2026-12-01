@@ -14,9 +14,9 @@ or run.
    one. Your code decides the response.
 
 Lurensic can also contain attackers itself, cutting the machine off from your real app. That is optional and off by
-default, and the store sections below only matter if you turn it on.
+default. The store sections below only matter if you turn it on.
 
-Start in observe mode, which never changes a response, and switch to protect mode when the events look right.
+Start in observe mode, which never changes a response. Switch to protect mode when the events look right.
 
 ## Pick your path
 
@@ -35,12 +35,12 @@ Start in observe mode, which never changes a response, and switch to protect mod
 | Variable | What it does |
 |---|---|
 | `LURENSIC_SECRET` | Required in production. A random value you generate once with `npx @agenticslabs/lurensic secret`. Every decoy is derived from it, so all copies of your app must share it. It is not an account or an API key. |
-| `LURENSIC_SECRET_PREVIOUS` | The secret you used before your last rotation. Optional. Lurensic only uses it to recognise what that secret planted, such as honeytokens, canaries, sealed values, decoy routes and decoy fields, and never makes anything new with it. Remove it once you no longer expect the old bait back, for example after a month |
+| `LURENSIC_SECRET_PREVIOUS` | The secret you used before your last rotation. Optional. Lurensic only uses it to recognise what that secret planted, such as honeytokens, canaries, sealed values, decoy routes and decoy fields. It never makes anything new with it. Remove it once you no longer expect the old bait back, for example after a month |
 | `LURENSIC_MODE` | `observe` (the default) or `protect` |
 | `LURENSIC_SITE` | Your site's public host name, such as `shop.example.com`, which decoys name. Optional. Lurensic otherwise keeps the first real host name it sees. Set it when several copies of the app run |
 | `LURENSIC_PROXY` | What sits in front of the app, as a preset. `cloudflare` when Cloudflare connects to the app directly, `render` on Render (used by itself there), or `none`. Other setups use the `clientAddress` option, see [Behind a proxy or CDN](behind-a-proxy.md) |
 | `LURENSIC_DECOYS` | The optional decoys, as a list of `json`, `forms` and `spec`, or `all`. Off by default. Run the doctor before turning them on |
-| `LURENSIC_COMMENT` | Your own wording for the bait comment in protect mode, such as `TODO remove before launch, {route} still takes {name} from {file}`. The comment holds no key and points to the fake `.env`, which does. `{file}` becomes `.env` and `{name}` the key's name in it, and one of them is required. `{route}` and `{param}` are optional. Leave out `<`, `>` and `--`, at most 300 characters. Optional. Without it Lurensic picks a built-in wording, and those are public |
+| `LURENSIC_COMMENT` | Your own wording for the bait comment in protect mode, such as `TODO remove before launch, {route} still takes {name} from {file}`. The comment holds no key and points to the fake `.env`, which does. `{file}` becomes `.env` and `{name}` the key's name in it. One of them is required. `{route}` and `{param}` are optional. Leave out `<`, `>` and `--`, at most 300 characters. Optional. Without it Lurensic picks a built-in wording. The built-in wordings are public |
 | `LURENSIC_CONTAINMENT` | `on` (the shadow), `block` (a `403`), or unset for off |
 | `LURENSIC_DISABLED` | `1` switches Lurensic off completely |
 
@@ -79,24 +79,24 @@ The full walkthrough is in [Getting started](getting-started.md).
 ## Render
 
 Use a Render **Web Service** running Node, with Express or Hono as above. A Render static site cannot run Lurensic,
-because no server code runs there. Use `npm ci` as the build command. Render keeps a build cache, and `npm install`
+because no server code runs there. Use `npm ci` as the build command. Render keeps a build cache. `npm install`
 over it can keep an older Lurensic. The [startup line](troubleshooting.md#the-startup-line) in the logs shows which
 build is running.
 
-**The visitor's address.** Nothing is needed. Render sets `RENDER=true` on every service, and Lurensic then uses its
+**The visitor's address.** Nothing is needed. Render sets `RENDER=true` on every service. Lurensic then uses its
 Render setting by itself, with or without your own Cloudflare in front.
 
 Render's own edge is Cloudflare. Every request then passes Render's load balancer on a private `10.x` address and
 reaches your app over loopback, so without the Render setting every visitor would look like `::1` and one attacker could
 get everyone contained. With it, Lurensic takes the address Cloudflare saw. A visitor who sends their own
-`X-Forwarded-For` or `CF-Connecting-IP` cannot change it, and that holds for requests to the `onrender.com` address too,
+`X-Forwarded-For` or `CF-Connecting-IP` cannot change it. That holds for requests to the `onrender.com` address too,
 because Render's Cloudflare edge handles those as well. Express and Hono both get it.
 
 To turn the automatic setting off, set `LURENSIC_PROXY=none` or pass your own `clientAddress`. Check it after deploying
 with `npx @agenticslabs/lurensic doctor --url https://your-service.example --events <your event log>`, which should report
 your own public address.
 
-**Containment memory.** Render's free tier sleeps after 15 minutes without traffic, and waking up starts with empty
+**Containment memory.** Render's free tier sleeps after 15 minutes without traffic. Waking up starts with empty
 memory. A deploy does the same. To keep containment through that, add a [store](#the-store). Render's free Key Value
 instance keeps data in memory only and can restart at any time, so it is fine for trying things out. For data that
 lasts, use a paid Key Value instance or Upstash's free tier.
@@ -115,7 +115,7 @@ const app = new Hono();
 app.use(lurensic());            // before your routes
 
 app.get('/api/orders', (c) => {
-  const k = c.get('lurensic');  // seal and verify helpers, and what Lurensic knows about this visitor
+  const k = c.get('lurensic');  // seal and verify helpers plus what Lurensic knows about this visitor
   return c.json({ orders: [k?.seal(1043) ?? '1043'] });
 });
 ```
@@ -135,7 +135,7 @@ Deno.serve(app.fetch);
 ```
 
 **The visitor's address** comes from the runtime itself. On Node it is the connection's address from
-`@hono/node-server`, on Bun it is `server.requestIP()`, and on Deno it is the connection's `remoteAddr`. Behind a proxy,
+`@hono/node-server`. On Bun it is `server.requestIP()`. On Deno it is the connection's `remoteAddr`. Behind a proxy,
 set `clientAddress` as for Express.
 
 **Containment memory** works as for Express.
@@ -200,8 +200,8 @@ Workers, which Wrangler picks by itself. It adds about 150 KB compressed to the 
 **The visitor's address** is `CF-Connecting-IP`. Cloudflare sets it and replaces any value a client sends, so it is
 safe to use. No setting is needed.
 
-**Containment memory.** Cloudflare runs many copies of a Worker, and each copy has its own memory. Requests from one
-attacker often reach the same copy, and Lurensic contains it again on any copy where it touches a decoy, but a contained
+**Containment memory.** Cloudflare runs many copies of a Worker. Each copy has its own memory. Requests from one
+attacker often reach the same copy. Lurensic contains it again on any copy where it touches a decoy, but a contained
 attacker can still reach a fresh copy that does not know it. A KV store closes that gap.
 
 ```bash
@@ -226,7 +226,7 @@ the same for everyone.
 
 ## AWS Lambda, Vercel and Netlify functions
 
-Use Hono with Lurensic as above, and the host's own Hono adapter. These hosts run many short-lived copies of a function, so
+Use Hono with Lurensic as above, with the host's own Hono adapter. These hosts run many short-lived copies of a function, so
 a [store](#the-store) is strongly recommended. We have not yet tested Lurensic on these hosts, so check your setup with
 the doctor before relying on it.
 
@@ -283,31 +283,37 @@ app.use(lurensic({ store: Redis.fromEnv() }));
 ```
 
 **What it stores.** One entry per contained machine. The key is a keyed hash of the machine's address, so the store's
-keys reveal nothing. The value holds the address to block, the rule that caught it, and when the containment started
-and ends. Each value records its own expiry, so stores without expiry work too. Keep the store private to your app,
-because the values hold attackers' addresses.
+keys reveal nothing. The value holds the address to block, the rule that caught it and when the containment started
+and ends. The store also holds who fetched each planted file, so a key used on one copy names the machine that fetched
+it on another. Each of those records holds the machine's address and when it fetched the file, for six hours. Keep the
+store private to your app, because the values hold attackers' addresses.
 
 **How it behaves.**
 
 - **Memory first.** A machine a copy already knows costs nothing extra.
-- **One read per new visitor.** Each copy reads the store the first time it sees a machine, then at most once a minute
-  for that machine. A read waits at most 300 ms.
+- **One read per new visitor.** Each copy reads the store the first time it sees a machine. After that it reads it at
+  most once a minute for that machine. A read waits at most 300 ms.
+- **A minute to spread.** A machine contained by one copy can reach the app through another copy for up to a minute.
 - **One write per containment.** The write happens after the response, off the request path.
+- **Fetches of planted files.** A copy writes a fetch of `.env`, `.git/config` or `.aws/credentials` after the
+  response, at most 30 a minute and 500 a day. It reads them back only for a request that carries a planted value. Workers KV, Deno
+  KV, Netlify Blobs and Redis support this. A store with only `get`, `put` and `delete` shares containment only.
 - **Fail-open.** If the store is slow or down, Lurensic carries on with memory alone and never blocks the request.
   Failures are counted in `lurensic.stats().storeErrors`.
 - **No repeated alerts.** A copy that loads a containment from the store does not report it again.
 - **Release.** `lurensic.release(address)` removes the machine from the store too. Copies that already loaded it keep it
   until it expires.
-- **Some stores lag.** Workers KV can take up to about a minute to reach every region. The copy that caught the
-  attacker contains it at once, and the others catch up.
+- **Some stores lag.** On Workers KV a write can take up to 60 seconds or more to reach every region. Upstash global
+  databases copy writes to their read regions later too. The copy that caught the attacker contains it at once. The
+  other copies catch up.
 
 **Cost.** For most apps a store costs nothing. Free allowances at the time of writing (November 2026), so check the
 providers' pages for current figures.
 
 | Store | Free allowance | Enough? |
 |---|---|---|
-| Cloudflare Workers KV | 100,000 reads and 1,000 writes a day | Yes. Reads match the Workers free plan's 100,000 requests a day, and writes only happen per containment |
-| Upstash Redis | 500,000 commands a month, about 16,000 a day | For small and medium sites. A busy site can outgrow it, at $0.20 per 100,000 commands after that |
+| Cloudflare Workers KV | 100,000 reads and 1,000 writes a day | For most sites. Reads match the Workers free plan's 100,000 requests a day. Lurensic writes once per containment and once per new machine that fetches a fake secret file. A site that many scanners probe can use up the writes. Writes then fail until the next day. Lurensic counts them in `storeErrors`. Containment keeps working in each copy's memory |
+| Upstash Redis | 500,000 commands a month, about 16,000 a day | For small and medium sites. A recorded fetch costs three commands. A busy site can outgrow it, at $0.20 per 100,000 commands after that |
 | Netlify Blobs, Deno KV | Included with the platform, within its limits | Yes |
 | Render Key Value | One free instance, in memory only | For testing. It loses its data when it restarts |
 
@@ -316,7 +322,7 @@ A site with many first-time visitors costs about one read per visitor per copy. 
 ## Not supported
 
 - **Next.js.** Next.js middleware cannot see or change responses. Lurensic's strongest tripwires, the decoy JSON field and
-  the hidden form field, work by changing responses, and the shadow needs copies of them. Lurensic on Next.js would lose
+  the hidden form field, work by changing responses. The shadow needs copies of them. Lurensic on Next.js would lose
   exactly the parts that catch careful agents, so it is not offered.
 - **Static sites.** A static site has no server, so there is no application for an attacker to probe beyond the files
   themselves. Protecting those is a CDN's job.

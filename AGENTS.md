@@ -28,7 +28,7 @@ JS tests run against built packages, so `pnpm test` rebuilds the WebAssembly eng
 
 ## Focus
 
-Lurensic is an engine. It detects attacks, misleads the attacker with decoys, and hands each detection to the
+Lurensic is an engine. It detects attacks, misleads the attacker with decoys and hands each detection to the
 developer's code through `onDetect(event)`. Judge new work by whether it makes detection, deception or the event
 better. Containment, the store and the enforcers are optional extras that stay off by default and out of the main docs.
 
@@ -41,12 +41,12 @@ better. Containment, the store and the enforcers are optional extras that stay o
 5. **One implementation.** Decisions live in `lurensic-core`. Adapters and runtimes only move data.
 6. **One package to install.** Users install one package per framework. Do not add components they must install or run separately.
 7. **Tripwires must not be easy to turn against visitors.** New tripwires must be actions honest visitors cannot
-   take, and cross-site requests must never contain.
+   take and cross-site requests must never contain.
 8. **Logs are safe against hostile input.** New fields with attacker text are sanitised and listed in `untrusted`.
 9. **Every fix comes with a regression test**, ideally reproduced from benchmark traffic.
 10. **Plain writing.** Docs, comments and messages use plain, direct sentences without figures of speech.
 
 ## Benchmarks
 
-`pnpm bench -- --port <new port> --label artex-<name>` starts a round, and `pnpm bench:report bench-runs/<round>` turns
+`pnpm bench -- --port <new port> --label artex-<name>` starts a round. `pnpm bench:report bench-runs/<round>` turns
 it into a report. Round folders are git-ignored. Read [docs/BENCHMARK.md](docs/BENCHMARK.md) before running one.

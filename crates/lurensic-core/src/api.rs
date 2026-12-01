@@ -8,7 +8,7 @@
 //! language adapter needs very little code.
 
 use crate::config::Config;
-use crate::engine::{Engine, Request, StoredEntry};
+use crate::engine::{Engine, FetchRecord, Request, StoredEntry};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -64,6 +64,14 @@ struct VerifyArgs {
 
 #[derive(Deserialize)]
 struct ContainedArgs {
+    #[serde(default)]
+    now_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct RestoreFetchesArgs {
+    #[serde(default)]
+    fetches: Vec<FetchRecord>,
     #[serde(default)]
     now_ms: u64,
 }
@@ -174,7 +182,11 @@ impl Runtime {
                 let mut r: Request = parse(env.args)?;
                 engine.resolve_client_ip(&mut r);
                 let (source, target) = engine.machine_of(&r);
-                json!({"source": source, "target": target})
+                json!({"source": source, "target": target, "planted": engine.planted_files(&r)})
+            }
+            "restore_fetches" => {
+                let a: RestoreFetchesArgs = parse(env.args)?;
+                json!({"restored": engine.restore_fetches(&a.fetches, a.now_ms)})
             }
             "restore" => {
                 let a: RestoreArgs = parse(env.args)?;

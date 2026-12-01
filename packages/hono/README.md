@@ -2,7 +2,7 @@
 
 Hono middleware for [Lurensic](https://lurensic.com), a deception-based defence against AI-driven
 attacks. It detects attacking agents with tripwires that instructions to the agent can't get around, misleads them
-with decoys, and hands each detection to your code. It runs wherever Hono runs, on Node, Bun, Deno, Cloudflare
+with decoys and hands each detection to your code. It runs wherever Hono runs, on Node, Bun, Deno, Cloudflare
 Workers and serverless hosts.
 
 ```bash
@@ -34,8 +34,8 @@ For TypeScript, add `LurensicVariables` to the app's type, `new Hono<{ Variables
 - **Observe mode by default.** Responses stay identical until `LURENSIC_MODE=protect`.
 - **Fails open.** Misconfiguration or internal errors let requests through untouched. `LURENSIC_DISABLED=1` switches
   Lurensic off.
-- **Off the request path.** `onDetect` runs after the response for each detection at `low` severity and above, and
-  on Cloudflare Workers it finishes through `waitUntil`.
+- **Off the request path.** `onDetect` runs after the response for each detection at `low` severity and above. On
+  Cloudflare Workers it finishes through `waitUntil`.
 - **The visitor's address** comes from the runtime on Node (`@hono/node-server`), Bun, Deno, Cloudflare Workers and
   AWS Lambda. On Vercel and Netlify, pass `clientIp`.
 - **Cloudflare Workers.** Settings come from the Worker's bindings.

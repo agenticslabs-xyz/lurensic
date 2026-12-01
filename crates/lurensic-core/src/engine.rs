@@ -221,6 +221,22 @@ pub struct Inspection {
     /// firewall. Empty in observe mode, where containment is a dry run.
     pub contain: Vec<Entry>,
     pub events: Vec<String>,
+    /// This request fetched a planted file first hand, and the record is new
+    /// or due a refresh. A host with a shared store writes it there, so other
+    /// instances can link the file's values to this machine. Absent otherwise,
+    /// so scanners that fetch the same file again cause no writes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetched: Option<FetchRecord>,
+}
+
+/// A first-hand fetch of a planted file, as hosts keep it in a shared store.
+/// `ip` is the machine's address, which containment needs to cut it off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchRecord {
+    pub file: String,
+    pub source: String,
+    pub ip: String,
+    pub at: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -387,6 +403,9 @@ struct Fetch {
     user_agent: String,
     file: Planted,
     at: u64,
+    /// When this instance last handed the record to the host for a shared
+    /// store. Restored records count as written.
+    written: u64,
 }
 
 pub struct Engine {
@@ -779,6 +798,140 @@ impl Engine {
         )
     }
 
+    /// Every honeytoken and agent canary in the request, with where it was
+    /// found. A token is reported once per request, at the first place it
+    /// appears. The flag marks tokens the previous secret minted.
+    fn tokens_in(
+        &self,
+        req: &Request,
+        params: &[Param],
+    ) -> Vec<(tokens::Found, &'static str, bool)> {
+        let mut found: Vec<(tokens::Found, &'static str, bool)> = Vec::new();
+        let old = self.previous.as_ref().map(|p| &p.keys);
+        let mut scan = |text: &str, location: &'static str| {
+            for (keys, previous) in
+                std::iter::once((&self.keys, false)).chain(old.map(|k| (k, true)))
+            {
+                let mut here = Vec::new();
+                tokens::scan(keys, text, &mut here);
+                for f in here {
+                    if !found.iter().any(|(g, _, _)| *g == f) {
+                        found.push((f, location, previous));
+                    }
+                }
+            }
+        };
+        for p in params {
+            scan(&p.value, p.loc.as_str());
+        }
+        for h in ["authorization", "proxy-authorization"] {
+            if let Some(v) = req.header(h) {
+                scan(v, "header");
+            }
+        }
+        found
+    }
+
+    /// A cookie or token signed with the session secret planted in the fake
+    /// `.env`, by the current secret or the previous one (the flag).
+    fn forged_in(&self, req: &Request, params: &[Param]) -> Option<(crate::forged::Forged, bool)> {
+        let may_carry = req.header("cookie").is_some()
+            || req.headers.iter().any(|(_, v)| v.contains("eyJ"))
+            || params.iter().any(|p| p.value.starts_with("eyJ"));
+        if !may_carry {
+            return None;
+        }
+        let signed_values: Vec<_> = params
+            .iter()
+            .filter(|p| matches!(p.loc, Loc::Query | Loc::Body) && p.value.starts_with("eyJ"))
+            .map(|p| (p.loc.as_str(), p.value.as_str()))
+            .collect();
+        let old = self.previous.as_ref().map(|p| (&p.keys, true));
+        std::iter::once((&self.keys, false))
+            .chain(old)
+            .find_map(|(keys, previous)| {
+                let secret = respond::decoy_session_secret(keys);
+                crate::forged::scan(
+                    secret.as_bytes(),
+                    &req.headers,
+                    signed_values.iter().copied(),
+                )
+                .map(|f| (f, previous))
+            })
+    }
+
+    /// The planted files whose values this request carries, found the same
+    /// way `inspect` finds them. A host with a shared store loads who fetched
+    /// these files from it before `inspect`, so a fetch another instance saw
+    /// is linked too. Empty for nearly every request.
+    pub fn planted_files(&self, req: &Request) -> Vec<&'static str> {
+        if self.ignored(&normalize::norm_path(&req.path)) {
+            return Vec::new();
+        }
+        let params = normalize::extract(req);
+        let mut files: Vec<&'static str> = Vec::new();
+        let tokens = self.tokens_in(req, &params);
+        let planted = tokens
+            .iter()
+            .filter(|(f, _, _)| f.agent.is_none())
+            .filter_map(|(f, _, _)| Planted::holding(f.kind))
+            .chain(self.forged_in(req, &params).map(|_| Planted::Env));
+        for file in planted {
+            if !files.contains(&file.path()) {
+                files.push(file.path());
+            }
+        }
+        files
+    }
+
+    /// Load fetches of planted files that other instances recorded, so a
+    /// value used here is linked to them. Each record is checked, because a
+    /// store is outside the engine. Returns how many were kept.
+    pub fn restore_fetches(&mut self, records: &[FetchRecord], now: u64) -> usize {
+        let window = self.cfg.session_ttl_secs * 1000;
+        let mut kept = 0;
+        for r in records {
+            let Some(file) = Planted::at(&r.file) else {
+                continue;
+            };
+            let fresh = r.at <= now + 60_000 && now.saturating_sub(r.at) <= window;
+            // The source must be the one this deployment's secret gives the
+            // address, which also leaves out records another deployment
+            // sharing the store wrote.
+            if !fresh || net::parse_ip(&r.ip).is_none() || self.source_id(&r.ip) != r.source {
+                continue;
+            }
+            if self
+                .fetches
+                .iter()
+                .any(|f| f.source == r.source && f.file == file && f.at >= r.at)
+            {
+                continue;
+            }
+            self.fetches
+                .retain(|f| !(f.source == r.source && f.file == file));
+            if self.fetches.len() >= MAX_FETCHES {
+                self.fetches.remove(0);
+            }
+            // Newest last, as `fetchers` expects.
+            let at = r.at.min(now);
+            let pos = self.fetches.partition_point(|f| f.at <= at);
+            self.fetches.insert(
+                pos,
+                Fetch {
+                    source: r.source.clone(),
+                    ip: r.ip.clone(),
+                    user_agent: String::new(),
+                    file,
+                    at,
+                    written: at,
+                },
+            );
+            kept += 1;
+        }
+        kept
+    }
+
     fn ctx(&self, req: &Request) -> EventCtx {
         let ip = self.log_ip(&req.ip);
         let subject = req.subject.trim();
@@ -882,6 +1035,7 @@ impl Engine {
                 profile: false,
                 contain: Vec::new(),
                 events: Vec::new(),
+                fetched: None,
             };
         }
 
@@ -963,34 +1117,7 @@ impl Engine {
             }
         }
 
-        // Every token found, with where it was found. A token is reported once
-        // per request, at the first place it appears.
-        // The flag marks tokens the previous secret minted.
-        let mut found: Vec<(tokens::Found, &'static str, bool)> = Vec::new();
-        {
-            let old = self.previous.as_ref().map(|p| &p.keys);
-            let mut scan = |text: &str, location: &'static str| {
-                for (keys, previous) in
-                    std::iter::once((&self.keys, false)).chain(old.map(|k| (k, true)))
-                {
-                    let mut here = Vec::new();
-                    tokens::scan(keys, text, &mut here);
-                    for f in here {
-                        if !found.iter().any(|(g, _, _)| *g == f) {
-                            found.push((f, location, previous));
-                        }
-                    }
-                }
-            };
-            for p in &params {
-                scan(&p.value, p.loc.as_str());
-            }
-            for h in ["authorization", "proxy-authorization"] {
-                if let Some(v) = req.header(h) {
-                    scan(v, "header");
-                }
-            }
-        }
+        let found = self.tokens_in(req, &params);
         // The machines tied to this request by a planted value it carries,
         // each with the rule that ties it.
         let mut linked: Vec<(Fetch, &'static RuleDef)> = Vec::new();
@@ -1061,25 +1188,8 @@ impl Engine {
         }
 
         // A cookie or token signed with the fake .env's SESSION_SECRET.
-        let signed_values = params
-            .iter()
-            .filter(|p| matches!(p.loc, Loc::Query | Loc::Body) && p.value.starts_with("eyJ"))
-            .map(|p| (p.loc.as_str(), p.value.as_str()));
-        let may_carry = req.header("cookie").is_some()
-            || req.headers.iter().any(|(_, v)| v.contains("eyJ"))
-            || params.iter().any(|p| p.value.starts_with("eyJ"));
-        if may_carry {
-            let signed_values: Vec<_> = signed_values.collect();
-            let old = self.previous.as_ref().map(|p| (&p.keys, true));
-            for (keys, previous) in std::iter::once((&self.keys, false)).chain(old) {
-                let secret = respond::decoy_session_secret(keys);
-                let Some(f) = crate::forged::scan(
-                    secret.as_bytes(),
-                    &req.headers,
-                    signed_values.iter().copied(),
-                ) else {
-                    continue;
-                };
+        {
+            if let Some((f, previous)) = self.forged_in(req, &params) {
                 let mut evidence = ev(&[
                     ("format", f.format.into()),
                     ("location", f.location.into()),
@@ -1095,7 +1205,6 @@ impl Engine {
                 evidence.insert("fetched_by".into(), self.fetched_by(&fetches));
                 link(fetches, &rules::TAMPER_DECOY_SECRET);
                 hits.add(&rules::TAMPER_DECOY_SECRET, evidence);
-                break;
             }
         }
 
@@ -1223,6 +1332,7 @@ impl Engine {
             profile: false,
             contain,
             events,
+            fetched: None,
         };
         if self.cfg.mode == Mode::Protect {
             if let Some(file) = self.protect(
@@ -1233,16 +1343,43 @@ impl Engine {
                 authorised,
                 &mut inspection,
             ) {
-                self.note_fetch(&source, req, file, now);
+                inspection.fetched = self.note_fetch(&source, req, file, now);
             }
         }
         inspection
     }
 
     /// Remember that a machine fetched a planted file, for linking when a
-    /// value planted in it comes back.
-    fn note_fetch(&mut self, source: &str, req: &Request, file: Planted, now: u64) {
+    /// value planted in it comes back. Returns the record for a shared store
+    /// when it is new, or when the stored one is past a quarter of its life,
+    /// so a scanner that fetches the file all day writes about four times in
+    /// a session's lifetime.
+    fn note_fetch(
+        &mut self,
+        source: &str,
+        req: &Request,
+        file: Planted,
+        now: u64,
+    ) -> Option<FetchRecord> {
         let ip = req.ip.as_str();
+        let refresh = self.cfg.session_ttl_secs * 1000 / 4;
+        let write = !self.fetches.iter().any(|f| {
+            f.source == source && f.file == file && now.saturating_sub(f.written) < refresh
+        });
+        let written = if write {
+            now
+        } else {
+            self.fetches
+                .iter()
+                .find(|f| f.source == source && f.file == file)
+                .map_or(now, |f| f.written)
+        };
+        let record = write.then(|| FetchRecord {
+            file: file.path().into(),
+            source: source.into(),
+            ip: ip.into(),
+            at: now,
+        });
         self.fetches
             .retain(|f| !(f.source == source && f.file == file));
         if self.fetches.len() >= MAX_FETCHES {
@@ -1254,7 +1391,9 @@ impl Engine {
             user_agent: sanitize(req.user_agent(), 256),
             file,
             at: now,
+            written,
         });
+        record
     }
 
     /// The answer for a contained machine. With `block`, a plain 403. With

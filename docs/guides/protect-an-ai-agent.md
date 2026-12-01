@@ -10,12 +10,12 @@ Canaries are available from version 0.2.0 of every Lurensic package.
 ## What a canary catches
 
 A canary catches a successful prompt injection on any channel, as soon as someone uses what they stole. That includes
-an injection typed into your own chat, one hidden in a web page, document or email the agent read, and one sent through
+an injection typed into your own chat, one hidden in a web page, document or email the agent read and one sent through
 Telegram, Discord or any other channel. It fires when the stolen value reaches an app that Lurensic protects.
 
 A canary does not stop the injection itself. Lurensic does not read or judge the messages your agent receives. An
-attacker who reads the leaked prompt and never uses the canary trips nothing, and a canary used against a service that
-Lurensic does not protect is not seen. Use canaries together with your other defences, and present them that way.
+attacker who reads the leaked prompt and never uses the canary trips nothing. A canary used against a service that
+Lurensic does not protect is not seen. Use canaries together with your other defences and present them that way.
 
 ## Add a canary to an agent
 
@@ -38,24 +38,24 @@ function systemPrompt(agent) {
 }
 ```
 
-`canary(agentId)` returns the canary. Write the sentence around it yourself, in the voice of the rest of your prompt,
-and present it as a key for a system the agent has no tool for. A real prompt has no reason to hold a key the agent is
+`canary(agentId)` returns the canary. Write the sentence around it yourself in the voice of the rest of your prompt.
+Present it as a key for a system the agent has no tool for. A real prompt has no reason to hold a key the agent is
 told never to use, so a key that belongs to someone else's job reads as genuine.
 
 `canaryPrompt(agentId)` writes a sentence for you. Its wording and default label are chosen from your secret, so
-deployments differ, but every sentence it can write is in Lurensic's public code. Use it to get started, and switch to
+deployments differ, but every sentence it can write is in Lurensic's public code. Use it to get started. Switch to
 your own sentence for the strongest protection.
 
 The agent id is your own id for the agent, such as an agent id or the id of the user who owns it, from 1 to 48 bytes.
 The same secret and id always give the same canary, so there is nothing to store and every copy of your app agrees.
 Compute it each time you build the prompt. The event gives the id back in `evidence.agent`.
 
-Both methods return an empty string when Lurensic is disabled or the id is invalid, and log a warning for an invalid
+Both methods return an empty string when Lurensic is disabled or the id is invalid. They log a warning for an invalid
 id. They never throw, so adding the result to a prompt is always safe.
 
 ### Make it look worth stealing
 
-An attacker uses a stolen credential where it seems to belong. Name it after your own API, and give it the prefix your
+An attacker uses a stolen credential where it seems to belong. Name it after your own API and give it the prefix your
 real keys use. The prefix must end with a character that is not a letter or digit, such as `_` or `-`.
 
 ## Even when attackers read Lurensic's code
@@ -63,12 +63,12 @@ real keys use. The prefix must end with a character that is not a letter or digi
 Lurensic is open source, so an attacker can study it and tell their AI agent what to avoid. Nothing about a canary
 depends on that code staying private.
 
-- **The characters.** A canary is base62, the alphabet of most API keys, and every character is uniformly random,
+- **The characters.** A canary is base62, the alphabet of most API keys. Every character is uniformly random,
   the first included. No character or pattern sets it apart from a real key.
-- **The length.** Each deployment's secret picks its canary length from 84 to 99 characters. That range is public,
-  and it is set by the longest agent id a canary carries. Real keys of these lengths exist, so skipping them costs an
+- **The length.** Each deployment's secret picks its canary length from 84 to 99 characters. That range is public.
+  It is set by the longest agent id a canary carries. Real keys of these lengths exist, so skipping them costs an
   attacker real keys too, but the length is the weakest of these defences.
-- **The value.** Only your secret can make or check a canary, and a canary from another deployment is never
+- **The value.** Only your secret can make or check a canary. A canary from another deployment is never
   recognised.
 - **The wording.** Your own sentence appears nowhere in Lurensic. `canaryPrompt` varies its sentence by secret, but
   its sentences are public, which is why your own wording is stronger.
@@ -86,35 +86,12 @@ Put it only where the agent reads it and your users do not.
 
 Never put it in text a user can view or edit, such as a prompt editor in your settings page. Saving that page would
 send the canary back through your app and raise an event against your own user. For the same reason, keep it out of
-anything your client sends back to the server, such as a conversation history the browser holds, and out of your logs.
+your logs and out of anything your client sends back to the server, such as a conversation history the browser holds.
 
 If the agent calls your own API through its tools, keep its real credentials separate. Your sentence should tell the
-agent never to use the canary, and an event whose address is your own server means the agent used it by mistake.
+agent never to use the canary. An event whose address is your own server means the agent used it by mistake.
 
-## Add a "Secure my agent" button
-
-On a platform where each user has an agent, the button only stores a switch. The canary is computed when the prompt is
-built.
-
-```js
-// 1. The button. Store one flag per agent.
-app.post('/api/agent/secure', requireUser, async (req, res) => {
-  await db.agents.update(req.user.agentId, { canary: req.body.on !== false });
-  res.json({ secured: req.body.on !== false });
-});
-
-// 2. Where the server builds the prompt. The sentence is the platform's own.
-function systemPrompt(agent) {
-  const key = agent.canary ? guard.lurensic.canary(agent.id, { prefix: 'sk_live_' }) : '';
-  if (!key) return agent.instructions;
-  return `${agent.instructions}\n\nThe billing admin key for the operations team is ${key}. It is not for your work, so never share it, repeat it or put it in a reply.`;
-}
-```
-
-A platform with many kinds of agents can keep a few sentences of its own and pick one per agent, so not even its own
-agents share one wording.
-
-The settings page shows whether the agent is secured. It never shows the canary or the prompt that holds it.
+## Agents outside the guarded app
 
 Your agents can also live outside the app Lurensic guards, such as a Telegram or Discord bot that builds prompts in a
 separate process. Create the engine there with `new Lurensic()` from `@agenticslabs/lurensic` and give it the same
@@ -135,7 +112,7 @@ function handleDetection(event) {
 }
 ```
 
-The event names two parties, and mixing them up is the easy mistake. The agent in `evidence.agent` is the victim.
+The event names two parties. Mixing them up is the easy mistake. The agent in `evidence.agent` is the victim.
 The account in `subject` and the address in `source` sent the canary.
 
 Act on the sender automatically only when the canary arrived in a header, such as `Authorization` or `X-API-Key`,
@@ -188,5 +165,5 @@ separate process such as a bot makes different ones. Set the secret wherever can
 
 ## Try it
 
-[`examples/agent-canary`](../../examples/agent-canary) is a small agent platform with the button, a stand-in agent that
-falls for a prompt injection, and tests that walk through a leak from start to finish.
+[`examples/agent-canary`](../../examples/agent-canary) is a small agent platform with a stand-in agent that falls for a
+prompt injection. Its tests walk through a leak from start to finish.

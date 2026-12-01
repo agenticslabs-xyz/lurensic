@@ -6,9 +6,12 @@
 //   node scripts/compat.mjs --tarballs .pack              use tarballs packed earlier
 //   node scripts/compat.mjs --only bun,deno               only these checks
 //
-// Checks: express5, express4, hono, cli, require, types, bundle, bun, deno.
+// Checks: express5, express4, hono, cli, require, types, bundle, bun, deno, stores.
 // bun and deno are skipped when that runtime is not installed, unless they are
-// named with --only, which turns a missing runtime into a failure.
+// named with --only, which turns a missing runtime into a failure. stores runs
+// the shared store with the real Redis, Upstash and Netlify clients, against
+// the servers that REDIS_URL, UPSTASH_URL and UPSTASH_TOKEN name. See
+// scripts/compat/stores.mjs.
 import { spawnSync } from 'node:child_process';
 import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,7 +21,7 @@ import { parseArgs } from 'node:util';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: args } = parseArgs({ options: { tarballs: { type: 'string' }, only: { type: 'string' }, keep: { type: 'boolean' } } });
-const ALL = ['express5', 'express4', 'hono', 'cli', 'require', 'types', 'bundle', 'bun', 'deno'];
+const ALL = ['express5', 'express4', 'hono', 'cli', 'require', 'types', 'bundle', 'bun', 'deno', 'stores'];
 const only = args.only ? args.only.split(',').map((s) => s.trim()) : null;
 for (const name of only ?? []) if (!ALL.includes(name)) throw new Error(`Unknown check "${name}". Known: ${ALL.join(', ')}`);
 const wanted = (name) => !only || only.includes(name);
@@ -114,7 +117,15 @@ try {
     }
     const smoke = readFileSync(join(root, 'packages', 'node', 'test', 'runtime-smoke.mjs'), 'utf8').replace("'../dist/index.js'", "'@agenticslabs/lurensic'");
     writeFileSync(join(app, 'runtime-smoke.mjs'), smoke);
-    report(rt, run(rt, rt === 'deno' ? ['run', '-A', 'runtime-smoke.mjs'] : ['runtime-smoke.mjs'], { cwd: app, env }));
+    // Deno KV is still behind a flag, and the smoke test shares one between two instances.
+    report(rt, run(rt, rt === 'deno' ? ['run', '-A', '--unstable-kv', 'runtime-smoke.mjs'] : ['runtime-smoke.mjs'], { cwd: app, env }));
+  }
+
+  if (wanted('stores')) {
+    // The clients people pass as `store`, installed only for this check.
+    const clients = run('npm', ['install', '--no-audit', '--no-fund', '--loglevel=error', 'ioredis@6.1.0', 'ioredis5@npm:ioredis@5.11.1', 'redis@6.4.0', 'redis4@npm:redis@4.7.1', '@upstash/redis@1.41.1', '@netlify/blobs@11.1.12'], { cwd: app });
+    if (clients.status !== 0) record('stores', 'FAIL', `npm install failed: ${clients.stderr.trim().split('\n').at(-1)}`);
+    else report('stores', node('stores.mjs', { env: { ...env, STORES_REQUIRED: only?.includes('stores') ? '1' : '' } }));
   }
 } finally {
   if (args.keep) console.log(`kept ${dir}`);

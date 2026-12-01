@@ -5,12 +5,12 @@ is for when you also want the machine stopped before it reaches your server, at 
 cloud WAF.
 
 Lurensic does not ship integrations for particular providers. It hands you the list of contained machines in three
-neutral ways, and you connect that list to whatever you already run. The recipes below show how.
+neutral ways. You connect that list to whatever you already run. The recipes below show how.
 
 ## Should you block at the edge at all?
 
-Think about it before you do. In shadow mode, a contained attacker keeps receiving copies of public pages and decoys,
-and has no sign that it was caught. An edge block answers with an error page instead. The attacker then knows it was
+Think about it before you do. In shadow mode, a contained attacker keeps receiving copies of public pages and decoys.
+It has no sign that it was caught. An edge block answers with an error page instead. The attacker then knows it was
 detected and can move to a new address and start again.
 
 Edge blocking is worth it when the traffic itself costs you, for example in server load or bandwidth, or when your
@@ -20,7 +20,7 @@ policy requires attackers to be blocked outright. Otherwise containment inside t
 
 | Way | What you get | Details |
 |---|---|---|
-| `blocklistFile({ path, format })` | A file of contained addresses, replaced atomically, kept across restarts, with expired entries removed | Formats `plain`, `nginx` and `json`. `onChange` runs after every rewrite, and `.entries()` returns the live list. |
+| `blocklistFile({ path, format })` | A file of contained addresses, replaced atomically, kept across restarts, with expired entries removed | Formats `plain`, `nginx` and `json`. `onChange` runs after every rewrite. `.entries()` returns the live list. |
 | `webhookEnforcer({ url, secret })` | A signed HTTPS POST to your endpoint for every batch of contained and released machines | Payload and signature in the [containment guide](containment.md#enforcers) |
 | `callbackEnforcer(contain, { release })` | Your own function, called in process | Anything else |
 
@@ -58,7 +58,7 @@ a cron job or a file watcher copy it and reload nginx.
 
 ## ipset, iptables and other host firewalls
 
-Use `format: 'plain'`, which writes one address or range per line, and load it from a script.
+Use `format: 'plain'`, which writes one address or range per line. Load the file from a script.
 
 ```bash
 ipset create lurensic hash:net -exist
@@ -86,7 +86,7 @@ on it at Cloudflare's edge. It works on every Cloudflare plan, including Free.
 
 - In the account Settings, go to Lists and create a list of type IP, for example `lurensic_contained`. Use it only for
   Lurensic, because the recipe replaces its whole content on every change.
-- In each zone you protect, go to Security, WAF, Custom rules, and create a rule with the expression
+- In each zone you protect, go to Security, WAF, Custom rules. Create a rule there with the expression
   `(ip.src in $lurensic_contained)` and the action Block or Managed Challenge.
 
 **2. Create an API token** with the single account permission **Account Filter Lists Edit**. It can change your IP lists
@@ -165,5 +165,5 @@ guard.lurensic.release('198.51.100.4'); // ends a containment early and tells ev
 guard.lurensic.stats().enforcerErrors;  // failed deliveries
 ```
 
-In observe mode, containment is a dry run and enforcers receive nothing. Turn on protect mode to test a recipe, and
-trip a decoy from a network you can afford to have blocked, such as a phone hotspot.
+In observe mode, containment is a dry run and enforcers receive nothing. To test a recipe, turn on protect mode
+and trip a decoy from a network you can afford to have blocked, such as a phone hotspot.

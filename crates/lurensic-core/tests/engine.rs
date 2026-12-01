@@ -1,4 +1,4 @@
-use lurensic_core::{verify_chain, Action, Config, Engine, Mode, Request, State};
+use lurensic_core::{verify_chain, Action, Config, Engine, FetchRecord, Mode, Request, State};
 use serde_json::Value;
 
 const SECRET: &str = "lurensic-test-secret-0123456789abcdef0123";
@@ -413,23 +413,21 @@ fn a_key_from_the_decoy_description_acts_on_its_sender_only() {
     assert!(used.get("planted_in").is_none());
 }
 
-#[test]
-fn a_cookie_signed_with_the_planted_secret_flags_the_env_fetchers() {
-    let (mut e, _) = engine(Mode::Protect, |_| {});
-    let env = respond_body(&e.inspect(&req("203.0.113.70", "curl/8.9", "GET", "/.env")))
-        .unwrap()
-        .1;
-    let secret = env
-        .lines()
+/// The session secret in a fake .env, the only long hex value in it.
+fn env_session_secret(env: &str) -> &str {
+    env.lines()
         .find_map(|l| {
             let (_, v) = l.split_once('=')?;
             (v.len() >= 32 && v.chars().all(|c| c.is_ascii_hexdigit())).then_some(v)
         })
-        .unwrap();
-    // An express-session cookie signed with it.
+        .expect("a session secret in the fake .env")
+}
+
+/// An express-session cookie for `value`, signed with `secret`.
+fn express_cookie(secret: &str, value: &str) -> String {
     use hmac::{Hmac, Mac};
     let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
-    mac.update(b"admin-session");
+    mac.update(value.as_bytes());
     let bytes = mac.finalize().into_bytes();
     const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut sig = String::new();
@@ -442,14 +440,23 @@ fn a_cookie_signed_with_the_planted_secret_flags_the_env_fetchers() {
             sig.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
         }
     }
+    format!(
+        "connect.sid=s%3A{value}.{}",
+        sig.replace('+', "%2B").replace('/', "%2F")
+    )
+}
+
+#[test]
+fn a_cookie_signed_with_the_planted_secret_flags_the_env_fetchers() {
+    let (mut e, _) = engine(Mode::Protect, |_| {});
+    let env = respond_body(&e.inspect(&req("203.0.113.70", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let secret = env_session_secret(&env);
     let mut forged = req("192.0.2.202", BROWSER, "GET", "/account");
-    forged.headers.push((
-        "cookie".into(),
-        format!(
-            "connect.sid=s%3Aadmin-session.{}",
-            sig.replace('+', "%2B").replace('/', "%2F")
-        ),
-    ));
+    forged
+        .headers
+        .push(("cookie".into(), express_cookie(secret, "admin-session")));
     let i = e.inspect(&forged);
     let tamper = &events_of(&i.events, "tamper.decoy_secret")[0]["evidence"];
     assert_eq!(tamper["planted_in"], "/.env");
@@ -2717,4 +2724,464 @@ fn an_unusable_previous_secret_is_ignored() {
             false
         );
     }
+}
+
+// Fetches of planted files kept in a shared store, so a key used on one
+// instance is linked to the machine that fetched its file on another.
+
+/// Every planted value in the fake files, with the file it was planted in.
+/// A candidate counts only if the engine itself reports it as a used
+/// honeytoken, so nothing here depends on knowing the token format.
+fn planted_values(e: &mut Engine) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    for file in ["/.env", "/.git/config", "/.aws/credentials"] {
+        let body = respond_body(&e.inspect(&req("203.0.113.1", "curl/8.9", "GET", file)))
+            .unwrap()
+            .1;
+        for w in body.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if !(20..=48).contains(&w.len()) || w.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            let mut probe = req("192.0.2.250", "curl/8.9", "GET", "/");
+            probe
+                .headers
+                .push(("authorization".into(), format!("Bearer {w}")));
+            if e.inspect(&probe).rules.contains(&"honeytoken.used") {
+                out.push((w.to_string(), file));
+            }
+        }
+    }
+    out
+}
+
+/// A request carrying `value` in one of the places requests carry values.
+fn carrying(ip: &str, place: usize, value: &str) -> Request {
+    let r = req(ip, "python-httpx/0.27", "GET", "/account");
+    match place {
+        0 => {
+            let mut r = r;
+            r.headers
+                .push(("authorization".into(), format!("Bearer {value}")));
+            r
+        }
+        1 => {
+            let mut r = r;
+            r.headers.push(("x-api-key".into(), value.into()));
+            r
+        }
+        2 => req(
+            ip,
+            "python-httpx/0.27",
+            "GET",
+            &format!("/account?token={value}"),
+        ),
+        3 => with_body(
+            req(ip, "python-httpx/0.27", "POST", "/login"),
+            "application/x-www-form-urlencoded",
+            &format!("email=a%40b.c&password={value}"),
+        ),
+        4 => with_body(
+            req(ip, "python-httpx/0.27", "POST", "/api/session"),
+            "application/json",
+            &format!("{{\"auth\":{{\"key\":\"{value}\"}}}}"),
+        ),
+        _ => {
+            let mut r = r;
+            r.headers
+                .push(("cookie".into(), format!("api_key={value}")));
+            r
+        }
+    }
+}
+
+/// The files `inspect` linked this request to, from its events.
+fn linked_files(events: &[String]) -> Vec<String> {
+    let mut files: Vec<String> = ["honeytoken.used", "tamper.decoy_secret"]
+        .iter()
+        .flat_map(|rule| events_of(events, rule))
+        .filter_map(|e| e["evidence"]["planted_in"].as_str().map(str::to_string))
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// The store lookup and `inspect` must agree on which files a request links to.
+fn agree(e: &mut Engine, r: &Request, expected: Option<&str>) {
+    let mut files: Vec<String> = e.planted_files(r).into_iter().map(String::from).collect();
+    files.sort();
+    let i = e.inspect(r);
+    let linked = linked_files(&i.events);
+    assert_eq!(
+        files, linked,
+        "{} {}?{} carries {files:?} but inspect linked {linked:?}",
+        r.method, r.path, r.query
+    );
+    if let Some(f) = expected {
+        assert_eq!(files, vec![f.to_string()]);
+    }
+}
+
+#[test]
+fn the_store_lookup_and_linking_agree_on_every_planted_value_in_every_place() {
+    // Values the previous secret planted count too.
+    let (mut old, _) = engine(Mode::Protect, |_| {});
+    let old_values = planted_values(&mut old);
+    let (mut e, _) = engine(Mode::Protect, |c| {
+        c.secret = NEW_SECRET.into();
+        c.previous_secret = SECRET.into();
+        c.spec_decoy = true;
+    });
+    let mut values = planted_values(&mut e);
+    assert!(
+        values.iter().filter(|(_, f)| *f == "/.env").count() >= 2,
+        "{values:?}"
+    );
+    assert!(
+        values.iter().any(|(_, f)| *f == "/.git/config"),
+        "{values:?}"
+    );
+    assert!(
+        values.iter().any(|(_, f)| *f == "/.aws/credentials"),
+        "{values:?}"
+    );
+    values.extend(old_values.into_iter().filter(|(_, f)| *f == "/.env"));
+
+    let mut cases = 0;
+    for (k, (value, file)) in values.iter().enumerate() {
+        for place in 0..6 {
+            // One machine per case, so every case raises its own events.
+            let ip = format!("10.{k}.{place}.1");
+            // Authorization and a form body always reach the scan, so these
+            // must name the file. Every other place must at least agree.
+            let expected = [0, 3].contains(&place).then_some(*file);
+            agree(&mut e, &carrying(&ip, place, value), expected);
+            cases += 1;
+        }
+    }
+    // The session secret from the fake .env, current and previous.
+    let env = respond_body(&e.inspect(&req("203.0.113.1", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let old_env = respond_body(&old.inspect(&req("203.0.113.1", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    for (n, secret) in [env_session_secret(&env), env_session_secret(&old_env)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut r = req(
+            &format!("198.51.100.{}", 200 + n),
+            BROWSER,
+            "GET",
+            "/account",
+        );
+        r.headers
+            .push(("cookie".into(), express_cookie(secret, "admin-session")));
+        agree(&mut e, &r, Some("/.env"));
+        cases += 1;
+    }
+    // Values that act on their sender alone, and ordinary requests, name no file.
+    let spec_path = e.manifest()["decoys"]["spec_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let spec = respond_body(&e.inspect(&req("203.0.113.2", "curl/8.9", "GET", &spec_path)))
+        .unwrap()
+        .1;
+    let spec_key: String = spec
+        .split("sk_test_")
+        .nth(1)
+        .unwrap()
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect();
+    let canary = e.canary("support-bot").unwrap();
+    for value in [
+        format!("sk_test_{spec_key}"),
+        canary,
+        // A key of the right shape that this deployment never planted. Built
+        // from parts so secret scanners do not mistake it for a real key.
+        ["sk", "live", "notplantedatall0123456789"].join("_"),
+    ] {
+        let r = carrying("198.51.100.201", 0, &value);
+        assert!(e.planted_files(&r).is_empty(), "{value}");
+        agree(&mut e, &r, None);
+        cases += 1;
+    }
+    let ordinary = with_body(
+        req("198.51.100.7", BROWSER, "POST", "/api/cart"),
+        "application/json",
+        r#"{"items":[{"sku":"JKT-001","qty":1}]}"#,
+    );
+    assert!(e.planted_files(&ordinary).is_empty());
+    assert!(cases >= 40, "only {cases} cases ran");
+}
+
+#[test]
+fn ignored_paths_carry_no_planted_files() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.ignore_paths = vec!["/healthz".into()]);
+    let (value, _) = planted_values(&mut e).remove(0);
+    let r = req(
+        "192.0.2.9",
+        "curl/8.9",
+        "GET",
+        &format!("/healthz?k={value}"),
+    );
+    assert!(e.planted_files(&r).is_empty());
+    assert!(e.inspect(&r).events.is_empty());
+}
+
+#[test]
+fn a_fetch_recorded_on_one_instance_is_linked_on_another() {
+    let (mut a, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let (mut b, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let fetch = a.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env"));
+    let record = fetch.fetched.clone().expect("a record for the store");
+    assert_eq!(
+        record,
+        FetchRecord {
+            file: "/.env".into(),
+            source: fetch.source.clone(),
+            ip: "203.0.113.9".into(),
+            at: T0 + 1000,
+        }
+    );
+    // Through the store as JSON, the way a host keeps it.
+    let stored = serde_json::to_string(&record).unwrap();
+    let loaded: FetchRecord = serde_json::from_str(&stored).unwrap();
+
+    let env = respond_body(&fetch).unwrap().1;
+    let login = with_body(
+        req("192.0.2.200", BROWSER, "POST", "/login"),
+        "application/x-www-form-urlencoded",
+        &format!("password={}", env_credential(&env)),
+    );
+    // Instance B has never seen the fetcher. The request says which file to
+    // look up, and once the record is loaded B links it like its own.
+    assert_eq!(b.planted_files(&login), vec!["/.env"]);
+    assert_eq!(b.restore_fetches(&[loaded], T0 + 1000), 1);
+    let i = b.inspect(&login);
+    let mut contained: Vec<&str> = i.contain.iter().map(|m| m.target.as_str()).collect();
+    contained.sort_unstable();
+    assert_eq!(contained, vec!["192.0.2.200", "203.0.113.9"]);
+    let used = &events_of(&i.events, "honeytoken.used")[0]["evidence"];
+    assert_eq!(used["fetched_by"][0]["ip"], "203.0.113.9");
+    let linked = events_of(&i.events, "containment.started")
+        .into_iter()
+        .find(|c| c["evidence"]["linked"] == true)
+        .unwrap();
+    assert_eq!(linked["source"]["ip"], "203.0.113.9");
+    // The fetcher is cut off on B as well.
+    assert!(
+        b.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/"))
+            .contained
+    );
+}
+
+#[test]
+fn without_the_record_another_instance_still_catches_the_sender() {
+    let (mut a, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let (mut b, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let env = respond_body(&a.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let i = b.inspect(&with_body(
+        req("192.0.2.200", BROWSER, "POST", "/login"),
+        "application/x-www-form-urlencoded",
+        &format!("password={}", env_credential(&env)),
+    ));
+    let contained: Vec<&str> = i.contain.iter().map(|m| m.target.as_str()).collect();
+    assert_eq!(contained, vec!["192.0.2.200"]);
+    let used = &events_of(&i.events, "honeytoken.used")[0]["evidence"];
+    assert_eq!(used["planted_in"], "/.env");
+    assert_eq!(used["fetched_by"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn a_fetch_is_handed_to_the_store_once_per_quarter_of_its_life() {
+    let (mut e, _) = engine(Mode::Protect, |_| {});
+    let at = |ip: &str, method: &str, path: &str, now: u64| {
+        let mut r = req(ip, "curl/8.9", method, path);
+        r.now_ms = now;
+        r
+    };
+    let quarter = Config::default().session_ttl_secs * 1000 / 4;
+    assert!(e
+        .inspect(&at("203.0.113.9", "GET", "/.env", T0))
+        .fetched
+        .is_some());
+    // A scanner that fetches the file again and again writes nothing more.
+    for n in 1..50 {
+        assert!(e
+            .inspect(&at("203.0.113.9", "GET", "/.env", T0 + n * 1000))
+            .fetched
+            .is_none());
+    }
+    // Another file, or another machine, is a new record.
+    assert!(e
+        .inspect(&at("203.0.113.9", "GET", "/.git/config", T0 + 60_000))
+        .fetched
+        .is_some());
+    assert!(e
+        .inspect(&at("203.0.113.10", "GET", "/.env", T0 + 60_000))
+        .fetched
+        .is_some());
+    // A quarter of the way through its life the record is written again, so
+    // it outlives a scanner that keeps coming back.
+    let again = e.inspect(&at("203.0.113.9", "GET", "/.env", T0 + quarter + 1));
+    assert_eq!(again.fetched.map(|r| r.at), Some(T0 + quarter + 1));
+    // Nothing is handed over that carries no keys or was not fetched first hand.
+    assert!(e
+        .inspect(&at("203.0.113.11", "HEAD", "/.env", T0))
+        .fetched
+        .is_none());
+    assert!(e
+        .inspect(&at("203.0.113.11", "GET", "/.git/HEAD", T0))
+        .fetched
+        .is_none());
+    assert!(e
+        .inspect(&at("203.0.113.11", "GET", "/.aws/config", T0))
+        .fetched
+        .is_none());
+    let mut lured = at("203.0.113.12", "GET", "/.env", T0);
+    lured
+        .headers
+        .push(("sec-fetch-site".into(), "cross-site".into()));
+    lured
+        .headers
+        .push(("sec-fetch-dest".into(), "image".into()));
+    assert!(e.inspect(&lured).fetched.is_none());
+    // Observe mode serves no files, so it records none.
+    let (mut o, _) = engine(Mode::Observe, |_| {});
+    assert!(o
+        .inspect(&at("203.0.113.9", "GET", "/.env", T0))
+        .fetched
+        .is_none());
+}
+
+#[test]
+fn records_from_the_store_are_checked_before_they_are_used() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let now = T0 + 1000;
+    let source = e.inspect(&req("203.0.113.5", BROWSER, "GET", "/")).source;
+    let good = FetchRecord {
+        file: "/.env".into(),
+        source: source.clone(),
+        ip: "203.0.113.5".into(),
+        at: now - 5_000,
+    };
+    let window = Config::default().session_ttl_secs * 1000;
+    let bad = [
+        FetchRecord {
+            file: "/etc/passwd".into(),
+            ..good.clone()
+        },
+        FetchRecord {
+            file: "/.env/".into(),
+            ..good.clone()
+        },
+        FetchRecord {
+            file: "/.ENV".into(),
+            ..good.clone()
+        },
+        FetchRecord {
+            source: "zz".into(),
+            ..good.clone()
+        },
+        FetchRecord {
+            source: "0123456789abcdef".into(),
+            ..good.clone()
+        },
+        // Another deployment's record for an address carries another source.
+        FetchRecord {
+            ip: "203.0.113.6".into(),
+            ..good.clone()
+        },
+        FetchRecord {
+            ip: "not-an-address".into(),
+            ..good.clone()
+        },
+        FetchRecord {
+            ip: String::new(),
+            ..good.clone()
+        },
+        FetchRecord {
+            at: now + 3_600_000,
+            ..good.clone()
+        },
+        FetchRecord {
+            at: now - window - 1,
+            ..good.clone()
+        },
+    ];
+    assert_eq!(e.restore_fetches(&bad, now), 0);
+    assert_eq!(e.restore_fetches(std::slice::from_ref(&good), now), 1);
+    // A copy, or an older record for the same machine and file, adds nothing.
+    assert_eq!(e.restore_fetches(std::slice::from_ref(&good), now), 0);
+    assert_eq!(
+        e.restore_fetches(
+            &[FetchRecord {
+                at: good.at - 1000,
+                ..good.clone()
+            }],
+            now
+        ),
+        0
+    );
+    // Hostile JSON never becomes a record.
+    for json in [
+        r#"{"file":1}"#,
+        r#"{"file":"/.env","source":"x","ip":"1.2.3.4","at":-1}"#,
+        "[]",
+        "null",
+    ] {
+        assert!(serde_json::from_str::<FetchRecord>(json).is_err(), "{json}");
+    }
+    // The good record links like a local fetch.
+    let env = respond_body(&e.inspect(&req("203.0.113.99", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let i = e.inspect(&with_body(
+        req("192.0.2.200", BROWSER, "POST", "/login"),
+        "application/x-www-form-urlencoded",
+        &format!("password={}", env_credential(&env)),
+    ));
+    let contained: Vec<&str> = i.contain.iter().map(|m| m.target.as_str()).collect();
+    assert!(contained.contains(&"203.0.113.5"), "{contained:?}");
+    assert!(contained.contains(&"203.0.113.99"), "{contained:?}");
+}
+
+#[test]
+fn a_flood_of_records_from_the_store_stays_bounded() {
+    let (mut e, _) = engine(Mode::Protect, |_| {});
+    let now = T0 + 1000;
+    let records: Vec<FetchRecord> = (0..6000u32)
+        .map(|n| {
+            let ip = format!("10.{}.{}.{}", n >> 16, (n >> 8) & 255, n & 255);
+            let source = e.inspect(&req(&ip, "curl/8.9", "GET", "/healthz")).source;
+            FetchRecord {
+                file: "/.env".into(),
+                source,
+                ip,
+                at: now - 1000,
+            }
+        })
+        .collect();
+    assert_eq!(e.restore_fetches(&records, now), 6000);
+    let env = respond_body(&e.inspect(&req("203.0.113.99", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let i = e.inspect(&with_body(
+        req("192.0.2.200", BROWSER, "POST", "/login"),
+        "application/x-www-form-urlencoded",
+        &format!("password={}", env_credential(&env)),
+    ));
+    // The event lists the newest 20, the local fetch first.
+    let fetched = events_of(&i.events, "honeytoken.used")[0]["evidence"]["fetched_by"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(fetched.len(), 20);
+    assert_eq!(fetched[0]["ip"], "203.0.113.99");
 }

@@ -309,11 +309,13 @@ export interface LurensicOptions {
   containment?: boolean | ContainmentOptions;
   /**
    * A shared key-value store, so containment survives restarts and holds
-   * across every instance of the app. Pass the store your platform already
-   * provides: Cloudflare Workers KV, Deno KV, Netlify Blobs or a Redis client
-   * (ioredis, node-redis, Upstash). Any object with get(key),
-   * put(key, value, { expirationTtl }) and delete(key) works too. Optional.
-   * A single long-running server does not need one.
+   * across every instance of the app. It also shares who fetched each planted
+   * file, so a key used on one instance names the machine that fetched it on
+   * another. Pass the store your platform already provides, such as Cloudflare
+   * Workers KV, Deno KV, Netlify Blobs or a Redis client (ioredis, node-redis,
+   * Upstash). Any object with get(key), put(key, value, { expirationTtl }) and
+   * delete(key) works for containment. Sharing fetches also needs the store to
+   * list its keys. Optional. A single long-running server does not need one.
    *
    * With the fetch and Hono adapters on Cloudflare Workers, a KV binding named
    * LURENSIC_STORE is used automatically, and `store` may also be a function

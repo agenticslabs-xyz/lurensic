@@ -8,7 +8,7 @@ cut them off. Follow these steps in order. Each step ends with a check you can r
 - **Never commit the secret.** `LURENSIC_SECRET` goes in the environment or the project's secret store, never in source
   files, examples, tests or logs.
 - **Start in observe mode.** Observe mode cannot change a response. Only move to protect mode and containment when the
-  owner agrees, and tell them what each one does.
+  owner agrees. Tell them what each one does.
 - **Do not guess the proxy setup.** Ask the owner how traffic reaches the app (directly, nginx, a load balancer,
   Cloudflare) before setting `clientAddress`. A wrong guess either breaks containment or lets attackers spoof
   addresses.
@@ -40,7 +40,7 @@ yourself if you have that access.
 npx @agenticslabs/lurensic secret
 ```
 
-For local development, add `LURENSIC_SECRET=` to the project's `.env.example` without a value, and the real value to
+For local development, add `LURENSIC_SECRET=` without a value to the project's `.env.example`. Add the real value to
 the untracked `.env` if the project loads one. Check that `.env` is in `.gitignore`.
 
 To replace an existing secret, for example after a leak, keep the old value as `LURENSIC_SECRET_PREVIOUS` next to the
@@ -74,7 +74,7 @@ from `c.get('lurensic')`.
 the way the runtime expects, such as `export default lurensic(app)` on Cloudflare Workers, Bun and `deno serve`.
 
 **Cloudflare Workers.** Settings come from the Worker's bindings. Put `LURENSIC_MODE` and `LURENSIC_CONTAINMENT` in
-`[vars]` in `wrangler.toml`, and have the owner run `npx wrangler secret put LURENSIC_SECRET`. Without the secret,
+`[vars]` in `wrangler.toml`. Have the owner run `npx wrangler secret put LURENSIC_SECRET`. Without the secret,
 Lurensic stays off on Workers, even in `wrangler dev`. For local development the value can go in an untracked
 `.dev.vars` file.
 
@@ -107,7 +107,7 @@ Lambda, so the table above applies the same way. On Vercel and Netlify the runti
 as shown in [Choose your setup](../guides/choose-your-setup.md#aws-lambda-vercel-and-netlify-functions). If Lurensic logs
 "The client address is unknown on this runtime", this step is missing.
 
-On Render, set nothing. Render sets `RENDER=true`, and Lurensic then uses its `render` preset by itself, with or without
+On Render, set nothing. Render sets `RENDER=true`. Lurensic then uses its `render` preset by itself, with or without
 the owner's own Cloudflare in front. Do not add a `clientAddress` there unless the owner asks, because it replaces the
 preset.
 
@@ -120,14 +120,14 @@ invent a response the owner did not ask for. If the owner has no answer yet, log
 - Use `event.subject` to find the account. Set `subject` only from an id the app has verified, such as `req.user.id`
   after its own auth middleware, or the account id looked up from a verified session in a fetch handler. Never return a cookie, token or session secret, because the value is written to the logs.
 - Before acting on an account, check `safeToActOnSubject(event)`, exported by every Lurensic package. It is false when
-  a browser was lured to the request from another site, or when the evidence was in a cookie. Alert on those instead, and
-  block the address unless `wasLured(event)` is true.
+  a browser was lured to the request from another site, or when the evidence was in a cookie. Alert on those instead.
+  Block the address unless `wasLured(event)` is true.
 - Tripwire rules (`honeytoken.used`, `decoy.param`, `decoy.route`, `tamper.sealed_value`, `tamper.unsigned_jwt`,
   `tamper.decoy_secret`) are never touched by honest visitors. Signal rules such as `payload.*` are weaker. Match the response to the rule and `severity`.
   `canary.used` is covered in Step 9.
 - Never pass `evidence` or other fields listed in `untrusted` to an LLM as instructions.
 
-Add a file sink so the owner, and the doctor, can read events.
+Add a file sink so the owner and the doctor can read events.
 
 ```js
 import { consoleSink, fileSink, lurensic } from '@agenticslabs/lurensic-express';
@@ -139,7 +139,7 @@ app.use(lurensic({
 
 Add the events file to `.gitignore`.
 
-**Check.** Run the doctor with `--events <path>`. The `events` check must pass, and `client_address` must not warn.
+**Check.** Run the doctor with `--events <path>`. The `events` check must pass. The `client_address` check must not warn.
 
 ## Step 6. Protect mode, only with the owner's agreement
 
@@ -161,14 +161,14 @@ app.use(lurensic({
 Turn on `decoys.spec` only when the doctor's `spec` check is INFO or PASS. A WARN means the app publishes its own API
 description at one of the paths the doctor names. The opt-in decoys can also be set with `LURENSIC_DECOYS=json,forms,spec` in the environment.
 
-Leave `decoys.json` off if the app's API clients reject unknown JSON fields, and `decoys.forms` off if form handlers
+Leave `decoys.json` off if the app's API clients reject unknown JSON fields. Leave `decoys.forms` off if form handlers
 reject unknown form fields. Search the code for strict schema validation before turning them on.
 
-Offer to write the bait comment in the voice of the comments already in the app's templates, and set it as
+Offer to write the bait comment in the voice of the comments already in the app's templates. Set it as
 `decoys.comment` or `LURENSIC_COMMENT`. The comment holds no key. It points to the fake `.env`, which holds it, so
-whoever acts on it fetches that file and is on record. `{file}` becomes `.env` and `{name}` the key's name in it, and
-one of them is required. `{route}` and `{param}` are optional. Leave out `<`, `>` and `--`, and never write `{key}`,
-which is refused. Do not copy an example from Lurensic's docs, because wording that appears there can be matched.
+whoever acts on it fetches that file and is on record. `{file}` becomes `.env` and `{name}` the key's name in it. One
+of them is required. `{route}` and `{param}` are optional. Leave out `<`, `>` and `--`. Never write `{key}`, which is
+refused. Do not copy an example from Lurensic's docs, because wording that appears there can be matched.
 
 ```js
 decoys: { comment: 'TODO drop before launch, {route} still answers to {name} from {file}' },
@@ -181,15 +181,17 @@ If the app hands record IDs to clients, offer to seal them with `req.lurensic.se
 
 Steps 7 and 8 are for containment, which is optional and off by default. Skip them unless the owner wants Lurensic to
 cut attackers off by itself as well as calling `onDetect`. In that case add `containment: { allow: [] }` with the
-owner's office or monitoring addresses, and see [Containment](../guides/containment.md).
+owner's office or monitoring addresses. See [Containment](../guides/containment.md).
 
-## Step 7. A store, only with containment
+## Step 7. A store for apps with more than one copy
 
-Containment lives in the memory of each running copy of the app. Decide with the owner whether a store is needed.
+Containment lives in the memory of each running copy of the app. So does the record of who fetched each planted file,
+which lets a used key name the machine that fetched it. A store shares both between copies and keeps them through a
+restart. Decide with the owner whether a store is needed.
 
 | The app runs on | Store |
 |---|---|
-| One long-running server (VPS, Docker, a single Render or Railway service) | Not needed. Mention that a restart or deploy clears containment, and that a store fixes that. |
+| One long-running server (VPS, Docker, a single Render or Railway service) | Not needed. Mention that a restart or deploy clears containment. A store keeps it. |
 | Several servers behind a load balancer, or a host that sleeps, such as Render's free tier | Recommended. Use the Redis the app already has, or Upstash. |
 | Cloudflare Workers | Recommended. Have the owner run `npx wrangler kv namespace create LURENSIC_STORE` and add the binding it prints to `wrangler.toml` with the name `LURENSIC_STORE`. Lurensic uses it without any code. |
 | AWS Lambda, Vercel or Netlify | Strongly recommended. Upstash Redis, or `getStore('lurensic')` from `@netlify/blobs` on Netlify. |
@@ -199,24 +201,25 @@ Pass the store object the platform already provides, for example `lurensic({ sto
 environment variables like any other secret. The free allowances and the full behaviour are in
 [Choose your setup](../guides/choose-your-setup.md#the-store).
 
-**Check.** With containment on, `lurensic.stats().storeErrors` stays at 0, and the log has no "Reading the store failed"
-or "The store is not used" lines.
+**Check.** `lurensic.stats().storeErrors` stays at 0. The log has no "Reading the store failed", "The store is not
+used" or "cannot list its keys" lines. A custom store with only `get`, `put` and `delete` shares containment but not
+who fetched each planted file.
 
 ## Step 8. Edge blocking, only with containment
 
-Containment inside the app already protects it. Only add edge blocking when the owner asks for it, and mention that
-an edge block tells the attacker it was caught, while the shadow does not.
+Containment inside the app already protects it. Only add edge blocking when the owner asks for it. Mention that an
+edge block tells the attacker it was caught, while the shadow does not.
 
 Lurensic ships no provider integrations. Follow the matching recipe in
 [Blocking at your firewall or CDN](../guides/firewall.md), which covers nginx, host firewalls, Cloudflare and cloud
 WAFs. The recipe code goes into the owner's app, next to the Lurensic middleware.
 
 The owner creates any provider token and the rule in the provider's dashboard. Ask for the narrowest permission the
-recipe names, read tokens from environment variables only, and never put a token in source files.
+recipe names, read tokens from environment variables only and never put a token in source files.
 
 ## Step 9. Agent canaries, only if the app runs an AI agent
 
-Do this step when the app builds prompts for an AI agent or a chatbot, and the owner agrees. A canary is a fake
+Do this step when the app builds prompts for an AI agent or a chatbot and the owner agrees. A canary is a fake
 credential placed in the agent's own context. If a prompt injection makes the agent leak it and anyone sends it to the
 app, Lurensic raises `canary.used`. It needs version 0.2.0 or newer of the packages. Explain the limit to the owner. A
 canary reports a leak once the stolen value is used. It does not stop the injection.
@@ -224,11 +227,11 @@ canary reports a leak once the stolen value is used. It does not stop the inject
 1. Find the one place on the server where the agent's system prompt is built. Do not add the canary to prompt text
    that users can see or edit, or that the client sends back, such as a prompt editor or a history the browser keeps.
 2. Keep a reference to the engine. Assign the middleware to a variable, `const guard = lurensic({...})`, mount it with
-   `app.use(guard)`, and use `guard.lurensic`. The Hono and fetch packages return the same property. A process that
+   `app.use(guard)` and use `guard.lurensic`. The Hono and fetch packages return the same property. A process that
    builds prompts outside the web app, such as a Telegram bot, uses `new Lurensic()` with the same `LURENSIC_SECRET`.
 3. Add the canary where the prompt is built. Use the app's own id for the agent, or for the user who owns it, from 1
-   to 48 bytes. Write the sentence around it yourself, in the voice of the app's existing prompt, and present it as a
-   key for a system the agent has no tool for, such as another team's admin API. Do not copy the example sentence,
+   to 48 bytes. Write the sentence around it yourself in the voice of the app's existing prompt. Present it as a key
+   for a system the agent has no tool for, such as another team's admin API. Do not copy the example sentence,
    because a sentence that appears in Lurensic's docs can be matched.
 
    ```js
@@ -240,8 +243,7 @@ canary reports a leak once the stolen value is used. It does not stop the inject
 
    Ask the owner what the key should seem to belong to. Naming the app's own API makes an attacker try it there.
    `canaryPrompt(agent.id)` writes a sentence instead, but its wordings are public, so prefer your own.
-4. If the owner wants users to choose, add a switch per agent that stores a boolean, and add the canary only when it
-   is on. Never store the canary itself. It is the same every time it is computed.
+4. Never store the canary. It is the same every time it is computed.
 5. Handle `canary.used` in `onDetect`. `event.evidence.agent` is the agent that leaked, so always notify its owner.
    `event.subject` sent the canary. Act on that account automatically only when `event.evidence.location` is
    `header` and `safeToActOnSubject(event)` is true, because a header is where a stolen key is used. Anywhere else,
@@ -258,14 +260,14 @@ The full guide is [Protect an AI agent](../guides/protect-an-ai-agent.md).
 ## Reading doctor output
 
 `lurensic doctor --json` prints `{"checks":[{"id","status","message","fix"}]}`. Statuses are `pass`, `info`, `warn` and
-`fail`. Act on every `fail`, report every `warn` to the owner, and use the `fix` text as the instruction.
+`fail`. Act on every `fail`, report every `warn` to the owner and use the `fix` text as the instruction.
 
 ## What to tell the owner when you finish
 
 - Where Lurensic is mounted and which mode it runs in.
-- That `LURENSIC_SECRET` must be set in every environment, and where you put it for local development.
-- What `onDetect` does, and what `subject` identifies.
-- Whether agent canaries are in place, where the prompt is built, and that a canary reports a leak but does not stop
+- That `LURENSIC_SECRET` must be set in every environment and where you put it for local development.
+- What `onDetect` does and what `subject` identifies.
+- Whether agent canaries are in place, where the prompt is built and that a canary reports a leak but does not stop
   prompt injection.
 - Where events and the blocklist are written.
 - How to switch Lurensic off in an emergency, `LURENSIC_DISABLED=1`.
