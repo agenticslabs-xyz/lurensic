@@ -1769,13 +1769,28 @@ fn a_proxy_missing_from_trusted_proxies_is_never_contained() {
         c.client_ip.trusted_proxies = vec!["10.0.0.0/8".into()];
     };
     let (mut e, _) = engine(Mode::Protect, tweak);
-    let field = e.manifest()["decoys"]["json_field"].as_str().unwrap().to_string();
-    let mut trip = via_proxy("172.31.3.214", "203.0.113.66, 198.51.100.90", "curl/8.9", &trip_url(&field));
+    let field = e.manifest()["decoys"]["json_field"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut trip = via_proxy(
+        "172.31.3.214",
+        "203.0.113.66, 198.51.100.90",
+        "curl/8.9",
+        &trip_url(&field),
+    );
     e.resolve_client_ip(&mut trip);
     assert_eq!(trip.ip, "172.31.3.214", "the address is the proxy's");
     let i = e.inspect(&trip);
-    assert_eq!(i.unlisted_proxy.as_deref(), Some("172.31.3.214"), "the host is told, so it can warn");
-    assert!(rules_of(&i.events).contains(&"decoy.param".to_string()), "the attack is still reported");
+    assert_eq!(
+        i.unlisted_proxy.as_deref(),
+        Some("172.31.3.214"),
+        "the host is told, so it can warn"
+    );
+    assert!(
+        rules_of(&i.events).contains(&"decoy.param".to_string()),
+        "the attack is still reported"
+    );
     assert!(!rules_of(&i.events).contains(&"containment.started".to_string()));
     assert!(i.contain.is_empty() && !i.contained && i.delay_ms == 0);
     assert!(e.contained_list(T0 + 2000).is_empty());
@@ -1797,7 +1812,12 @@ fn a_proxy_missing_from_trusted_proxies_is_never_contained() {
         tweak(c);
         c.client_ip.trusted_proxies = vec!["172.31.0.0/16".into()];
     });
-    let mut trip = via_proxy("172.31.3.214", "203.0.113.66, 198.51.100.90", "curl/8.9", &trip_url(&field));
+    let mut trip = via_proxy(
+        "172.31.3.214",
+        "203.0.113.66, 198.51.100.90",
+        "curl/8.9",
+        &trip_url(&field),
+    );
     e.resolve_client_ip(&mut trip);
     assert_eq!(trip.ip, "198.51.100.90");
     let i = e.inspect(&trip);
@@ -1818,7 +1838,10 @@ fn hosts_that_resolve_the_address_themselves_are_covered_too() {
         c.containment.enabled = true;
         c.json_decoys = true;
     });
-    let field = e.manifest()["decoys"]["json_field"].as_str().unwrap().to_string();
+    let field = e.manifest()["decoys"]["json_field"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let mut r = req("127.0.0.1", "curl/8.9", "GET", &trip_url(&field));
     r.socket = "::ffff:127.0.0.1".into();
     r.headers.push(("x-real-ip".into(), "198.51.100.93".into()));
@@ -1845,14 +1868,19 @@ fn a_private_visitor_without_forwarding_headers_is_still_contained() {
         c.containment.enabled = true;
         c.json_decoys = true;
     });
-    let field = e.manifest()["decoys"]["json_field"].as_str().unwrap().to_string();
+    let field = e.manifest()["decoys"]["json_field"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let mut direct = req("10.20.0.7", "curl/8.9", "GET", &trip_url(&field));
     direct.socket = "10.20.0.7".into();
     assert!(e.inspect(&direct).contained);
 
     let mut dodging = req("10.20.0.8", "curl/8.9", "GET", &trip_url(&field));
     dodging.socket = "10.20.0.8".into();
-    dodging.headers.push(("x-forwarded-for".into(), "1.2.3.4".into()));
+    dodging
+        .headers
+        .push(("x-forwarded-for".into(), "1.2.3.4".into()));
     let i = e.inspect(&dodging);
     assert!(rules_of(&i.events).contains(&"decoy.param".to_string()));
     assert!(!i.contained);
@@ -1861,7 +1889,9 @@ fn a_private_visitor_without_forwarding_headers_is_still_contained() {
     // had is not enforced, because it would block every visitor.
     let mut later = req("10.20.0.7", BROWSER, "GET", "/");
     later.socket = "10.20.0.7".into();
-    later.headers.push(("x-forwarded-for".into(), "198.51.100.95".into()));
+    later
+        .headers
+        .push(("x-forwarded-for".into(), "198.51.100.95".into()));
     assert!(!e.inspect(&later).contained);
 
     // With `direct` set, as `clientAddress: 'none'` does, nothing forwards
@@ -1871,10 +1901,15 @@ fn a_private_visitor_without_forwarding_headers_is_still_contained() {
         c.json_decoys = true;
         c.client_ip.direct = true;
     });
-    let field = e.manifest()["decoys"]["json_field"].as_str().unwrap().to_string();
+    let field = e.manifest()["decoys"]["json_field"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let mut dodging = req("10.20.0.8", "curl/8.9", "GET", &trip_url(&field));
     dodging.socket = "10.20.0.8".into();
-    dodging.headers.push(("x-forwarded-for".into(), "1.2.3.4".into()));
+    dodging
+        .headers
+        .push(("x-forwarded-for".into(), "1.2.3.4".into()));
     let i = e.inspect(&dodging);
     assert!(i.unlisted_proxy.is_none() && i.contained);
 }
