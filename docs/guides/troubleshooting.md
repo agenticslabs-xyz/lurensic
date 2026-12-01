@@ -51,8 +51,8 @@ first request, so the line appears then. A health check usually sends one straig
 Lurensic is behind a proxy it does not know about. Set `LURENSIC_PROXY` or `clientAddress`, see
 [Behind a proxy or CDN](behind-a-proxy.md).
 
-**No events at all.** Lurensic is mounted after the route that answered, or the sink filters by severity.
-`consoleSink()` shows `low` and above by default. Mount Lurensic before your routes and static file middleware.
+**No events at all.** Lurensic is mounted after the route that answered, or the destination filters by severity.
+`consoleDestination()` shows `low` and above by default. Mount Lurensic before your routes and static file middleware.
 
 **Bodies are not inspected.** Lurensic is mounted before the body parsers. Mount it after `express.json()` and
 `express.urlencoded()`.

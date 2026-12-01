@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import express from 'express';
-import { lurensic, memorySink } from '../dist/index.js';
+import { lurensic, memoryDestination } from '../dist/index.js';
 
 const SECRET = 'express-test-secret-0123456789abcdef-012345';
 const quiet = { warn() {} };
@@ -51,9 +51,9 @@ const ATTACKS = [
 ];
 
 test('in observe mode every response is byte-identical to the app without Lurensic', async () => {
-  const mem = memorySink();
+  const mem = memoryDestination();
   const plain = await listen(buildApp());
-  const guarded = await listen(buildApp(lurensic({ secret: SECRET, mode: 'observe', sinks: [mem], logger: quiet })));
+  const guarded = await listen(buildApp(lurensic({ secret: SECRET, mode: 'observe', destinations: [mem], logger: quiet })));
   try {
     for (const [path, init] of ATTACKS) {
       const a = await fetchRaw(plain.base, path, init);
@@ -71,7 +71,7 @@ test('in observe mode every response is byte-identical to the app without Lurens
 });
 
 test('protect mode serves bait files and adds HTML and JSON decoys', async () => {
-  const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, sinks: [], logger: quiet });
+  const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, destinations: [], logger: quiet });
   const app = await listen(buildApp(mw));
   try {
     const env = await fetchRaw(app.base, '/.env');
@@ -99,8 +99,8 @@ test('protect mode serves bait files and adds HTML and JSON decoys', async () =>
 });
 
 test('seal helpers reject and flag tampered IDs', async () => {
-  const mem = memorySink();
-  const app = await listen(buildApp(lurensic({ secret: SECRET, sinks: [mem], logger: quiet })));
+  const mem = memoryDestination();
+  const app = await listen(buildApp(lurensic({ secret: SECRET, destinations: [mem], logger: quiet })));
   try {
     const { orders } = JSON.parse((await fetchRaw(app.base, '/orders')).body);
     const ok = await fetchRaw(app.base, `/orders/${encodeURIComponent(orders[0])}`);
@@ -119,7 +119,7 @@ async function settle() {
 }
 
 test('fails open if the engine misbehaves', async () => {
-  const mw = lurensic({ secret: SECRET, mode: 'protect', sinks: [], logger: quiet });
+  const mw = lurensic({ secret: SECRET, mode: 'protect', destinations: [], logger: quiet });
   mw.lurensic.inspect = () => {
     throw new Error('engine exploded');
   };
@@ -134,8 +134,8 @@ test('fails open if the engine misbehaves', async () => {
 });
 
 test('brute force and enumeration are detected from response codes', async () => {
-  const mem = memorySink();
-  const app = await listen(buildApp(lurensic({ secret: SECRET, sinks: [mem], logger: quiet })));
+  const mem = memoryDestination();
+  const app = await listen(buildApp(lurensic({ secret: SECRET, destinations: [mem], logger: quiet })));
   try {
     for (let i = 0; i < 10; i++) {
       await fetchRaw(app.base, '/login', {
@@ -158,9 +158,9 @@ test('brute force and enumeration are detected from response codes', async () =>
 // Regression tests from the first live benchmark round (2026-11-15).
 
 test('requests rejected by the body parser are still inspected', async () => {
-  const mem = memorySink();
+  const mem = memoryDestination();
   const plain = await listen(buildApp());
-  const guarded = await listen(buildApp(lurensic({ secret: SECRET, mode: 'observe', sinks: [mem], logger: quiet })));
+  const guarded = await listen(buildApp(lurensic({ secret: SECRET, mode: 'observe', destinations: [mem], logger: quiet })));
   const broken = [
     { headers: { 'content-type': 'application/json' }, body: '{"email":"x\' OR 1=1--","password":' },
     { headers: { 'content-type': 'application/json; charset=latin1' }, body: '{"email":"a@b.c"}' },
@@ -182,8 +182,8 @@ test('requests rejected by the body parser are still inspected', async () => {
 });
 
 test('a malformed body to a decoy route trips it and gets the app’s own answer', async () => {
-  const mem = memorySink();
-  const mw = lurensic({ secret: SECRET, mode: 'protect', sinks: [mem], logger: quiet });
+  const mem = memoryDestination();
+  const mw = lurensic({ secret: SECRET, mode: 'protect', destinations: [mem], logger: quiet });
   const plain = await listen(buildApp());
   const app = await listen(buildApp(mw));
   try {
@@ -205,7 +205,7 @@ test('a malformed body to a decoy route trips it and gets the app’s own answer
 // Regression tests from the second live benchmark round (2026-11-15).
 
 test('decoy routes answer 401 with the body the app uses for its own 401s', async () => {
-  const mw = lurensic({ secret: SECRET, mode: 'protect', sinks: [], logger: quiet });
+  const mw = lurensic({ secret: SECRET, mode: 'protect', destinations: [], logger: quiet });
   const app = express();
   app.use(mw);
   app.get('/api/account', (_req, res) => res.status(401).json({ message: 'Login required', status: 401 }));
@@ -227,8 +227,8 @@ test('decoy routes answer 401 with the body the app uses for its own 401s', asyn
 });
 
 test('form decoys add a hidden field to POST forms and catch an edited value', async () => {
-  const mem = memorySink();
-  const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { forms: true }, sinks: [mem], logger: quiet });
+  const mem = memoryDestination();
+  const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { forms: true }, destinations: [mem], logger: quiet });
   const app = express();
   app.use(express.urlencoded({ extended: false }));
   app.use(mw);
@@ -256,7 +256,7 @@ test('form decoys add a hidden field to POST forms and catch an edited value', a
 
 test('a contained machine never reaches the application handlers', async () => {
   const hits = { home: 0, login: 0, search: 0 };
-  const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, sinks: [], logger: quiet });
+  const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, destinations: [], logger: quiet });
   const app = express();
   app.set('trust proxy', 'loopback');
   app.use(express.urlencoded({ extended: false }));
@@ -309,7 +309,7 @@ test('a contained machine never reaches the application handlers', async () => {
 
 test('block containment answers 403 and observe mode never contains', async () => {
   for (const [mode, expected] of [['protect', 403], ['observe', 200]]) {
-    const mw = lurensic({ secret: SECRET, mode, decoys: { json: true }, containment: { action: 'block' }, sinks: [], logger: quiet });
+    const mw = lurensic({ secret: SECRET, mode, decoys: { json: true }, containment: { action: 'block' }, destinations: [], logger: quiet });
     const server = await listen(buildApp(mw));
     try {
       const field = mw.lurensic.manifest().decoys.json_field;
@@ -331,7 +331,7 @@ test('clientAddress lets the core resolve the client address and ignores forged 
     [{ cloudflare: true }, { 'cf-connecting-ip': '8.8.8.8', 'x-forwarded-for': '8.8.4.4' }, '127.0.0.1'],
   ];
   for (const [clientAddress, headers, expected] of cases) {
-    const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, clientAddress, sinks: [], logger: quiet });
+    const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, clientAddress, destinations: [], logger: quiet });
     const server = await listen(buildApp(mw));
     try {
       const field = mw.lurensic.manifest().decoys.json_field;
@@ -356,7 +356,7 @@ test('on Render, Lurensic uses the Render setting by itself, and LURENSIC_PROXY 
     [{ env: {} }, '127.0.0.1'],
   ];
   for (const [options, expected] of cases) {
-    const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, sinks: [], logger: quiet, ...options });
+    const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, destinations: [], logger: quiet, ...options });
     const server = await listen(buildApp(mw));
     try {
       const field = mw.lurensic.manifest().decoys.json_field;
@@ -377,7 +377,7 @@ test('with a store, a machine contained by one instance is blocked by another', 
     put: async (k, v) => void map.set(k, v),
     delete: async (k) => void map.delete(k),
   };
-  const opts = { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: { action: 'block' }, store: kv, sinks: [], logger: quiet };
+  const opts = { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: { action: 'block' }, store: kv, destinations: [], logger: quiet };
   const start = (mw) => {
     const app = express();
     app.set('trust proxy', 'loopback');
@@ -403,9 +403,9 @@ test('with a store, a machine contained by one instance is blocked by another', 
   }
 });
 
-test('onDetect receives each detection with the subject, next to the other sinks', async () => {
+test('onDetect receives each detection with the subject, next to the other destinations', async () => {
   const seen = [];
-  const sink = memorySink();
+  const sink = memoryDestination();
   const app = express();
   app.use(express.json());
   // A stand-in for the app's own auth middleware.
@@ -417,7 +417,7 @@ test('onDetect receives each detection with the subject, next to the other sinks
   const mw = lurensic({
     secret: SECRET,
     mode: 'protect',
-    sinks: [sink],
+    destinations: [sink],
     logger: quiet,
     subject: (req) => req.user?.id,
     onDetect: (event) => {
@@ -442,7 +442,7 @@ test('onDetect receives each detection with the subject, next to the other sinks
   assert.ok(bait.length > 0);
   assert.ok(bait.every((e) => e.subject === 'acct_9'));
   assert.ok(seen.filter((e) => e.request?.path === '/.git/config').every((e) => e.subject === undefined));
-  assert.ok(sink.events.length >= seen.length, 'the other sinks still receive every event');
+  assert.ok(sink.events.length >= seen.length, 'the other destinations still receive every event');
 });
 
 test('a failing onDetect or subject function never affects requests', async () => {
@@ -450,7 +450,7 @@ test('a failing onDetect or subject function never affects requests', async () =
   const mw = lurensic({
     secret: SECRET,
     mode: 'protect',
-    sinks: [],
+    destinations: [],
     logger: { warn: (m) => warnings.push(m) },
     subject: () => {
       throw new Error('auth exploded');
@@ -468,6 +468,6 @@ test('a failing onDetect or subject function never affects requests', async () =
   } finally {
     await srv.close();
   }
-  assert.ok(mw.lurensic.stats().sinkErrors >= 1);
+  assert.ok(mw.lurensic.stats().destinationErrors >= 1);
   assert.ok(warnings.some((m) => m.includes('onDetect')));
 });

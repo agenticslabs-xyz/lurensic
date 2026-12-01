@@ -71,6 +71,6 @@ export function fromBase64(b64: string): Uint8Array {
 /** Thrown by features that need a file system on a runtime without one. */
 export function needsFileSystem(name: string): never {
   throw new TypeError(
-    `${name} needs a file system, which this runtime does not have. On Cloudflare Workers use webhookEnforcer, callbackEnforcer, webhookSink or callbackSink instead.`,
+    `${name} needs a file system, which this runtime does not have. On Cloudflare Workers use webhookEnforcer, callbackEnforcer, webhookDestination or callbackDestination instead.`,
   );
 }

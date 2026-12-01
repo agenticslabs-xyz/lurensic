@@ -4,7 +4,7 @@
 // key came from is blocked too.
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { memorySink } from '@agenticslabs/lurensic-express';
+import { memoryDestination } from '@agenticslabs/lurensic-express';
 import { createApp } from '../app.js';
 
 const BROWSER = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
@@ -17,7 +17,7 @@ const access = [];
 
 before(async () => {
   app = createApp(
-    { secret: 'demo-shop-respond-secret-0123456789abcdef-012', sinks: [memorySink()], logger: { warn() {} } },
+    { secret: 'demo-shop-respond-secret-0123456789abcdef-012', destinations: [memoryDestination()], logger: { warn() {} } },
     { respond: true, accessLog: (r) => access.push(r) },
   );
   server = await new Promise((r) => {

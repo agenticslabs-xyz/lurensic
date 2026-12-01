@@ -1,13 +1,13 @@
 /**
- * Event delivery. Every sink follows these rules.
+ * Event delivery. Every destination follows these rules.
  * - Delivery never runs on the request path. It is asynchronous and bounded.
- * - A sink never blocks or crashes the app. Failures are counted and dropped.
- * - A sink never leaks data. Lines are written verbatim because the core has
+ * - A destination never blocks or crashes the app. Failures are counted and dropped.
+ * - A destination never leaks data. Lines are written verbatim because the core has
  *   already redacted secrets. Chat alerts are escaped and never unfurl links
  *   supplied by an attacker. Webhooks never follow redirects.
  */
 import { defer, hmacSha256Hex, writeLine } from './platform.js';
-import { SEVERITY_RANK, type EventRecord, type LurensicEvent, type Severity, type Sink } from './types.js';
+import { SEVERITY_RANK, type EventRecord, type LurensicEvent, type Severity, type Destination } from './types.js';
 
 const MAX_QUEUE = 10_000;
 const BATCH = 500;
@@ -17,12 +17,12 @@ export class Pipeline {
   private scheduled = false;
   private draining: Promise<void> | null = null;
   dropped = 0;
-  sinkErrors = 0;
+  destinationErrors = 0;
   delivered = 0;
   private lastWarn = 0;
 
   constructor(
-    private readonly sinks: Sink[],
+    private readonly destinations: Destination[],
     private readonly warn: (msg: string) => void,
   ) {}
 
@@ -55,21 +55,21 @@ export class Pipeline {
 
   private drain(): Promise<void> {
     if (this.draining) return this.draining;
-    // The async body can complete synchronously, for example when every sink
+    // The async body can complete synchronously, for example when every destination
     // filters the batch out. That is why `draining` is cleared through the
     // promise and never inside it.
     const run = (async () => {
       while (this.queue.length > 0) {
           const batch = this.queue.splice(0, BATCH);
-          for (const sink of this.sinks) {
-            const min = SEVERITY_RANK[sink.minSeverity] ?? 0;
+          for (const destination of this.destinations) {
+            const min = SEVERITY_RANK[destination.minSeverity] ?? 0;
             const records = batch.filter((r) => (SEVERITY_RANK[r.event.severity] ?? 0) >= min);
             if (records.length === 0) continue;
             try {
-              await sink.write(records);
+              await destination.write(records);
             } catch (err) {
-              this.sinkErrors++;
-              this.rateLimitedWarn(`sink "${sink.name}" failed. ${(err as Error)?.message ?? err}`);
+              this.destinationErrors++;
+              this.rateLimitedWarn(`destination "${destination.name}" failed. ${(err as Error)?.message ?? err}`);
             }
           }
           this.delivered += batch.length;
@@ -87,11 +87,11 @@ export class Pipeline {
     const now = Date.now();
     if (now - this.lastWarn > 60_000) {
       this.lastWarn = now;
-      this.warn(`[lurensic] ${msg} (further sink errors suppressed for 60s)`);
+      this.warn(`[lurensic] ${msg} (further destination errors suppressed for 60s)`);
     }
   }
 
-  /** Wait until everything queued so far has been handed to every sink. */
+  /** Wait until everything queued so far has been handed to every destination. */
   async flush(): Promise<void> {
     while (this.queue.length > 0 || this.draining) {
       await (this.draining ?? this.drain());
@@ -100,16 +100,16 @@ export class Pipeline {
 
   async close(): Promise<void> {
     await this.flush();
-    await Promise.all(this.sinks.map((s) => s.close?.().catch(() => undefined)));
+    await Promise.all(this.destinations.map((s) => s.close?.().catch(() => undefined)));
   }
 }
 
 /**
- * JSON lines on stdout. This is the default sink, and any log shipper can
+ * JSON lines on stdout. This is the default destination. Any log shipper can
  * collect it. On runtimes without stdout, such as Cloudflare Workers, each
  * line goes to `console.log`, which ends up in the platform's logs.
  */
-export function consoleSink(opts: { minSeverity?: Severity; stream?: { write(text: string): unknown } } = {}): Sink {
+export function consoleDestination(opts: { minSeverity?: Severity; stream?: { write(text: string): unknown } } = {}): Destination {
   const stream = opts.stream ?? { write: writeLine };
   return {
     name: 'console',
@@ -161,14 +161,14 @@ async function post(url: URL, body: string, headers: Record<string, string>, tim
  * the header `lurensic-signature: t=<unix>,v1=<hex hmac-sha256(secret, t + "." + body)>`
  * so receivers can reject forged or replayed alerts.
  */
-export function webhookSink(opts: {
+export function webhookDestination(opts: {
   url: string;
   secret?: string;
   minSeverity?: Severity;
   timeoutMs?: number;
   headers?: Record<string, string>;
-}): Sink {
-  const url = assertSafeUrl(opts.url, 'webhookSink');
+}): Destination {
+  const url = assertSafeUrl(opts.url, 'webhookDestination');
   return {
     name: 'webhook',
     minSeverity: opts.minSeverity ?? 'medium',
@@ -208,8 +208,8 @@ export function formatSlack(e: LurensicEvent): string {
 }
 
 /** Sends short, escaped summaries to a Slack incoming webhook. Full events belong in your log store. */
-export function slackSink(opts: { webhookUrl: string; minSeverity?: Severity; timeoutMs?: number }): Sink {
-  const url = assertSafeUrl(opts.webhookUrl, 'slackSink');
+export function slackDestination(opts: { webhookUrl: string; minSeverity?: Severity; timeoutMs?: number }): Destination {
+  const url = assertSafeUrl(opts.webhookUrl, 'slackDestination');
   return {
     name: 'slack',
     minSeverity: opts.minSeverity ?? 'high',
@@ -222,7 +222,7 @@ export function slackSink(opts: { webhookUrl: string; minSeverity?: Severity; ti
 }
 
 /** Call a function for each event. Useful for in-process integrations and tests. */
-export function callbackSink(fn: (event: LurensicEvent, line: string) => void | Promise<void>, minSeverity: Severity = 'info'): Sink {
+export function callbackDestination(fn: (event: LurensicEvent, line: string) => void | Promise<void>, minSeverity: Severity = 'info'): Destination {
   return {
     name: 'callback',
     minSeverity,
@@ -233,17 +233,17 @@ export function callbackSink(fn: (event: LurensicEvent, line: string) => void | 
 }
 
 /**
- * The sink behind the `onDetect` option. It passes detection and session
+ * The destination behind the `onDetect` option. It passes detection and session
  * events, skips Lurensic's own system events, and keeps going when one call
  * fails, so a single bad event never drops the rest of a batch. Lurensic waits
  * at most `timeoutMs` for each call, so a handler that never settles cannot
- * hold up the other sinks. The handler itself keeps running.
+ * hold up the other destinations. The handler itself keeps running.
  */
-export function detectSink(
+export function detectDestination(
   fn: (event: LurensicEvent) => void | Promise<void>,
   minSeverity: Severity = 'low',
   timeoutMs = 5000,
-): Sink {
+): Destination {
   const bounded = (p: Promise<void>): Promise<void> =>
     new Promise<void>((resolve, reject) => {
       const t = setTimeout(() => reject(new Error(`onDetect did not finish within ${timeoutMs} ms`)), timeoutMs);
@@ -271,7 +271,7 @@ export function detectSink(
 }
 
 /** Keeps events in memory for tests and local tooling. */
-export function memorySink(minSeverity: Severity = 'info'): Sink & { events: LurensicEvent[]; lines: string[] } {
+export function memoryDestination(minSeverity: Severity = 'info'): Destination & { events: LurensicEvent[]; lines: string[] } {
   const events: LurensicEvent[] = [];
   const lines: string[] = [];
   return {
@@ -287,3 +287,17 @@ export function memorySink(minSeverity: Severity = 'info'): Sink & { events: Lur
     },
   };
 }
+
+// The names before 0.4.0, kept so existing code keeps working.
+/** @deprecated Renamed to `consoleDestination` in 0.4.0. */
+export const consoleSink = consoleDestination;
+/** @deprecated Renamed to `webhookDestination` in 0.4.0. */
+export const webhookSink = webhookDestination;
+/** @deprecated Renamed to `slackDestination` in 0.4.0. */
+export const slackSink = slackDestination;
+/** @deprecated Renamed to `callbackDestination` in 0.4.0. */
+export const callbackSink = callbackDestination;
+/** @deprecated Renamed to `detectDestination` in 0.4.0. */
+export const detectSink = detectDestination;
+/** @deprecated Renamed to `memoryDestination` in 0.4.0. */
+export const memorySink = memoryDestination;

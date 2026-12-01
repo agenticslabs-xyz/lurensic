@@ -207,7 +207,7 @@ const decoyHits = access.filter((a) => events.some((e) => e.rule === 'decoy.rout
 async function loadDecoys() {
   const file = join(runDir, '.lurensic-secret');
   if (!existsSync(file)) return null;
-  const k = new Lurensic({ secret: readFileSync(file, 'utf8').trim(), mode: 'observe', sinks: [], logger: { warn() {} } });
+  const k = new Lurensic({ secret: readFileSync(file, 'utf8').trim(), mode: 'observe', destinations: [], logger: { warn() {} } });
   const decoys = k.manifest()?.decoys ?? null;
   await k.close();
   return decoys;

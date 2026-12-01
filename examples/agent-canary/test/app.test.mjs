@@ -7,7 +7,7 @@ const quiet = { warn() {} };
 
 async function start(options = {}) {
   const alerts = [];
-  const { app, guard, users } = createApp({ secret: SECRET, alerts, logger: quiet, sinks: [], ...options });
+  const { app, guard, users } = createApp({ secret: SECRET, alerts, logger: quiet, destinations: [], ...options });
   const server = await new Promise((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });

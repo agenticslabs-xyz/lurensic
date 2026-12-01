@@ -6,7 +6,7 @@ shared engine, so an adapter only moves data in and out. The Express adapter is 
 ```mermaid
 flowchart LR
     F["Framework request"] --> AD["Adapter<br/>maps request and response"]
-    AD --> RT["Language runtime<br/>loads the WebAssembly engine,<br/>fails open, runs sinks and enforcers"]
+    AD --> RT["Language runtime<br/>loads the WebAssembly engine,<br/>fails open, runs destinations and enforcers"]
     RT --> CORE["lurensic-core.wasm<br/>same file in every language"]
 ```
 
@@ -14,7 +14,7 @@ Two layers are needed per language.
 
 1. **A runtime**, once per language, such as `@agenticslabs/lurensic` for Node. It loads `lurensic_core.wasm`, calls it
    through the JSON envelope ABI ([DESIGN section 4.1](../DESIGN.md#41-core-abi-v1)), fails open on every error and
-   runs event sinks and enforcers off the request path. Python can use wasmtime, Go wazero, Java Chicory and .NET
+   runs event destinations and enforcers off the request path. Python can use wasmtime, Go wazero, Java Chicory and .NET
    wasmtime.
 2. **An adapter**, once per framework. It maps the framework's request and response to the runtime's calls.
 
@@ -37,7 +37,7 @@ For every request the adapter does the following.
 4. **Capture** the application's own response when `capture` is set. After the response, pass to `response` its status,
    the headers `content-type`, `cache-control` and `location`, the presence of `set-cookie` and the original body
    before decoration. Always pass the status, even without a body.
-5. **Hand off** `events` to the sinks and `contain` entries to the enforcers, outside the request path.
+5. **Hand off** `events` to the destinations and `contain` entries to the enforcers, outside the request path.
 
 Also provide `seal` and `verify` to the application, a kill switch (`LURENSIC_DISABLED`) and a way to read the
 contained list and release a machine.

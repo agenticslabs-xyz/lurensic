@@ -7,7 +7,7 @@
 
 # Lurensic
 
-**Deception-based security for your app and your AI agent.**
+**Deception-based defence against AI-driven attacks.**
 
 An open-source project by [Agentics Labs](https://agenticslabs.xyz).
 
@@ -160,7 +160,7 @@ The [getting started guide](docs/guides/getting-started.md) walks through each s
 ## The event
 
 `onDetect` receives detection and session events at `low` severity and above. Set `detectSeverity` to change the
-floor. Every event also goes to the other sinks, which write JSON lines to stdout by default.
+floor. Every event also goes to your other destinations. By default that is stdout, as JSON lines.
 
 ```json
 {
@@ -223,14 +223,14 @@ flowchart TB
         AD["Framework adapter<br/>Express, Hono or any fetch app"] --> NODE["Runtime<br/>@agenticslabs/lurensic<br/>Node, Bun, Deno, Workers"]
         NODE --> CORE["lurensic-core<br/>Rust engine compiled to WebAssembly"]
         NODE --> CB["onDetect(event)<br/>your code"]
-        NODE --> SINKS["Event sinks<br/>stdout, file, webhook, Slack"]
+        NODE --> DEST["Event destinations<br/>stdout, file, webhook, Slack"]
     end
 ```
 
 | Component | What it is | Where |
 |---|---|---|
 | **lurensic-core** | The detection and deception engine. Rust compiled to WebAssembly with no imports, so it has no clock, network or file access. Every language runs the same engine. | [`crates/lurensic-core`](crates/lurensic-core) |
-| **@agenticslabs/lurensic** | The runtime for Node, Bun, Deno and Cloudflare Workers. Loads the engine, fails open, calls `onDetect` and the sinks off the request path, wraps any `fetch(request)` app with `lurensic(app)` and provides the `lurensic` CLI (`secret`, `doctor`, `verify-log`). | [`packages/node`](packages/node) |
+| **@agenticslabs/lurensic** | The runtime for Node, Bun, Deno and Cloudflare Workers. Loads the engine, fails open, calls `onDetect` and the destinations off the request path, wraps any `fetch(request)` app with `lurensic(app)` and provides the `lurensic` CLI (`secret`, `doctor`, `verify-log`). | [`packages/node`](packages/node) |
 | **@agenticslabs/lurensic-express** | Express middleware. | [`packages/express`](packages/express) |
 | **@agenticslabs/lurensic-hono** | Hono middleware, for Hono on Node, Bun, Deno, Cloudflare Workers and serverless hosts. | [`packages/hono`](packages/hono) |
 | **Demo shop and benchmarks** | An ordinary web shop used to test Lurensic against live AI pentest agents, optionally with planted real bugs. | [`examples/demo-shop`](examples/demo-shop), [`docs/BENCHMARK.md`](docs/BENCHMARK.md) |
@@ -254,11 +254,11 @@ for each framework and ends with `lurensic doctor --json`, so the agent can chec
 
 - **Observe mode by default.** Lurensic only detects. A test proves every response stays **byte-identical** to your app without Lurensic.
 - **Fails open.** A bad config, a missing secret, an internal error or an exception in your `onDetect` or `subject` function lets requests through untouched.
-- **Off the request path.** `onDetect` and the sinks run after the request, in order, so a slow handler never slows a visitor.
+- **Off the request path.** `onDetect` and the destinations run after the request, in order, so a slow handler never slows a visitor.
 - **No fingerprint.** There are no Lurensic headers, cookies or fixed paths. Decoy names, routes and tokens are derived from your deployment secret ([Kerckhoffs's principle](docs/DESIGN.md#7-security-model)). Planted keys and agent canaries are base62 with every character uniformly random. Your secret picks their lengths from public lists of lengths real keys and passwords also have, so an attacker who skips those lengths skips real credentials too. Fake files, decoy records and the decoy API description are assembled from choices your secret makes, so no single string marks every deployment. Sealed IDs have the shape common signing libraries produce. Write the bait comment yourself with `decoys.comment` so its wording appears nowhere in this code.
 - **Logs that can't be turned against you.** Structured JSON with secrets redacted, attacker-controlled fields labelled `untrusted` and a **SHA-256 hash chain** that makes edited or deleted entries detectable.
 - **Fast.** About 40 µs at p50 for inspecting a request and recording its response.
-- **No data leaves your servers** unless your `onDetect` code or a sink sends it.
+- **No data leaves your servers** unless your `onDetect` code or a destination sends it.
 
 ## Benchmarks
 
@@ -301,7 +301,7 @@ machine that trips a wire off from the app and serves it a shadow copy of public
 
 ```
 crates/lurensic-core       The engine, Rust compiled to WebAssembly (detection, decoys, audit log)
-packages/node            @agenticslabs/lurensic, the runtime, fetch adapter, onDetect, event sinks and CLI
+packages/node            @agenticslabs/lurensic, the runtime, fetch adapter, onDetect, event destinations and CLI
 packages/express         @agenticslabs/lurensic-express, the Express middleware
 packages/hono            @agenticslabs/lurensic-hono, the Hono middleware
 examples/demo-shop       The benchmark target and the attacker persona tests

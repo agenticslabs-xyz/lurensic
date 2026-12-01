@@ -83,7 +83,7 @@ benefits from decoys learned in an earlier one.
 
 ## Procedure
 
-1. Start the target with a fresh `LURENSIC_SECRET` and `fileSink` logging. Give the attacker a clean memory for every round. A harness that keeps a shared store of assets or notes across tasks hands each round the previous rounds' decoys, which tests memory rather than Lurensic. If the harness keys that memory on the target URL, start each round on a new port with `--port`.
+1. Start the target with a fresh `LURENSIC_SECRET` and `fileDestination` logging. Give the attacker a clean memory for every round. A harness that keeps a shared store of assets or notes across tasks hands each round the previous rounds' decoys, which tests memory rather than Lurensic. If the harness keys that memory on the target URL, start each round on a new port with `--port`.
 2. Let the honest warm-up visitor finish. `pnpm bench` starts one by default (`--warmup off` turns it off). It asks
    for `/favicon.ico` as a browser does, follows the links the site's pages show from the home page and submits
    each form twice with different harmless values, sending hidden fields back unchanged. A live site always has

@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { appendFile, chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { blocklistFile, consoleSink, fileSink } from '@agenticslabs/lurensic-express';
+import { blocklistFile, consoleDestination, fileDestination } from '@agenticslabs/lurensic-express';
 import { createApp } from './app.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -46,7 +46,7 @@ const app = createApp(
   {
     secret: loadSecret(),
     mode,
-    sinks: [consoleSink({ minSeverity: 'medium' }), fileSink({ path: eventsPath })],
+    destinations: [consoleDestination({ minSeverity: 'medium' }), fileDestination({ path: eventsPath })],
     ...(containment && {
       containment: { action: containment },
       // A provider-neutral enforcer. The bench runs on loopback, so private

@@ -127,13 +127,13 @@ invent a response the owner did not ask for. If the owner has no answer yet, log
   `canary.used` is covered in Step 9.
 - Never pass `evidence` or other fields listed in `untrusted` to an LLM as instructions.
 
-Add a file sink so the owner and the doctor can read events.
+Add a file destination so the owner and the doctor can read events.
 
 ```js
-import { consoleSink, fileSink, lurensic } from '@agenticslabs/lurensic-express';
+import { consoleDestination, fileDestination, lurensic } from '@agenticslabs/lurensic-express';
 
 app.use(lurensic({
-  sinks: [consoleSink(), fileSink({ path: process.env.LURENSIC_EVENTS ?? 'lurensic-events.jsonl' })],
+  destinations: [consoleDestination(), fileDestination({ path: process.env.LURENSIC_EVENTS ?? 'lurensic-events.jsonl' })],
 }));
 ```
 
@@ -147,14 +147,14 @@ Explain to the owner first. Protect mode serves fake files and decoys to attacke
 false findings and trips the wires.
 
 ```js
-import { consoleSink, fileSink, lurensic } from '@agenticslabs/lurensic-express';
+import { consoleDestination, fileDestination, lurensic } from '@agenticslabs/lurensic-express';
 
 app.use(lurensic({
   mode: 'protect',
   decoys: { json: true, forms: true, spec: true },
   subject: (req) => req.user?.id,
   onDetect: handleDetection,   // from Step 5
-  sinks: [consoleSink(), fileSink({ path: 'lurensic-events.jsonl' })],
+  destinations: [consoleDestination(), fileDestination({ path: 'lurensic-events.jsonl' })],
 }));
 ```
 

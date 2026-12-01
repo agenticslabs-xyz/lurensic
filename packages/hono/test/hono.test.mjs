@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Hono } from 'hono';
-import { lurensic, memorySink } from '../dist/index.js';
+import { lurensic, memoryDestination } from '../dist/index.js';
 
 const SECRET = 'hono-adapter-secret-0123456789abcdef-012345';
 const quiet = { warn() {} };
@@ -47,7 +47,7 @@ async function call(app, path, init = {}, ip = '198.51.100.10') {
 }
 
 test('in observe mode every response is identical to the app without Lurensic', async () => {
-  const mem = memorySink();
+  const mem = memoryDestination();
   const attacks = [
     ['/', {}],
     ['/api/me', {}],
@@ -56,7 +56,7 @@ test('in observe mode every response is identical to the app without Lurensic', 
     ['/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"user":"admin","password":{"$ne":null}}' }],
   ];
   const plain = buildApp();
-  const mw = lurensic({ secret: SECRET, mode: 'observe', sinks: [mem], logger: quiet });
+  const mw = lurensic({ secret: SECRET, mode: 'observe', destinations: [mem], logger: quiet });
   const guarded = buildApp(mw);
   for (const [path, init] of attacks) assert.deepEqual(await call(guarded, path, init), await call(plain, path, init), path);
   await mw.lurensic.flush();
@@ -65,7 +65,7 @@ test('in observe mode every response is identical to the app without Lurensic', 
 });
 
 test('protect mode serves bait and decorates responses without breaking their headers', async () => {
-  const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, sinks: [], logger: quiet });
+  const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, destinations: [], logger: quiet });
   const app = buildApp(mw);
   assert.match((await call(app, '/.env')).body, /^PORT=\d+$/m);
   const home = await call(app, '/');
@@ -79,8 +79,8 @@ test('protect mode serves bait and decorates responses without breaking their he
 });
 
 test('c.get("lurensic") seals and verifies values', async () => {
-  const mem = memorySink();
-  const mw = lurensic({ secret: SECRET, sinks: [mem], logger: quiet });
+  const mem = memoryDestination();
+  const mw = lurensic({ secret: SECRET, destinations: [mem], logger: quiet });
   const app = buildApp(mw);
   const { orders } = JSON.parse((await call(app, '/orders')).body);
   assert.notEqual(orders[0], '1043', 'the ID is sealed');
@@ -91,7 +91,7 @@ test('c.get("lurensic") seals and verifies values', async () => {
 });
 
 test('the app can still read a request body that Lurensic inspected', async () => {
-  const app = buildApp(lurensic({ secret: SECRET, mode: 'protect', sinks: [], logger: quiet }));
+  const app = buildApp(lurensic({ secret: SECRET, mode: 'protect', destinations: [], logger: quiet }));
   const body = 'user=admin&password=correct-horse';
   const res = await call(app, '/login', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body });
   assert.equal(res.status, 200);
@@ -100,7 +100,7 @@ test('the app can still read a request body that Lurensic inspected', async () =
 
 test('a contained machine never reaches the routes', async () => {
   const hits = {};
-  const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, sinks: [], logger: quiet });
+  const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, destinations: [], logger: quiet });
   const app = buildApp(mw, hits);
   const home = await call(app, '/', {}, '198.51.100.40');
   await call(app, '/nothing-here', {}, '198.51.100.40');
@@ -119,7 +119,7 @@ test('a contained machine never reaches the routes', async () => {
 
 test('on Workers, settings come from the bindings and background work goes to waitUntil', async () => {
   let waited = 0;
-  const mw = lurensic({ sinks: [], logger: quiet });
+  const mw = lurensic({ destinations: [], logger: quiet });
   const app = buildApp(mw);
   const bindings = { LURENSIC_SECRET: SECRET, LURENSIC_MODE: 'protect' };
   const executionCtx = { waitUntil: (p) => (waited++, p), passThroughOnException() {} };
@@ -141,8 +141,8 @@ const RENDER_CASES = [
 ];
 
 async function addressSeen(options, xff, cf) {
-  const mem = memorySink();
-  const mw = lurensic({ secret: SECRET, mode: 'protect', sinks: [mem], logger: quiet, ...options });
+  const mem = memoryDestination();
+  const mw = lurensic({ secret: SECRET, mode: 'protect', destinations: [mem], logger: quiet, ...options });
   const app = buildApp(mw);
   await app.request('/.env', { headers: { 'x-forwarded-for': xff, 'cf-connecting-ip': cf } }, { incoming: { socket: { remoteAddress: '::1' } } });
   await mw.lurensic.flush();
@@ -168,7 +168,7 @@ test('LURENSIC_PROXY=none turns off the automatic Render setting, and an unknown
   assert.deepEqual(await addressSeen({ env: { RENDER: 'true', LURENSIC_PROXY: 'none' } }, xff, cf), ['::1']);
   assert.deepEqual(await addressSeen({ env: {} }, xff, cf), ['::1'], 'nothing is trusted by default');
   const warnings = [];
-  const mw = lurensic({ secret: SECRET, clientAddress: 'rendr', sinks: [], logger: { warn: (m) => warnings.push(m) } });
+  const mw = lurensic({ secret: SECRET, clientAddress: 'rendr', destinations: [], logger: { warn: (m) => warnings.push(m) } });
   await buildApp(mw).request('/', {}, { incoming: { socket: { remoteAddress: '::1' } } });
   assert.ok(warnings.some((m) => m.includes('"rendr" is not a client address preset')), warnings.join('\n'));
 });

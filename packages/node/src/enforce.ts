@@ -4,7 +4,7 @@
  * to the places that see traffic first, such as a CDN, a WAF, a firewall or
  * a load balancer, so the machine is stopped before it reaches the server.
  *
- * Every enforcer follows the same rules as event sinks.
+ * Every enforcer follows the same rules as event destinations.
  * - It runs off the request path, in batches.
  * - It never blocks or crashes the app. Failures are counted and reported.
  * - By default it only receives public addresses, so a private network,
@@ -153,7 +153,7 @@ export function formatBlocklist(machines: ContainedMachine[], format: BlocklistF
  *
  * The type is `containment.started` or `containment.released`. With `secret`
  * set, requests carry `lurensic-signature: t=<unix>,v1=<hex hmac-sha256(secret, t + "." + body)>`,
- * the same scheme as `webhookSink`. Redirects are never followed.
+ * the same scheme as `webhookDestination`. Redirects are never followed.
  */
 export function webhookEnforcer(opts: {
   url: string;

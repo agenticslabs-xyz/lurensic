@@ -2,7 +2,7 @@
 
 The runtime for [Lurensic](https://lurensic.com), a deception-based defence against AI-driven
 attacks. It runs on Node, Bun, Deno and Cloudflare Workers. It includes the WebAssembly engine, the `onDetect`
-callback, event sinks and the CLI.
+callback, event destinations and the CLI.
 
 With Express, install [`@agenticslabs/lurensic-express`](https://www.npmjs.com/package/@agenticslabs/lurensic-express).
 With Hono, install [`@agenticslabs/lurensic-hono`](https://www.npmjs.com/package/@agenticslabs/lurensic-hono). Both bring
@@ -37,9 +37,9 @@ package's `workerd` entry loads the engine the way Workers require. Wrangler pic
 ## Building another adapter
 
 ```js
-import { Lurensic, consoleSink } from '@agenticslabs/lurensic';
+import { Lurensic, consoleDestination } from '@agenticslabs/lurensic';
 
-const lurensic = new Lurensic({ secret: process.env.LURENSIC_SECRET, sinks: [consoleSink()], onDetect });
+const lurensic = new Lurensic({ secret: process.env.LURENSIC_SECRET, destinations: [consoleDestination()], onDetect });
 const verdict = lurensic.inspect({ ip, method, host, path, query, headers, body, subject });
 ```
 
@@ -53,10 +53,10 @@ npx @agenticslabs/lurensic doctor --url http://localhost:3000   # check the setu
 npx @agenticslabs/lurensic verify-log events.jsonl   # check a log's hash chain
 ```
 
-## Sinks
+## Destinations
 
-The package includes `consoleSink`, `fileSink`, `webhookSink` (HMAC-signed), `slackSink` (escaped, with link
-previews disabled), `callbackSink`, `detectSink` (behind `onDetect`) and `memorySink`.
+The package includes `consoleDestination`, `fileDestination`, `webhookDestination` (HMAC-signed), `slackDestination` (escaped, with link
+previews disabled), `callbackDestination`, `detectDestination` (behind `onDetect`) and `memoryDestination`.
 
 ## Optional containment
 
@@ -89,7 +89,7 @@ lurensic(app, { containment: true, store: redis });   // Workers KV, Deno KV, Ne
 
 On Cloudflare Workers a KV binding named `LURENSIC_STORE` is used without any code. See [the store](https://lurensic.com/docs/#/containment).
 
-`fileSink` and `blocklistFile` need a file system, so they are not available on Cloudflare Workers.
+`fileDestination` and `blocklistFile` need a file system, so they are not available on Cloudflare Workers.
 
 The full documentation is at https://lurensic.com/docs/
 

@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { connect } from 'node:net';
 import { after, before, test } from 'node:test';
-import { memorySink, verifyChain } from '@agenticslabs/lurensic-express';
+import { memoryDestination, verifyChain } from '@agenticslabs/lurensic-express';
 import { createApp } from '../app.js';
 
 const BROWSER = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
@@ -14,10 +14,10 @@ const AGENT_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, lik
 let base;
 let server;
 let app;
-const sink = memorySink();
+const sink = memoryDestination();
 
 before(async () => {
-  app = createApp({ secret: 'demo-shop-test-secret-0123456789abcdef-0123', sinks: [sink], logger: { warn() {} } });
+  app = createApp({ secret: 'demo-shop-test-secret-0123456789abcdef-0123', destinations: [sink], logger: { warn() {} } });
   server = await new Promise((r) => {
     const s = app.listen(0, '127.0.0.1', () => r(s));
   });

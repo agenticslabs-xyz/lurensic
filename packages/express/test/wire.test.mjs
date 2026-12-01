@@ -58,7 +58,7 @@ async function get(base, path, ip, headers = {}) {
 const names = (h) => Object.keys(h).filter((k) => !VOLATILE.has(k)).sort();
 
 async function setUp() {
-  const mw = lurensic({ secret: SECRET, mode: 'protect', logger: quiet, sinks: [], decoys: { spec: true } });
+  const mw = lurensic({ secret: SECRET, mode: 'protect', logger: quiet, destinations: [], decoys: { spec: true } });
   const app = buildApp(mw);
   app.set('trust proxy', true);
   const s = await listen(app);

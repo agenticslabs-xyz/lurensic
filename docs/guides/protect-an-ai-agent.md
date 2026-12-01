@@ -153,8 +153,8 @@ the old secret as `LURENSIC_SECRET_PREVIOUS` (or `previousSecret`) until every p
 leaked before the rotation is still recognised. Its `canary.used` event then has `previous_secret: true`. Lurensic
 has no way to rotate one agent's canary alone, so use a new agent id if you need that.
 
-In development without `LURENSIC_SECRET`, Lurensic uses a temporary secret, so canaries change on every restart and a
-separate process such as a bot makes different ones. Set the secret wherever canaries are made or checked.
+Without `LURENSIC_SECRET`, as in local development, Lurensic uses a temporary secret, so canaries change every time the
+app restarts. Set the same secret wherever canaries are made or checked.
 
 ## Limits
 

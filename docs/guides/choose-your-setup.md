@@ -25,7 +25,7 @@ Start in observe mode, which never changes a response. Switch to protect mode wh
 | [Express on a server](#express-on-a-server) (VPS, Docker, Railway, Fly.io) | `@agenticslabs/lurensic-express` | `app.use(lurensic())` | The server's memory | Yes |
 | [Render](#render) | `@agenticslabs/lurensic-express` or `@agenticslabs/lurensic-hono` | `app.use(lurensic())` | The server's memory, lost when the service sleeps | Yes, on a live Render service with Hono, through its own address and a custom domain on Cloudflare |
 | [Hono on Node, Bun or Deno](#hono-on-node-bun-or-deno) | `@agenticslabs/lurensic-hono` | `app.use(lurensic())` | The server's memory | Yes, with real servers on all three |
-| [Any `fetch` app on Bun or Deno](#any-fetch-app-on-bun-or-deno) | `@agenticslabs/lurensic` | `export default lurensic(app)` | The server's memory | Yes |
+| [Any `fetch` app on Node, Bun or Deno](#any-fetch-app-on-node-bun-or-deno) | `@agenticslabs/lurensic` | `export default lurensic(app)` | The server's memory | Yes |
 | [Cloudflare Workers](#cloudflare-workers) | `@agenticslabs/lurensic-hono` or `@agenticslabs/lurensic` | `app.use(lurensic())` or `export default lurensic(app)` | Each copy of the Worker. A KV store makes it shared | In `wrangler dev`. A live deploy test is next |
 | [AWS Lambda, Vercel and Netlify functions](#aws-lambda-vercel-and-netlify-functions) | `@agenticslabs/lurensic-hono` | `app.use(lurensic())` | Each copy of the function. A store makes it shared | Not yet on these hosts |
 | Next.js, static sites, Vercel Edge | [Not supported](#not-supported) | | | |
@@ -140,7 +140,7 @@ set `clientAddress` as for Express.
 
 **Containment memory** works as for Express.
 
-## Any `fetch` app on Bun or Deno
+## Any `fetch` app on Node, Bun or Deno
 
 Apps without a framework, or with another framework that exposes a `fetch(request)` handler, use the runtime package
 directly.
@@ -158,6 +158,20 @@ async function handler(request) {
 }
 
 export default lurensic(handler);     // Bun and `deno serve` both accept this
+```
+
+On Node, serve it with `@hono/node-server`. Lurensic reads the visitor's address from the connection it passes.
+
+```bash
+npm install @agenticslabs/lurensic @hono/node-server
+```
+
+```js
+import { serve } from '@hono/node-server';
+import { lurensic } from '@agenticslabs/lurensic';
+
+const app = lurensic(handler);
+serve({ fetch: app.fetch, port: 3000 });
 ```
 
 `lurensic()` also accepts an object with a `fetch` method, such as a Hono app or any web-standard router.
@@ -218,8 +232,8 @@ id = "<namespace id>"
 A binding named `LURENSIC_STORE` is used without any code. To use a binding with another name, pass
 `lurensic({ store: (env) => env.MY_KV })`.
 
-**Limits on Workers.** Workers have no file system, so `fileSink` and `blocklistFile` are not available. Use
-`webhookSink`, `callbackSink`, `webhookEnforcer` or `callbackEnforcer` instead. Events go to the console, which ends up
+**Limits on Workers.** Workers have no file system, so `fileDestination` and `blocklistFile` are not available. Use
+`webhookDestination`, `callbackDestination`, `webhookEnforcer` or `callbackEnforcer` instead. Events go to the console, which ends up
 in the Worker's logs. Lurensic needs well under a millisecond of CPU per request, so it fits the free plan's 10 ms limit.
 Static assets that Cloudflare serves without running the Worker never reach Lurensic, which is fine, because they are
 the same for everyone.

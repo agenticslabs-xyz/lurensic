@@ -11,7 +11,7 @@ import { EnforcerPipeline } from './enforce.js';
 import { describeClientAddress, resolveClientAddress } from './address.js';
 import { BUILD_ID, PACKAGE_VERSION } from './build-info.js';
 import { processEnv, hasProcess, randomHex, type Env } from './platform.js';
-import { consoleSink, detectSink, Pipeline } from './sinks.js';
+import { consoleDestination, detectDestination, Pipeline } from './destinations.js';
 import { fetchIndex, parseFetch, parseStored, storeDriver, storeEnforcer, storeKey, withTimeout, type FetchRecord, type StoreDriver } from './store.js';
 
 /** How long a machine's store lookup is remembered before it is checked again. */
@@ -274,9 +274,10 @@ export class Lurensic {
     this.mode = options.mode ?? (envMode === 'protect' || envMode === 'observe' ? envMode : 'observe');
     this.maxBodyBytes = options.maxBodyBytes ?? 16 * 1024;
     this.instanceId = options.instanceId ?? randomHex(6);
-    const sinks = [...(options.sinks ?? [consoleSink()])];
-    if (typeof options.onDetect === 'function') sinks.push(detectSink(options.onDetect, options.detectSeverity));
-    this.pipeline = new Pipeline(sinks, this.warn);
+    // `sinks` is the name before 0.4.0.
+    const destinations = [...(options.destinations ?? options.sinks ?? [consoleDestination()])];
+    if (typeof options.onDetect === 'function') destinations.push(detectDestination(options.onDetect, options.detectSeverity));
+    this.pipeline = new Pipeline(destinations, this.warn);
     this.enabled = options.enabled !== false && !envFlag(env, 'LURENSIC_DISABLED');
     // Containment, decoys, the site and the address setting can come from the
     // environment as well, so a deployment can be configured without code changes.
@@ -854,7 +855,8 @@ export class Lurensic {
       deployment: this.deploymentId,
       events: this.pipeline.delivered,
       dropped: this.pipeline.dropped,
-      sinkErrors: this.pipeline.sinkErrors,
+      destinationErrors: this.pipeline.destinationErrors,
+      sinkErrors: this.pipeline.destinationErrors,
       enforced: this.enforcement.enforced,
       enforcerErrors: this.enforcement.errors,
       storeErrors: this.storeErrors,
@@ -867,7 +869,7 @@ export class Lurensic {
     await Promise.all([this.pipeline.flush(), this.enforcement.flush(), ...this.fetchWrites]);
   }
 
-  /** Flush and close sinks and enforcers. Call this on shutdown. */
+  /** Flush and close destinations and enforcers. Call this on shutdown. */
   async close(): Promise<void> {
     await Promise.all([this.pipeline.close(), this.enforcement.close()]);
   }

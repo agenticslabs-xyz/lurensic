@@ -53,7 +53,7 @@ export interface LurensicEvent {
 }
 
 /**
- * A sink receives batches of events. `line` is the exact JSON line produced by
+ * A destination receives batches of events. `line` is the exact JSON line produced by
  * the core. Write it verbatim to keep the hash chain verifiable.
  */
 export interface EventRecord {
@@ -61,13 +61,17 @@ export interface EventRecord {
   event: LurensicEvent;
 }
 
-export interface Sink {
+/** Somewhere Lurensic sends events, such as stdout, a file, a webhook or Slack. */
+export interface Destination {
   name: string;
-  /** Only events at or above this severity reach the sink. */
+  /** Only events at or above this severity reach the destination. */
   minSeverity: Severity;
   write(records: EventRecord[]): Promise<void>;
   close?(): Promise<void>;
 }
+
+/** @deprecated Renamed to `Destination` in 0.4.0. */
+export type Sink = Destination;
 
 /** Framework-neutral view of an HTTP request. */
 export interface HttpRequest {
@@ -199,7 +203,7 @@ export interface LurensicOptions {
    * as locking an account, blocking an address or alerting someone. It runs
    * off the request path, in order, and an error it throws never reaches a
    * request. Receives `detection` and `session` events at or above
-   * `detectSeverity`. The other sinks still run.
+   * `detectSeverity`. The other destinations still run.
    */
   onDetect?: (event: LurensicEvent) => void | Promise<void>;
   /** The lowest severity passed to `onDetect`. Default `low`. */
@@ -300,7 +304,9 @@ export interface LurensicOptions {
   /** How client IPs appear in events. Default `raw`. */
   ipLogging?: 'raw' | 'hashed' | 'omit';
   /** Where events go. The default writes JSON lines to stdout for `low` and above. */
-  sinks?: Sink[];
+  destinations?: Destination[];
+  /** @deprecated Renamed to `destinations` in 0.4.0. Used only when `destinations` is not set. */
+  sinks?: Destination[];
   /**
    * Cut machines that trip a tripwire off from the application. Off by
    * default. `true` uses the defaults. Also read from LURENSIC_CONTAINMENT (on, shadow or block). Enforced in protect mode only. In
@@ -346,6 +352,9 @@ export interface LurensicStats {
   deployment: string | null;
   events: number;
   dropped: number;
+  /** Deliveries a destination failed. */
+  destinationErrors: number;
+  /** @deprecated Renamed to `destinationErrors` in 0.4.0. The same count. */
   sinkErrors: number;
   /** Machines handed to enforcers. */
   enforced: number;

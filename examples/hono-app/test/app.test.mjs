@@ -9,7 +9,7 @@ const quiet = { warn() {} };
 const from = (ip) => ({ incoming: { socket: { remoteAddress: ip } } });
 
 test('the shop works and Lurensic protects it', async () => {
-  const app = createApp({ secret: SECRET, mode: 'protect', containment: { action: 'block' }, sinks: [], logger: quiet });
+  const app = createApp({ secret: SECRET, mode: 'protect', containment: { action: 'block' }, destinations: [], logger: quiet });
   const products = await app.request('/api/products', {}, from('198.51.100.20'));
   assert.equal(products.status, 200);
   assert.equal((await products.json()).products.length, 3);
@@ -31,7 +31,7 @@ test('the shop works and Lurensic protects it', async () => {
 });
 
 test('the diagnostics route only exists when ECHO_PATH is set', async () => {
-  const app = createApp({ secret: SECRET, sinks: [], logger: quiet });
+  const app = createApp({ secret: SECRET, destinations: [], logger: quiet });
   assert.equal((await app.request('/diag-test', {}, from('198.51.100.21'))).status, 404);
   process.env.ECHO_PATH = 'diag-test';
   try {

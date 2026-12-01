@@ -12,9 +12,12 @@ setEngine(engine);
 
 export * from './universal.js';
 
-export function fileSink(): never {
-  return needsFileSystem('fileSink');
+export function fileDestination(): never {
+  return needsFileSystem('fileDestination');
 }
+
+/** @deprecated Renamed to `fileDestination` in 0.4.0. */
+export const fileSink = fileDestination;
 
 export function blocklistFile(): never {
   return needsFileSystem('blocklistFile');

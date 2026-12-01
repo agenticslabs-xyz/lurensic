@@ -1,6 +1,6 @@
 /**
  * Verify a Lurensic event log's hash chain (see docs/DESIGN.md#audit-log).
- * Works on the raw JSON lines exactly as written by the sinks.
+ * Works on the raw JSON lines exactly as the destinations wrote them.
  */
 import { sha256Hex } from './platform.js';
 

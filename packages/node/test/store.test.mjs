@@ -2,7 +2,7 @@
 // for two copies of an app, or for one app before and after a restart.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { lurensic, memorySink, storeDriver, STORE_HELP } from '../dist/index.js';
+import { lurensic, memoryDestination, storeDriver, STORE_HELP } from '../dist/index.js';
 
 const SECRET = 'store-test-secret-0123456789abcdef-01234567';
 const quiet = { warn() {} };
@@ -61,8 +61,8 @@ const app = (hits) => async (request) => {
 
 function instance(store, extra = {}) {
   const hits = {};
-  const mem = memorySink();
-  const guarded = lurensic(app(hits), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: { action: 'block' }, store, sinks: [mem], logger: quiet, ...extra });
+  const mem = memoryDestination();
+  const guarded = lurensic(app(hits), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: { action: 'block' }, store, destinations: [mem], logger: quiet, ...extra });
   const get = (path, ip) => guarded.fetch(new Request(`https://shop.example.com${path}`), from(ip));
   return { guarded, hits, mem, get };
 }
@@ -175,7 +175,7 @@ test('an unusable store is ignored with a warning, and Lurensic keeps working', 
 test('on Workers, a KV binding named LURENSIC_STORE is used without any code', async () => {
   const kv = fakeKv();
   const bindings = (ip) => ({ LURENSIC_SECRET: SECRET, LURENSIC_MODE: 'protect', LURENSIC_CONTAINMENT: 'block', LURENSIC_STORE: kv, ip });
-  const worker = () => lurensic(app({}), { decoys: { json: true }, sinks: [], logger: quiet });
+  const worker = () => lurensic(app({}), { decoys: { json: true }, destinations: [], logger: quiet });
   // Workers pass the bindings as the second argument and Cloudflare sets CF-Connecting-IP.
   const call = (w, path, ip) => {
     const req = new Request(`https://shop.example.com${path}`, { headers: { 'cf-connecting-ip': ip } });
@@ -193,7 +193,7 @@ test('on Workers, a KV binding named LURENSIC_STORE is used without any code', a
 
 test('store can be a function that picks a binding', async () => {
   const kv = fakeKv();
-  const guarded = lurensic(app({}), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, store: (env) => env.MY_KV, sinks: [], logger: quiet });
+  const guarded = lurensic(app({}), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, store: (env) => env.MY_KV, destinations: [], logger: quiet });
   await guarded.fetch(new Request('https://shop.example.com/'), { MY_KV: kv, remoteAddr: { hostname: '198.51.100.41' } });
   assert.equal(kv.calls.filter((c) => c[0] === 'get').length, 1);
 });
@@ -374,8 +374,8 @@ test('a fetch another site made a browser send is never written to the store', a
 test('with containment off, the store still shares who fetched which file', async () => {
   const kv = fakeKv();
   const plain = (store) => {
-    const mem = memorySink();
-    const guarded = lurensic(app({}), { secret: SECRET, mode: 'protect', store, sinks: [mem], logger: quiet });
+    const mem = memoryDestination();
+    const guarded = lurensic(app({}), { secret: SECRET, mode: 'protect', store, destinations: [mem], logger: quiet });
     return { guarded, mem, get: (path, ip) => guarded.fetch(new Request(`https://shop.example.com${path}`), from(ip)) };
   };
   const a = plain(kv);

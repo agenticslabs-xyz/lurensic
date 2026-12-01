@@ -13,7 +13,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { lurensic, memorySink } from '@agenticslabs/lurensic';
+import { lurensic, memoryDestination } from '@agenticslabs/lurensic';
 
 const required = process.env.STORES_REQUIRED === '1';
 const results = [];
@@ -31,7 +31,7 @@ const credential = (env) => env.split(/[^A-Za-z0-9]+/).find((w) => w.length >= 2
 
 /** Two instances sharing `store`, and what they must agree on. Returns a failure, or nothing. */
 async function shared(store, secret) {
-  const mem = memorySink();
+  const mem = memoryDestination();
   const events = mem.events;
   const make = () =>
     lurensic(app, {
@@ -39,7 +39,7 @@ async function shared(store, secret) {
       mode: 'protect',
       containment: { action: 'block' },
       store,
-      sinks: [mem],
+      destinations: [mem],
       logger: { warn() {} },
     });
   const call = (g, path, ip, init) => g.fetch(new Request(`https://shop.example.com${path}`, init), { remoteAddr: { hostname: ip } });

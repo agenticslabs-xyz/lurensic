@@ -8,7 +8,7 @@ Instructions for AI coding agents and people changing Lurensic itself. To add Lu
 | Path | What it is |
 |---|---|
 | `crates/lurensic-core` | The engine in Rust, compiled to WebAssembly. All detection, deception and containment logic lives here and nowhere else. |
-| `packages/node` | `@agenticslabs/lurensic`, the runtime for Node, Bun, Deno and Workers, the fetch adapter, `onDetect`, sinks and CLI. Also the optional containment extras (enforcers and the store). |
+| `packages/node` | `@agenticslabs/lurensic`, the runtime for Node, Bun, Deno and Workers, the fetch adapter, `onDetect`, destinations and CLI. Also the optional containment extras (enforcers and the store). |
 | `packages/hono` | `@agenticslabs/lurensic-hono`, the Hono middleware |
 | `examples/hono-app` | One app that runs on Node and on Cloudflare Workers, for testing hosts |
 | `packages/express` | `@agenticslabs/lurensic-express`, the Express adapter |
