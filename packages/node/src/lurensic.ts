@@ -10,7 +10,7 @@ import { Core, LurensicCoreError } from './core.js';
 import { EnforcerPipeline } from './enforce.js';
 import { describeClientAddress, resolveClientAddress, type ClientAddressSetting } from './address.js';
 import { BUILD_ID, PACKAGE_VERSION } from './build-info.js';
-import { processEnv, hasProcess, randomHex, type Env } from './platform.js';
+import { processEnv, hasProcess, randomHex, runsManyCopies, type Env } from './platform.js';
 import { consoleDestination, detectDestination, Pipeline } from './destinations.js';
 import { fetchIndex, parseFetch, parseStored, storeDriver, storeEnforcer, storeKey, withTimeout, type FetchRecord, type StoreDriver } from './store.js';
 
@@ -345,12 +345,13 @@ export class Lurensic {
     let secret = options.secret ?? env.LURENSIC_SECRET ?? '';
     if (!secret) {
       // A temporary secret is only for local development. In production, and
-      // on runtimes without a process such as Cloudflare Workers, where every
-      // copy of the app would get a different secret, Lurensic stays off instead.
-      if (env.NODE_ENV === 'production' || !hasProcess()) {
+      // on hosts that run many copies such as Cloudflare Workers, AWS Lambda
+      // and Vercel, every copy would get a different secret, so Lurensic stays
+      // off instead.
+      if (env.NODE_ENV === 'production' || !hasProcess() || runsManyCopies(env)) {
         this.warn(
           '[lurensic] LURENSIC_SECRET is not set, so Lurensic is disabled and requests pass through untouched. ' +
-            'Generate a secret with `npx @agenticslabs/lurensic secret`.',
+            'Generate a secret with `npx @agenticslabs/lurensic secret`. Set the same value on every copy of the app.',
         );
         this.enabled = false;
         return;

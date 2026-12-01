@@ -52,6 +52,40 @@ test('production without a secret disables Lurensic with a clear warning', () =>
   }
 });
 
+test('without a secret, hosts that run many copies keep Lurensic off, as production does', () => {
+  // Each copy would invent its own temporary secret, so bait from one copy would mean nothing to the next.
+  for (const env of [{ AWS_LAMBDA_FUNCTION_NAME: 'shop' }, { VERCEL_ENV: 'production' }, { VERCEL_ENV: 'preview' }]) {
+    const warnings = [];
+    const k = new Lurensic({ env, destinations: [], logger: { warn: (m) => warnings.push(m) } });
+    assert.equal(k.isEnabled, false, JSON.stringify(env));
+    assert.match(warnings[0], /LURENSIC_SECRET is not set/);
+  }
+  // Local development, including a `vercel dev` environment, still gets a temporary secret.
+  for (const env of [{}, { VERCEL_ENV: 'development' }]) {
+    assert.equal(new Lurensic({ env, destinations: [], logger: quiet }).isEnabled, true, JSON.stringify(env));
+  }
+});
+
+test('on Cloudflare Workers, which now have a process object, Lurensic still stays off without a secret and logs JSON through the console', async () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'Cloudflare-Workers' }, configurable: true });
+  const logged = [];
+  const log = console.log;
+  console.log = (line) => logged.push(line);
+  try {
+    assert.equal(new Lurensic({ env: {}, destinations: [], logger: quiet }).isEnabled, false);
+    const { consoleDestination } = await import('../dist/index.js');
+    const k = new Lurensic({ secret: SECRET, mode: 'protect', destinations: [consoleDestination({ minSeverity: 'info' })], logger: quiet });
+    k.inspect({ ip: '198.51.100.9', method: 'GET', host: 'shop.example.com', path: '/.env', query: '', headers: [['user-agent', 'curl/8']] });
+    await k.flush();
+    assert.ok(logged.length > 0 && logged.every((l) => l.startsWith('{"schema":"lurensic.event/v2"')), 'each event is one JSON line on the console');
+  } finally {
+    console.log = log;
+    if (saved) Object.defineProperty(globalThis, 'navigator', saved);
+    else delete globalThis.navigator;
+  }
+});
+
 test('internal faults never escape to the caller', () => {
   const k = new Lurensic({ secret: SECRET, destinations: [], logger: quiet });
   // Simulate a corrupted core.
