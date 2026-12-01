@@ -509,8 +509,9 @@ Events, enforcers and store writes run after the response. A serverless host can
 response is sent, which would hold that work until a later request wakes the copy. The fetch and Hono adapters hand
 it to the host's `waitUntil`. Cloudflare Workers pass one to the handler. Netlify puts one on the context it passes.
 Vercel keeps one in its request context, which the Express adapter uses as well. AWS Lambda has none, so on Lambda the
-adapter finishes the work before it returns the response, for at most 3 seconds. Lambda Web Functions keep their
-server running, so nothing waits there. On Lambda the adapter also creates the engine while the module loads, because
+adapter finishes the work before it returns the response, for at most 3 seconds. When a delivery takes longer, that
+copy stops waiting until it finishes, so a stuck destination never slows later requests. On a Lambda Web Function
+events arrived within a second of the response with no further requests, so nothing waits there. On Lambda the adapter also creates the engine while the module loads, because
 Lambda runs that phase with more CPU than requests get.
 
 ## 9. Operational guarantees (tested)
@@ -546,8 +547,7 @@ The WASM module is about 570 KiB and is compiled once per process.
 
 On AWS Lambda (arm64, Node.js 24, 128 MB, behind a function URL) a cold copy's first request took about 0.3 seconds
 longer with Lurensic than the same Hono app without it, averaged over three cold starts each. Its init phase took
-about 20 ms longer. Warm requests showed no measurable difference. More memory brings more CPU. At 1,769 MB the whole
-first request took about 135 ms.
+about 20 ms longer. Warm requests showed no measurable difference.
 
 The next planned optimisations are a binary envelope and Aho-Corasick matching for the payload tables.
 

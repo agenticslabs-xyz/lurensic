@@ -267,19 +267,21 @@ The adapter that still ships inside Hono, `handle` from `hono/aws-lambda`, works
 
 **The visitor's address.** Nothing is needed. Lurensic reads the source address AWS puts in the request context. That
 works behind a function URL, an API Gateway HTTP API or REST API and an Application Load Balancer. Behind a load
-balancer Lurensic takes the address the load balancer added to `X-Forwarded-For`, never one a client sent.
+balancer Lurensic takes the address the load balancer added to `X-Forwarded-For`, never one a client sent. That
+relies on the load balancer's default setting, which appends to the header.
 
 **Events.** Lambda freezes a function as soon as it returns. Lurensic therefore delivers a request's events before it
 returns the response. A request that raises no event waits for nothing. One that does waits for your destinations, for
-at most 3 seconds. Console output takes almost no time. A webhook adds the time its receiver takes to answer.
+at most 3 seconds. Console output takes almost no time. A webhook adds the time its receiver takes to answer. When a
+delivery takes longer, that copy stops waiting until it finishes, so a stuck destination never slows later requests.
 
-**Cold starts.** Lurensic creates its engine while Lambda loads the function. Lambda gives that phase more CPU than it
-gives requests. At 128 MB a cold copy's first request took about 0.3 seconds longer with Lurensic than without it.
-More memory brings more CPU. At 1,769 MB the whole first request took about 135 ms. Warm requests showed no
-measurable difference.
+**Cold starts.** Lurensic creates its engine while Lambda loads the function, so it reads its settings then. Lambda
+gives that phase more CPU than it gives requests. At 128 MB a cold copy's first request took about 0.3 seconds longer
+with Lurensic than without it. Warm requests showed no measurable difference.
 
 **Containment memory.** Each copy of the function has its own memory. Add a [store](#the-store) so every copy blocks a
-contained machine. Upstash works from any function. ElastiCache needs the function in the same VPC. ElastiCache
+contained machine. Upstash works from any function that can reach the internet. ElastiCache needs the function in
+the same VPC. ElastiCache
 Serverless runs in cluster mode with TLS, so pass an ioredis `Cluster`.
 
 ```js
@@ -322,7 +324,8 @@ visitor's address to `X-Forwarded-For`. Lurensic sees `AWS_LAMBDA_HTTP_ENDPOINT`
 itself. That setting takes the address Lambda added and ignores any a client sent. The
 [startup line](troubleshooting.md#the-startup-line) says when it is in use.
 
-**Events** are delivered as on any server, because a Web Function keeps running between requests.
+**Events** are delivered after the response, as on any server. In our checks they arrived within a second with no
+further requests, so Lurensic does not hold responses on a Web Function.
 
 **Containment memory** works as for [AWS Lambda](#aws-lambda). Each running copy has its own memory. A store shares
 it.
@@ -369,17 +372,16 @@ function goes idle.
 Use Hono on Netlify Functions or on Netlify Edge Functions.
 
 ```bash
-npm install hono @agenticslabs/lurensic-hono @netlify/blobs
+npm install hono @agenticslabs/lurensic-hono
 ```
 
 ```js
 // netlify/functions/app.mjs
 import { Hono } from 'hono';
-import { getStore } from '@netlify/blobs';
 import { lurensic } from '@agenticslabs/lurensic-hono';
 
 const app = new Hono();
-app.use(lurensic({ store: getStore('lurensic') }));
+app.use(lurensic());
 app.get('/', (c) => c.text('Hello'));
 
 export default (request, context) => app.fetch(request, context);
@@ -414,8 +416,18 @@ Lurensic reads it there. A client cannot change it.
 **Events.** Lurensic hands the work after each response to the context's `waitUntil`, so events arrive even when the
 function goes idle.
 
-**Containment memory.** Pass `getStore('lurensic')` from `@netlify/blobs` as the [store](#the-store), as above. It
-needs no setup. We checked the store on Netlify Functions.
+**Containment memory.** When you turn containment on, add Netlify Blobs as the [store](#the-store). It needs no
+setup. We checked it on Netlify Functions.
+
+```bash
+npm install @netlify/blobs
+```
+
+```js
+import { getStore } from '@netlify/blobs';
+
+app.use(lurensic({ containment: true, store: getStore('lurensic') }));
+```
 
 ## The store
 

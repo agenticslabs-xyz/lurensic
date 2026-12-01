@@ -485,6 +485,9 @@ export class FetchGuard {
    * freezes the process once the handler returns, they finish first, for at
    * most FREEZE_FLUSH_MS. Elsewhere the process keeps running, so nothing waits.
    */
+  /** A delivery on AWS Lambda hit FREEZE_FLUSH_MS and has not finished yet. */
+  private stalled = false;
+
   private async finish(k: Lurensic, keep: WaitUntil | undefined): Promise<void> {
     try {
       if (keep) {
@@ -492,9 +495,20 @@ export class FetchGuard {
         return;
       }
       if (!freezesAfterResponse()) return;
+      // A delivery that hit the limit is still running. Waiting for it again
+      // would hold every later response on this copy, events or not.
+      if (this.stalled) return;
       let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([k.flush(), new Promise<void>((r) => (timer = unref(setTimeout(r, FREEZE_FLUSH_MS))))]);
+      const flushed = k.flush();
+      const done = await Promise.race([flushed.then(() => true), new Promise<false>((r) => (timer = unref(setTimeout(() => r(false), FREEZE_FLUSH_MS))))]);
       clearTimeout(timer);
+      if (!done) {
+        const clear = (): void => {
+          this.stalled = false;
+        };
+        this.stalled = true;
+        flushed.then(clear, clear);
+      }
     } catch {
       /* fail open */
     }

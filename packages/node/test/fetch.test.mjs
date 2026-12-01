@@ -317,6 +317,12 @@ test('on AWS Lambda, delivery finishes before the response is returned, for at m
     const took = Date.now() - started;
     assert.equal(res.status, 200);
     assert.ok(took >= 2900 && took < 4500, `a destination that never answers holds the response for about 3 s, took ${took} ms`);
+    // Once a wait has hit the limit, later requests on that copy do not wait for the same stuck delivery.
+    for (const path of ['/', '/.git/config']) {
+      const t0 = Date.now();
+      await hung.fetch(new Request(`https://shop.example.com${path}`), lambda);
+      assert.ok(Date.now() - t0 < 500, `${path} after a stuck delivery took ${Date.now() - t0} ms`);
+    }
 
     // The engine is created when the app loads, so it reads the settings as they were then.
     process.env.LURENSIC_SECRET = SECRET;
