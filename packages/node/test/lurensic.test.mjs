@@ -523,3 +523,16 @@ test('host bait makes the fake .env use the app own names, from options or LUREN
     assert.match(env(k), /=/);
   }
 });
+
+test('the decoy role header asks for the host own role, and a request carrying it trips the wire', () => {
+  const k = new Lurensic({ secret: SECRET, mode: 'protect', decoys: { bait: { roles: ['customer', 'support'] } }, destinations: [], logger: quiet });
+  const d = k.manifest().decoys;
+  assert.equal(d.role, 'support');
+  const v = k.inspect(request({ path: '/account', headers: [['user-agent', 'curl/8.9'], [d.role_header, 'support']] }));
+  assert.ok(v.rules.includes('decoy.header'), String(v.rules));
+  assert.equal(v.state, 'flagged');
+
+  const warnings = [];
+  new Lurensic({ secret: SECRET, mode: 'protect', decoys: { bait: { roles: ['has space'] } }, destinations: [], logger: { warn: (m) => warnings.push(m) } });
+  assert.match(warnings.join('\n'), /decoys\.bait\.roles must list/);
+});

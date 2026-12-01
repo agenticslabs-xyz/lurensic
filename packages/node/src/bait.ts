@@ -69,6 +69,8 @@ export interface BaitPreview {
   added: string[];
   /** Whether the preview used a throwaway secret, so its values differ from the deployed app's. */
   throwawaySecret: boolean;
+  /** The decoy route that wants the role header, the header and the role it asks for. */
+  role: { route: string; header: string; role: string } | null;
 }
 
 /** Build the fake `.env` and the bait comment for `bait`, as the app would serve them. */
@@ -101,6 +103,8 @@ export async function previewBait(
     const page = '<!doctype html><html><body></body></html>';
     const html = k.decorateHtml(k.inspect(req('/')), page, '/');
     const comment = /<!--([\s\S]*?)-->/.exec(html)?.[1]?.trim() ?? null;
+    const d = (k.manifest()?.decoys ?? {}) as { routes?: string[]; role_header?: string; role?: string };
+    const role = d.routes?.[1] && d.role_header && d.role ? { route: d.routes[1], header: d.role_header, role: d.role } : null;
     const served = envNames(env);
     const listed = (bait.env ?? []).filter((n) => !n.toUpperCase().startsWith('LURENSIC_'));
     return {
@@ -109,6 +113,7 @@ export async function previewBait(
       leftOut: listed.filter((n) => !served.includes(n)),
       added: served.filter((n) => !listed.includes(n)),
       throwawaySecret,
+      role,
     };
   } finally {
     await k.close();
@@ -119,6 +124,7 @@ export async function previewBait(
 export function formatPreview(p: BaitPreview, file: string): string {
   const lines = [`Fake .env served at /.env, from ${file}`, '', p.env.trimEnd(), ''];
   if (p.comment) lines.push('Bait comment on the home page', '', `<!-- ${p.comment} -->`, '');
+  if (p.role) lines.push(`The decoy route ${p.role.route} asks for the header ${p.role.header}: ${p.role.role}. Sending that header is a tripwire.`, '');
   if (p.added.length) lines.push(`Added for the tripwires: ${p.added.join(', ')}`);
   if (p.leftOut.length) {
     lines.push(`Left out, because Lurensic has no believable value for them: ${p.leftOut.join(', ')}`);
@@ -127,4 +133,40 @@ export function formatPreview(p: BaitPreview, file: string): string {
     lines.push('', 'LURENSIC_SECRET is not set here, so the values above come from a throwaway secret. The names and layout match your app.');
   }
   return lines.join('\n') + '\n';
+}
+
+export interface RoleTable {
+  /** The decoy role header. */
+  header: string;
+  /** Each role and the decoy routes it may call. */
+  roles: Record<string, string[]>;
+}
+
+/** Names for the table, so it reads like the app's own code. */
+const TABLE_NAMES = ['ACCESS', 'ROLE_ROUTES', 'ACCESS_MAP', 'PERMISSIONS'];
+
+/**
+ * A role table for the app's own frontend code, which names the decoy role header and the decoy routes each
+ * role may call. An agent that reads the bundle and forges the header trips the wire. The routes and header
+ * come from the secret, so the table needs the app's LURENSIC_SECRET.
+ */
+export async function roleTable(o: { secret: string; bait?: Bait }): Promise<RoleTable> {
+  const k = new Lurensic({ secret: o.secret, mode: 'protect', decoys: o.bait ? { bait: o.bait } : {}, destinations: [], logger: { warn() {}, info() {} } });
+  try {
+    const d = (k.manifest()?.decoys ?? {}) as { routes?: string[]; role_header?: string; role?: string };
+    if (!d.routes?.length || !d.role_header || !d.role) throw new Error('The engine did not start, so there is no role table. Check LURENSIC_SECRET.');
+    const plain = o.bait?.roles?.find((r) => r !== d.role) ?? 'member';
+    return { header: d.role_header, roles: { [plain]: [d.routes[0]!], [d.role]: [...d.routes] } };
+  } finally {
+    await k.close();
+  }
+}
+
+/** The role table as a JavaScript module to paste into the app's frontend code. */
+export function formatRoleTable(t: RoleTable): string {
+  const name = TABLE_NAMES[[...t.header].reduce((n, c) => n + c.charCodeAt(0), 0) % TABLE_NAMES.length];
+  const roles = Object.entries(t.roles).map(
+    ([role, routes]) => `    ${/^[a-z_][a-z0-9_]*$/i.test(role) ? role : JSON.stringify(role)}: [${routes.map((r) => `'${r}'`).join(', ')}],`,
+  );
+  return [`export const ${name} = {`, `  header: '${t.header}',`, '  roles: {', ...roles, '  },', '};', ''].join('\n');
 }

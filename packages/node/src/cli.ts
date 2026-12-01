@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 // Import through the package entry, which loads the engine. Importing doctor.js
 // directly gives a Lurensic with no engine, and the doctor then reports a broken
 // install on every machine.
-import { BAIT_FILE, formatChecks, formatPreview, initBait, previewBait, readBait, runDoctor, verifyChain } from './index.js';
+import { BAIT_FILE, formatChecks, formatPreview, formatRoleTable, initBait, previewBait, readBait, roleTable, runDoctor, verifyChain } from './index.js';
 
 const HELP = `Lurensic command line tool. Deception-based defence against AI-driven attacks.
 
@@ -23,6 +23,8 @@ Commands
   lurensic bait preview        Print the fake .env and bait comment your app will serve
       --file <file>          Read this bait file instead of lurensic.bait.json
       --site <host>          Your public host name, as LURENSIC_SITE
+  lurensic bait snippet        Print a role table for your frontend code that names the decoy role header
+      --file <file>          Read this bait file instead of lurensic.bait.json
   lurensic verify-log <file>   Verify the hash chain of a Lurensic JSON-lines event log
   lurensic help                Show this help
 `;
@@ -79,7 +81,19 @@ async function main(): Promise<void> {
         process.stdout.write(formatPreview(preview, file));
         return;
       }
-      process.stderr.write('Use lurensic bait init or lurensic bait preview.\n');
+      if (args[0] === 'snippet') {
+        const secret = process.env.LURENSIC_SECRET;
+        if (!secret) {
+          process.stderr.write('lurensic bait snippet needs the app\'s LURENSIC_SECRET, because the routes and the header come from it.\n');
+          process.exitCode = 2;
+          return;
+        }
+        const file = values.file ?? BAIT_FILE;
+        const bait = values.file || existsSync(file) ? readBait(file) : undefined;
+        process.stdout.write(formatRoleTable(await roleTable({ secret, bait })));
+        return;
+      }
+      process.stderr.write('Use lurensic bait init, lurensic bait preview or lurensic bait snippet.\n');
       process.exitCode = 2;
       return;
     }

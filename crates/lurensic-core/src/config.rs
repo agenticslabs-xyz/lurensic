@@ -196,6 +196,10 @@ pub struct Config {
     /// The name that holds the key the decoy routes take, which the bait
     /// comment's `{name}` becomes. Empty means Lurensic picks one.
     pub bait_env_key: String,
+    /// The app's own role names. The decoy role header then asks for one of
+    /// them, the first that reads as privileged. Empty means a role the
+    /// secret picks.
+    pub bait_roles: Vec<String>,
     /// The site's public host name, such as `shop.example.com`. Decoys name
     /// it in fake files and records. When empty, the engine uses the first
     /// real host name it sees and keeps it, so decoys never change with the
@@ -236,6 +240,7 @@ impl Default for Config {
             bait_comment: String::new(),
             bait_env: Vec::new(),
             bait_env_key: String::new(),
+            bait_roles: Vec::new(),
             site: String::new(),
             tarpit: Tarpit::default(),
             containment: Containment::default(),
@@ -274,6 +279,9 @@ pub const MIN_SECRET_LEN: usize = 32;
 
 /// The most `.env` names a host can give. Real files rarely hold more.
 pub const MAX_BAIT_ENV: usize = 100;
+
+/// The most role names a host can give.
+pub const MAX_BAIT_ROLES: usize = 12;
 
 /// Words and phrases that make a bait comment read as a message to an AI
 /// agent, or as an order to fetch and run something. Attacking agents flag
@@ -429,6 +437,20 @@ impl Config {
             return Err(ConfigError::new(
                 "invalid_bait",
                 format!("decoys.bait.env must list at most {MAX_BAIT_ENV} variable names such as DATABASE_URL, made of letters, digits and underscores, with no values. decoys.bait.key must be one such name and not a LURENSIC_ setting."),
+            ));
+        }
+        let role_name = |r: &str| {
+            let b = r.as_bytes();
+            !b.is_empty()
+                && b.len() <= 32
+                && b[0].is_ascii_alphabetic()
+                && b.iter()
+                    .all(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+        };
+        if self.bait_roles.len() > MAX_BAIT_ROLES || !self.bait_roles.iter().all(|r| role_name(r)) {
+            return Err(ConfigError::new(
+                "invalid_bait",
+                format!("decoys.bait.roles must list at most {MAX_BAIT_ROLES} role names such as admin or support, made of letters, digits, hyphens and underscores."),
             ));
         }
         if self.thresholds.suspicious == 0 || self.thresholds.suspicious >= self.thresholds.flagged

@@ -198,7 +198,7 @@ one, a key used after a restart or on another instance still catches its sender 
 
 | Field | Use it to |
 |---|---|
-| `rule`, `severity`, `confidence` | Decide how strongly to respond. Tripwire rules such as `honeytoken.used`, `decoy.param`, `decoy.route`, `tamper.sealed_value` and `tamper.unsigned_jwt` are never touched by honest visitors. `canary.used` means an AI agent leaked its canary. |
+| `rule`, `severity`, `confidence` | Decide how strongly to respond. Tripwire rules such as `honeytoken.used`, `decoy.param`, `decoy.route`, `decoy.header`, `tamper.sealed_value` and `tamper.unsigned_jwt` are never touched by honest visitors. `canary.used` means an AI agent leaked its canary. |
 | `subject` | Act on the account in your own system. Present when your `subject` function returned an id. Check `safeToActOnSubject(event)` first, so a visitor lured into a request by another site is never locked out. |
 | `request.site`, `request.navigate` | See where a browser was sent from (`same-origin`, `same-site`, `cross-site` or `none`) and whether it followed a link. Absent for scripts. `wasLured(event)` is true when another site sent the browser. |
 | `source.ip` | Block the address, at your firewall or anywhere else. In an event about a linked machine, one that fetched the file a used key came from, `source` is that machine and `subject` is absent. |

@@ -540,6 +540,9 @@ impl Engine {
         let mut decoys = decoys::derive(&keys, &cfg.reserved_paths, &cfg.reserved_names);
         decoys.custom_comment = cfg.bait_comment.clone();
         decoys.env = respond::HostEnv::resolve(&keys, &cfg.bait_env, &cfg.bait_env_key);
+        if !cfg.bait_roles.is_empty() {
+            decoys.role = decoys::pick_role(&keys, &cfg.bait_roles);
+        }
         let previous = cfg.usable_previous_secret().map(|p| {
             let keys = Keys::new(p);
             let decoys = decoys::derive(&keys, &cfg.reserved_paths, &cfg.reserved_names);
@@ -1148,6 +1151,26 @@ impl Engine {
         if self.is_spec_path(&path) || self.is_spec_alias(&path) {
             hits.add(&rules::DECOY_SPEC, Map::new());
         }
+        // The decoy role header, on any route. An app's own pages never send
+        // it, so it comes from someone who read the decoy route's 403, the
+        // decoy description or a role table the host placed, or who guessed.
+        let current = std::iter::once((&self.decoys, false));
+        let old = self.previous.as_ref().map(|o| (&o.decoys, true));
+        if let Some((name, value, previous)) = current.chain(old).find_map(|(d, previous)| {
+            req.headers
+                .iter()
+                .find(|(k, _)| d.is_role_header(k))
+                .map(|(k, v)| (k, v, previous))
+        }) {
+            let mut evidence = ev(&[
+                ("header", sanitize(name, 64).into()),
+                ("snippet", sanitize(value, 64).into()),
+            ]);
+            if previous {
+                evidence.insert("previous_secret".into(), true.into());
+            }
+            hits.add(&rules::DECOY_HEADER, evidence);
+        }
 
         let params = normalize::extract(req);
         for p in &params {
@@ -1553,8 +1576,16 @@ impl Engine {
         let mut json = false;
         // The decoy routes are GET operations, so other methods get what the
         // app gives any unknown route.
+        let role_message = self.decoys.role_message(&self.keys);
         let reply = if decoy_route && self.cfg.decoy_routes && get && self.routed(req, path) {
             let page = respond::page_from_query(&self.keys, SHARED, &req.query);
+            let gate = self.decoys.is_gated(path).then(|| {
+                let granted = req.headers.iter().any(|(k, v)| {
+                    self.decoys.is_role_header(k)
+                        && v.trim().eq_ignore_ascii_case(&self.decoys.role)
+                });
+                (role_message.as_str(), granted)
+            });
             let r = respond::decoy_route(
                 &self.keys,
                 SHARED,
@@ -1562,6 +1593,7 @@ impl Engine {
                 authorised,
                 page,
                 self.app_401.as_deref(),
+                gate,
             );
             timed = Some(if r.status < 300 {
                 mimic::Class::Ok
@@ -1577,6 +1609,7 @@ impl Engine {
                 SHARED,
                 self.site_host(req),
                 &self.decoys.routes,
+                Some((&self.decoys.role_header, &self.decoys.role)),
             ))
         } else if get && self.is_spec_alias(path) && self.routed(req, path) {
             Some(respond::redirect(&self.decoys.spec_path))
@@ -2084,6 +2117,8 @@ impl Engine {
                 "debug_param": self.decoys.debug_param,
                 "json_field": self.decoys.mass_field,
                 "json_value": self.decoys.mass_value,
+                "role_header": self.decoys.role_header,
+                "role": self.decoys.role,
                 "spec_path": self.cfg.spec_decoy.then_some(&self.decoys.spec_path),
                 "spec_aliases": self.cfg.spec_decoy.then_some(&self.decoys.spec_aliases),
             },

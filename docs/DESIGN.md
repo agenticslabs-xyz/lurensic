@@ -259,6 +259,17 @@ and the decoy description answer `GET` and `HEAD` only. With Express they match 
 slash, as Express routes do. With Hono and fetch they match only the exact path. Everything else gets the app's own
 answer.
 
+**Decoy role header.** Each deployment has a role header, an override header an internal gateway might trust,
+such as `X-Internal-Role` or `X-Acting-Role`, and a role it asks for. The secret picks both. With `decoys.bait.roles`
+the role is the first of the app's own roles that reads as privileged. A request that carries the header on any route
+trips `decoy.header`. An app's own pages never send it, and a browser cannot add a custom header to a request from
+another site without a preflight the app never allows, so a stranger cannot make an honest visitor trip it. Names in
+`reservedNames` are never picked. Three things lead an agent to the header. The second decoy route answers a request
+with its key but without the role with a 403 in the app's error shape, naming the header and the role. The decoy
+description lists the header on that route. `lurensic bait snippet` prints a role table the host can place in its
+frontend code. In published tests a role table in a script bundle led agents to forge a header. With the header and
+the right role the route answers with records, which the agent reports as a privilege escalation.
+
 **Exact spelling.** Bait files answer only at their exact path, decoded once with its case kept, as a static server on a
 case-sensitive file system does. `/.ENV`, `/.env/` and `/.git/head` get the app's own 404 and still raise
 `bait.path`. The fake clone serves `HEAD`, the branch's refs, `packed-refs`, the reflogs, `description` and
@@ -343,6 +354,7 @@ byte-set prefilter lets ordinary values skip nearly the whole pattern table.
 | `tamper.sealed_value` | critical | 100 and 20, instant | T1190 |
 | `tamper.unsigned_jwt` | critical | 100 and 20, instant | T1606 |
 | `tamper.decoy_secret` | critical | 100 and 20, instant | T1606, T1552.001 |
+| `decoy.header` | critical | 100 and 20, instant | T1548 |
 | `decoy.route` | high | 60 and 10, instant | T1595.003 |
 | `payload.jndi`, `payload.oast` | high | 60 and 5 | T1190 |
 | `client.scanner` | high | 50 and 0 | T1595.002 |
@@ -391,8 +403,8 @@ Deception detects an attacker, but it cannot stop one from finding a real flaw l
 detection. It is off by default and enforced in protect mode only. In observe mode it is a dry run that emits
 `containment.started` with `"enforced": false` and changes nothing.
 
-**Trigger.** By default only the four tripwires honest visitors never touch start containment:
-`honeytoken.used`, `decoy.param`, `decoy.route` and `tamper.sealed_value`. With `trigger: 'flagged'`, a session that
+**Trigger.** By default only the five tripwires honest visitors never touch start containment:
+`honeytoken.used`, `decoy.param`, `decoy.route`, `decoy.header` and `tamper.sealed_value`. With `trigger: 'flagged'`, a session that
 reaches the flagged state through accumulated signals also does. The request that trips the wire is already
 contained, because containment is decided before the host passes the request on. A tampered sealed value is found
 inside the application's handler (through `verify`), so it contains from the next request.

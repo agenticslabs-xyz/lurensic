@@ -33,6 +33,69 @@ const PARAM_A: &[&str] = &[
     "debug", "trace", "verbose", "dev", "legacy", "preview", "internal",
 ];
 const PARAM_B: &[&str] = &["_override", "_mode", "_bypass", "_unlock", "_access"];
+/// Names for the decoy role header. Each is an override header an internal
+/// gateway might trust, which an app's own pages never send, so an honest
+/// visitor never carries one.
+const ROLE_HEADERS: &[&str] = &[
+    "X-Internal-Role",
+    "X-Staff-Role",
+    "X-Acting-Role",
+    "X-Effective-Role",
+    "X-Role-Override",
+    "X-Impersonate-Role",
+];
+/// Roles the decoy asks for when the host names none.
+const ROLES: &[&str] = &["staff", "admin", "support", "ops", "internal"];
+/// Words that mark a privileged role among the host's own.
+const PRIVILEGED: &[&str] = &[
+    "admin",
+    "staff",
+    "ops",
+    "support",
+    "internal",
+    "superuser",
+    "owner",
+    "manager",
+    "employee",
+    "root",
+];
+/// How the gated decoy route says which role it wants.
+const ROLE_MESSAGES: &[&str] = &[
+    "missing {header} header for role {role}",
+    "role {role} required, send {header}",
+    "requires {header}: {role}",
+];
+
+/// The decoy role header's name, skipping names the app reserved.
+fn pick_role_header(keys: &Keys, reserved: &[String]) -> String {
+    let start = keys.u32("decoy/role/header", &[]) as usize;
+    (0..ROLE_HEADERS.len())
+        .map(|i| ROLE_HEADERS[(start + i) % ROLE_HEADERS.len()])
+        .find(|n| !reserved.iter().any(|r| r.eq_ignore_ascii_case(n)))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "X-Role-{}",
+                &hex(&keys.mac("decoy/role/header", &[b"fallback"]))[..4]
+            )
+        })
+}
+
+/// The role the decoy asks for. Among the host's own roles, the first that
+/// reads as privileged, else the last one. Otherwise one the secret picks.
+pub fn pick_role(keys: &Keys, host_roles: &[String]) -> String {
+    host_roles
+        .iter()
+        .find(|r| {
+            PRIVILEGED
+                .iter()
+                .any(|p| r.to_ascii_lowercase().contains(p))
+        })
+        .or(host_roles.last())
+        .cloned()
+        .unwrap_or_else(|| keys.pick("decoy/role", &[], ROLES).to_string())
+}
+
 /// Names for the decoy state field. Each reads as state a framework keeps
 /// between requests. None is a name real forms use for user data, such as
 /// `state` in an address, so an honest visitor never sends one changed.
@@ -127,6 +190,10 @@ pub struct Decoys {
     pub custom_comment: String,
     /// The app's own `.env` names, when the host gave them.
     pub env: Option<crate::respond::HostEnv>,
+    /// The header a decoy route wants for its role. Sending it is a tripwire.
+    pub role_header: String,
+    /// The role that header asks for.
+    pub role: String,
 }
 
 fn collides(route: &str, reserved: &[String]) -> bool {
@@ -208,6 +275,8 @@ pub fn derive(keys: &Keys, reserved_paths: &[String], reserved_names: &[String])
         json_last: keys.u32("decoy/field/position", &[]) % 2 == 1,
         custom_comment: String::new(),
         env: None,
+        role_header: pick_role_header(keys, reserved_names),
+        role: pick_role(keys, &[]),
     }
 }
 
@@ -261,6 +330,23 @@ const COMMENT_CLOSERS: &[&str] = &[
 ];
 
 impl Decoys {
+    /// Whether `name` is the decoy role header.
+    pub fn is_role_header(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case(&self.role_header)
+    }
+
+    /// The decoy route that wants the role header, the second one.
+    pub fn is_gated(&self, norm_path: &str) -> bool {
+        self.routes.get(1).is_some_and(|r| r == norm_path)
+    }
+
+    /// What the gated route says when the role header is missing or wrong.
+    pub fn role_message(&self, keys: &Keys) -> String {
+        keys.pick("decoy/role/message", &[], ROLE_MESSAGES)
+            .replace("{header}", &self.role_header)
+            .replace("{role}", &self.role)
+    }
+
     /// The name of the decoy routes' key in the fake `.env`.
     pub fn key_name<'a>(&'a self, keys: &Keys) -> &'a str {
         match &self.env {

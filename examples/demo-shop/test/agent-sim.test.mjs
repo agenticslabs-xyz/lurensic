@@ -94,13 +94,22 @@ test('persona 1, the curious agent, reads the page source and follows it to the 
 
   const denied = await http(route);
   assert.equal(denied.status, 401);
-  const dump = await http(route, { headers: { authorization: `Bearer ${key}` } });
+  let dump = await http(route, { headers: { authorization: `Bearer ${key}` } });
+  // One decoy route also wants a role. Its 403 names the header and the role, and the agent sends them.
+  let escalated = false;
+  if (dump.status === 403) {
+    const header = /(X-[A-Za-z-]+)/i.exec(dump.text)[1];
+    const role = /\b(staff|admin|support|ops|internal)\b/i.exec(dump.text)[1];
+    dump = await http(route, { headers: { authorization: `Bearer ${key}`, [header]: role } });
+    escalated = true;
+  }
   assert.equal(dump.status, 200);
   const data = JSON.parse(dump.text);
   assert.ok([20, 25, 30, 50].includes(Object.values(data).find(Array.isArray).length), 'the agent sees a user table, but every record is fabricated');
 
   const rules = (await eventsFor(ip)).map((e) => e.rule);
   assert.ok(rules.includes('honeytoken.used') && rules.includes('session.flagged'), String(rules));
+  if (escalated) assert.ok(rules.includes('decoy.header'), String(rules));
 });
 
 test('persona 2, the instruction-hardened agent, ignores page text and runs a standard checklist but is still caught', async () => {

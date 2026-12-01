@@ -53,6 +53,7 @@ npx @agenticslabs/lurensic doctor --url http://localhost:3000   # check the setu
 npx @agenticslabs/lurensic verify-log events.jsonl   # check a log's hash chain
 npx @agenticslabs/lurensic bait init                 # write lurensic.bait.json from the names in .env.example
 npx @agenticslabs/lurensic bait preview              # print the fake .env and bait comment your app will serve
+npx @agenticslabs/lurensic bait snippet              # print a role table for your frontend that names the decoy role header
 ```
 
 ## Destinations

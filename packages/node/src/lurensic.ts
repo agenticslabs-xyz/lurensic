@@ -239,6 +239,7 @@ function buildCoreConfig(o: LurensicOptions, secret: string, mode: Mode, previou
   if (d.bait) {
     cfg.bait_env = d.bait.env ?? [];
     if (d.bait.key) cfg.bait_env_key = d.bait.key;
+    if (d.bait.roles) cfg.bait_roles = d.bait.roles;
   }
   if (o.site) cfg.site = o.site;
   if (d.reservedPaths) cfg.reserved_paths = d.reservedPaths;

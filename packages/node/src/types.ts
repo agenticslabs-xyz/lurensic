@@ -80,6 +80,11 @@ export interface Bait {
   env?: string[];
   /** The name that holds the decoy routes' key, such as `INTERNAL_API_KEY`. */
   key?: string;
+  /**
+   * The app's own role names, such as `customer` and `support`, at most 12. The decoy role header then asks for
+   * the first that reads as privileged.
+   */
+  roles?: string[];
 }
 
 export interface HttpRequest {
@@ -314,7 +319,7 @@ export interface LurensicOptions {
     routes?: boolean;
     /** Real paths decoy routes must never use (e.g. `['/api/internal']`). */
     reservedPaths?: string[];
-    /** Real field/parameter names decoys must never use. */
+    /** Real field, parameter and header names decoys must never use, such as a role header the app's own frontend sends. */
     reservedNames?: string[];
   };
   /** Slow down flagged sessions (protect mode). Default off. */

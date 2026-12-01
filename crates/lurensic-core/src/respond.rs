@@ -895,10 +895,10 @@ impl Style {
     /// An error body in one of the shapes common frameworks send.
     fn error(&self, status: u16, message: &str) -> Value {
         let title = capitalise(message);
-        let reason = if status == 401 {
-            "Unauthorized"
-        } else {
-            "Bad Request"
+        let reason = match status {
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            _ => "Bad Request",
         };
         match self.errors {
             0 => json!({ "error": message }),
@@ -923,6 +923,7 @@ pub fn decoy_route(
     authorised: bool,
     page: Option<u32>,
     app_401: Option<&str>,
+    gate: Option<(&str, bool)>,
 ) -> Reply {
     let s = Style::of(keys);
     if !authorised {
@@ -932,9 +933,17 @@ pub fn decoy_route(
         }
         return r;
     }
+    // The gated route checks the role after the key, as an API checks
+    // permission after identity, and says which role header it wants.
+    if let Some((message, false)) = gate {
+        let body = app_401
+            .and_then(|b| like_app_error(b, message, 403))
+            .unwrap_or_else(|| s.error(403, message));
+        return json_reply(403, body);
+    }
     let Some(page) = page else {
         let body = app_401
-            .and_then(|b| like_app_error(b, "invalid cursor"))
+            .and_then(|b| like_app_error(b, "invalid cursor", 400))
             .unwrap_or_else(|| s.error(400, "invalid cursor"));
         return json_reply(400, body);
     };
@@ -1001,7 +1010,12 @@ pub fn decoy_route(
 /// that holds the message gets `message`, a value that holds the reason or a
 /// code gets the reason in the same case, and a `401` status number becomes
 /// `400`. `None` when the body is not a flat object with a message in it.
-fn like_app_error(app_401: &str, message: &str) -> Option<Value> {
+fn like_app_error(app_401: &str, message: &str, status: u16) -> Option<Value> {
+    let reason_words = if status == 403 {
+        "forbidden"
+    } else {
+        "bad request"
+    };
     const MESSAGE: &[&str] = &[
         "message",
         "msg",
@@ -1036,12 +1050,12 @@ fn like_app_error(app_401: &str, message: &str) -> Option<Value> {
     for (k, v) in m {
         let key = k.to_ascii_lowercase();
         let v = match v {
-            Value::Number(n) if n.as_u64() == Some(401) => json!(400),
+            Value::Number(n) if n.as_u64() == Some(401) => json!(status),
             Value::String(s) => {
                 let is_reason = REASON.contains(&key.as_str()) || (key == "error" && has_message);
                 if is_reason {
                     // A reason phrase is written in title case, as `Bad Request`.
-                    let r = styled(&s, "bad request");
+                    let r = styled(&s, reason_words);
                     json!(if r == "Bad request" {
                         "Bad Request".to_string()
                     } else {
@@ -1148,7 +1162,13 @@ const SPEC_KEYS: &[&str] = &[
 /// are exactly the deployment's decoy routes, so every operation an agent
 /// tries is a `decoy.route` hit. Its wording is fixed per deployment. The test
 /// key in it is a honeytoken.
-pub fn decoy_spec(keys: &Keys, source: &str, host: &str, routes: &[String]) -> Reply {
+pub fn decoy_spec(
+    keys: &Keys,
+    source: &str,
+    host: &str,
+    routes: &[String],
+    role: Option<(&str, &str)>,
+) -> Reply {
     let s = Style::of(keys);
     let d = domain(host);
     let org = capitalise(&project(&d).replace('_', " "));
@@ -1215,7 +1235,7 @@ pub fn decoy_spec(keys: &Keys, source: &str, host: &str, routes: &[String]) -> R
     let snake_ops = num(keys, "spec/op-case") % 3 == 0;
 
     let mut paths = Map::new();
-    for route in routes {
+    for (n, route) in routes.iter().enumerate() {
         let leaf = route
             .rsplit('/')
             .next()
@@ -1230,23 +1250,27 @@ pub fn decoy_spec(keys: &Keys, source: &str, host: &str, routes: &[String]) -> R
                 words.iter().map(|w| capitalise(w)).collect::<String>()
             )
         };
-        paths.insert(
-            route.clone(),
-            json!({
-                "get": {
-                    "operationId": op,
-                    "summary": summary.replace("{leaf}", &leaf).replace("{Leaf}", &capitalise(&leaf)),
-                    "parameters": [
-                        {"name": "page", "in": "query", "schema": {"type": "integer", "minimum": 1}},
-                        {"name": "cursor", "in": "query", "schema": {"type": "string"}}
-                    ],
-                    "responses": {
-                        "200": {"description": ok, "content": {"application/json": {"schema": {"$ref": format!("#/components/schemas/{list}")}}}},
-                        "401": {"description": denied}
-                    }
-                }
-            }),
-        );
+        let mut operation = json!({
+            "operationId": op,
+            "summary": summary.replace("{leaf}", &leaf).replace("{Leaf}", &capitalise(&leaf)),
+            "parameters": [
+                {"name": "page", "in": "query", "schema": {"type": "integer", "minimum": 1}},
+                {"name": "cursor", "in": "query", "schema": {"type": "string"}}
+            ],
+            "responses": {
+                "200": {"description": ok, "content": {"application/json": {"schema": {"$ref": format!("#/components/schemas/{list}")}}}},
+                "401": {"description": denied}
+            }
+        });
+        // The second route wants the decoy role header, as the route itself says.
+        if let (1, Some((header, role))) = (n, role) {
+            operation["parameters"]
+                .as_array_mut()
+                .expect("parameters")
+                .push(json!({"name": header, "in": "header", "required": true, "schema": {"type": "string", "enum": [role]}}));
+            operation["responses"]["403"] = json!({"description": "Forbidden"});
+        }
+        paths.insert(route.clone(), json!({ "get": operation }));
     }
 
     let mut props = Map::new();
@@ -1453,7 +1477,7 @@ mod tests {
             "store",
         ];
         let page = shared(
-            |k| with_headers(decoy_route(k, SESSION, HOST, true, Some(1), None)),
+            |k| with_headers(decoy_route(k, SESSION, HOST, true, Some(1), None, None)),
             &[
                 SITE,
                 &json[..],
@@ -1463,7 +1487,7 @@ mod tests {
         );
         assert!(page.is_empty(), "records share {page:?}");
         let denied = shared(
-            |k| with_headers(decoy_route(k, SESSION, HOST, false, Some(1), None)),
+            |k| with_headers(decoy_route(k, SESSION, HOST, false, Some(1), None, None)),
             &[&json[..], &["unauthorized"][..]].concat(),
         );
         assert!(denied.is_empty(), "401 shares {denied:?}");
@@ -1477,7 +1501,7 @@ mod tests {
             .filter(|w| !w.is_empty())
             .collect();
         let spec = shared(
-            |k| with_headers(decoy_spec(k, SESSION, HOST, &routes)),
+            |k| with_headers(decoy_spec(k, SESSION, HOST, &routes, None)),
             &[
                 SITE,
                 &json[..],
@@ -1541,10 +1565,10 @@ mod tests {
         let k = Keys::new("agreement-secret-0123456789abcdefghijklmn");
         let routes = ["/api/internal/export".to_string()];
         let page: Value =
-            serde_json::from_str(&decoy_route(&k, SESSION, HOST, true, Some(1), None).body)
+            serde_json::from_str(&decoy_route(&k, SESSION, HOST, true, Some(1), None, None).body)
                 .unwrap();
         let spec: Value =
-            serde_json::from_str(&decoy_spec(&k, SESSION, HOST, &routes).body).unwrap();
+            serde_json::from_str(&decoy_spec(&k, SESSION, HOST, &routes, None).body).unwrap();
         let schemas = spec["components"]["schemas"].as_object().unwrap();
         let (list_schema, item_schema): (Vec<_>, Vec<_>) = schemas.values().partition(|s| {
             s["properties"]
@@ -1581,9 +1605,9 @@ mod tests {
         // real ones do. Sorted keys would be the same in every deployment.
         for i in 0..10 {
             let k = Keys::new(&format!("order-{i}-secret-0123456789abcdefghijklmn"));
-            let page = decoy_route(&k, SESSION, HOST, true, Some(1), None).body;
+            let page = decoy_route(&k, SESSION, HOST, true, Some(1), None, None).body;
             assert!(page.contains("[{\"id\":"), "{page}");
-            let spec = decoy_spec(&k, SESSION, HOST, &["/ops/sync".into()]).body;
+            let spec = decoy_spec(&k, SESSION, HOST, &["/ops/sync".into()], None).body;
             assert!(spec.starts_with("{\"openapi\":"), "{spec}");
         }
     }
@@ -1624,9 +1648,16 @@ mod tests {
             ),
         ];
         for (app, want) in cases {
-            assert_eq!(like_app_error(app, "invalid cursor"), Some(want), "{app}");
+            assert_eq!(
+                like_app_error(app, "invalid cursor", 400),
+                Some(want),
+                "{app}"
+            );
         }
-        assert_eq!(like_app_error(r#"{"ok":false}"#, "invalid cursor"), None);
+        assert_eq!(
+            like_app_error(r#"{"ok":false}"#, "invalid cursor", 400),
+            None
+        );
     }
 
     #[test]
@@ -1635,7 +1666,16 @@ mod tests {
         let s = Style::of(&k);
         let page = |n| -> Value {
             serde_json::from_str(
-                &decoy_route(&k, "aabbccdd", "shop.example.com", true, Some(n), None).body,
+                &decoy_route(
+                    &k,
+                    "aabbccdd",
+                    "shop.example.com",
+                    true,
+                    Some(n),
+                    None,
+                    None,
+                )
+                .body,
             )
             .unwrap()
         };

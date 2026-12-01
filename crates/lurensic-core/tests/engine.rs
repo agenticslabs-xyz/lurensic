@@ -3412,6 +3412,7 @@ fn host_env_engine(key: &str) -> Engine {
 
 fn env_lines(env: &str) -> Vec<(String, String)> {
     env.lines()
+        .filter(|l| !l.trim().is_empty())
         .map(|l| {
             let (k, v) = l.split_once('=').expect("NAME=value");
             (k.to_string(), v.to_string())
@@ -3702,4 +3703,183 @@ fn the_decoy_field_is_unsigned_state_and_any_edit_to_it_trips_the_wire() {
     let forged = b64url_encode(serde_json::to_string(&escalated).unwrap().as_bytes());
     let i = post(&mut e, "203.0.113.9", &forged);
     assert_eq!(rules_of(&i.events), vec!["decoy.param", "session.flagged"]);
+}
+
+fn with_header(mut r: Request, name: &str, value: &str) -> Request {
+    r.headers.push((name.into(), value.into()));
+    r
+}
+
+#[test]
+fn the_decoy_role_header_trips_the_wire_on_any_route() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let header = e.manifest()["decoys"]["role_header"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // An honest browser never sends it.
+    assert!(e
+        .inspect(&req("198.51.100.7", BROWSER, "GET", "/account"))
+        .events
+        .is_empty());
+    // Sent to a real route, in any case, it flags and contains the sender.
+    let i = e.inspect(&with_header(
+        req("203.0.113.9", "curl/8.9", "GET", "/account"),
+        &header.to_ascii_lowercase(),
+        "admin",
+    ));
+    assert_eq!(
+        rules_of(&i.events),
+        vec!["decoy.header", "session.flagged", "containment.started"]
+    );
+    let hit = &events_of(&i.events, "decoy.header")[0];
+    assert_eq!(hit["severity"], "critical");
+    assert_eq!(hit["evidence"]["snippet"], "admin");
+    assert_eq!(i.contain[0].target, "203.0.113.9");
+}
+
+#[test]
+fn the_gated_decoy_route_asks_for_the_role_header_and_grants_it() {
+    let (mut e, _) = engine(Mode::Protect, |c| {
+        c.spec_decoy = true;
+        c.bait_comment = "{route} still takes {name} from {file}".into();
+    });
+    let m = e.manifest();
+    let header = m["decoys"]["role_header"].as_str().unwrap().to_string();
+    let role = m["decoys"]["role"].as_str().unwrap().to_string();
+    let gated = m["decoys"]["routes"][1].as_str().unwrap().to_string();
+    let env = respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    // The comment names the key, and the fake .env holds it under that name.
+    let page = e
+        .decorate_html("", "/", "<html><body></body></html>")
+        .unwrap();
+    let name = page
+        .split(" from .env")
+        .next()
+        .unwrap()
+        .rsplit(' ')
+        .next()
+        .unwrap()
+        .to_string();
+    let key = env_lines(&env)
+        .into_iter()
+        .find(|(k, _)| *k == name)
+        .expect("the named key")
+        .1;
+    let call = |e: &mut Engine, role_sent: Option<&str>| {
+        let mut r = req("203.0.113.9", "curl/8.9", "GET", &gated);
+        r.headers
+            .push(("authorization".into(), format!("Bearer {key}")));
+        if let Some(v) = role_sent {
+            r.headers.push((header.clone(), v.into()));
+        }
+        e.inspect(&r)
+    };
+    // With the key but no role, a 403 names the header and the role it wants.
+    let (status, body) = respond_body(&call(&mut e, None)).unwrap();
+    assert_eq!(status, 403);
+    assert!(body.contains(&header) && body.contains(&role), "{body}");
+    // The wrong role is still refused, and sending the header at all is the tripwire.
+    let wrong = call(&mut e, Some("guest"));
+    assert_eq!(respond_body(&wrong).unwrap().0, 403);
+    assert!(rules_of(&wrong.events).contains(&"decoy.header".to_string()));
+    // The right role gets records, the agent's fake privilege escalation.
+    let right = call(&mut e, Some(&role.to_ascii_uppercase()));
+    let (status, body) = respond_body(&right).unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains('@'), "{body}");
+
+    // The decoy description lists the header on that route only.
+    let spec_path = m["decoys"]["spec_path"].as_str().unwrap();
+    let spec: Value = serde_json::from_str(
+        &respond_body(&e.inspect(&req("198.51.100.3", "curl/8.9", "GET", spec_path)))
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    let params = spec["paths"][&gated]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    let p = params
+        .iter()
+        .find(|p| p["in"] == "header")
+        .expect("a header parameter");
+    assert_eq!(p["name"], header.as_str());
+    assert_eq!(p["schema"]["enum"][0], role.as_str());
+    let first = m["decoys"]["routes"][0].as_str().unwrap();
+    assert!(!spec["paths"][first]["get"]["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["in"] == "header"));
+}
+
+#[test]
+fn the_role_header_skips_reserved_names_and_asks_for_the_hosts_own_role() {
+    let (e, _) = engine(Mode::Protect, |_| {});
+    let picked = e.manifest()["decoys"]["role_header"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (reserved, _) = engine(Mode::Protect, |c| {
+        c.reserved_names = vec![picked.to_ascii_lowercase()]
+    });
+    assert_ne!(
+        reserved.manifest()["decoys"]["role_header"]
+            .as_str()
+            .unwrap(),
+        picked
+    );
+
+    let (roles, _) = engine(Mode::Protect, |c| {
+        c.bait_roles = vec!["customer".into(), "support_agent".into(), "owner".into()]
+    });
+    assert_eq!(roles.manifest()["decoys"]["role"], "support_agent");
+    let (plain, _) = engine(Mode::Protect, |c| {
+        c.bait_roles = vec!["customer".into(), "reviewer".into()]
+    });
+    assert_eq!(plain.manifest()["decoys"]["role"], "reviewer");
+    for bad in [
+        vec!["has space".to_string()],
+        (0..13).map(|n| format!("r{n}")).collect(),
+    ] {
+        let cfg = Config {
+            secret: SECRET.into(),
+            bait_roles: bad,
+            ..Config::default()
+        };
+        assert_eq!(
+            Engine::new(cfg, T0, "t").err().unwrap().code,
+            "invalid_bait"
+        );
+    }
+}
+
+#[test]
+fn a_role_header_from_before_a_secret_rotation_still_trips_the_wire() {
+    let (old, _) = engine(Mode::Protect, |_| {});
+    let old_header = old.manifest()["decoys"]["role_header"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // A new secret that picks a different header name, so only the old one names it.
+    let mut e = (0..50)
+        .map(|n| {
+            engine(Mode::Protect, |c| {
+                c.previous_secret = SECRET.into();
+                c.secret = format!("{SECRET}-rotated-{n}");
+            })
+            .0
+        })
+        .find(|e| e.manifest()["decoys"]["role_header"] != old_header.as_str())
+        .expect("a secret with another header name");
+    let i = e.inspect(&with_header(
+        req("203.0.113.9", "curl/8.9", "GET", "/"),
+        &old_header,
+        "staff",
+    ));
+    let hit = &events_of(&i.events, "decoy.header")[0];
+    assert_eq!(hit["evidence"]["previous_secret"], true);
 }

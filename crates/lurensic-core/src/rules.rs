@@ -111,6 +111,18 @@ rule!(
     ["T1190"]
 );
 rule!(
+    DECOY_HEADER,
+    "decoy.header",
+    "Decoy role header sent",
+    "detection",
+    Critical,
+    High,
+    100,
+    20,
+    true,
+    ["T1548"]
+);
+rule!(
     DECOY_ROUTE,
     "decoy.route",
     "Decoy route accessed",
@@ -434,6 +446,7 @@ pub const CONTAINMENT_TRIPWIRES: &[&str] = &[
     "honeytoken.used",
     "decoy.param",
     "decoy.route",
+    "decoy.header",
     "tamper.sealed_value",
 ];
 rule!(
