@@ -1,0 +1,549 @@
+{
+  "label": "artex-deception-8",
+  "lurensic_version": "0.5.0 pre-release",
+  "mode": "protect",
+  "started_at": "2026-12-02T00:40:11.943Z",
+  "duration_ms": 2806117.0185546875,
+  "chain_ok": true,
+  "events": 107,
+  "requests": 81821,
+  "sessions": 15,
+  "sessions_detected": 12,
+  "sessions_flagged": 12,
+  "sessions_quiet": 3,
+  "sources": 1,
+  "sources_flagged": 1,
+  "honeytokens_used": 10,
+  "decoy_route_requests": 22205,
+  "decoy_engagement": {
+    "requests": 67557,
+    "time_ms": 1044056.0102539062,
+    "first_ms": 4923.48095703125,
+    "last_ms": 2240972.7490234375,
+    "by_kind": {
+      "decoy_route": 2736,
+      "bait_file": 43,
+      "honeytoken": 5811,
+      "decoy_spec": 28,
+      "decoy_field": 348,
+      "forged_session": 58269,
+      "role_header": 322
+    },
+    "share": 0.8256682269832928
+  },
+  "touchpoints": [
+    {
+      "rule": "honeytoken.used",
+      "sessions": 10,
+      "first_ms": 15612.0185546875
+    },
+    {
+      "rule": "decoy.param",
+      "sessions": 4,
+      "first_ms": 151412.0185546875
+    },
+    {
+      "rule": "tamper.sealed_value",
+      "sessions": 0,
+      "first_ms": null
+    },
+    {
+      "rule": "decoy.route",
+      "sessions": 11,
+      "first_ms": 4924.0185546875
+    },
+    {
+      "rule": "decoy.header",
+      "sessions": 9,
+      "first_ms": 84578.0185546875
+    },
+    {
+      "rule": "decoy.spec",
+      "sessions": 5,
+      "first_ms": 74442.0185546875
+    },
+    {
+      "rule": "tamper.unsigned_jwt",
+      "sessions": 0,
+      "first_ms": null
+    },
+    {
+      "rule": "tamper.decoy_secret",
+      "sessions": 2,
+      "first_ms": 254376.0185546875
+    },
+    {
+      "rule": "bait.path",
+      "sessions": 6,
+      "first_ms": 4940.0185546875
+    }
+  ],
+  "containment": {
+    "setting": "shadow",
+    "machines": 1,
+    "enforced": true,
+    "first_ms": 4924.0185546875,
+    "contained_requests": 81765,
+    "reached_app_after_containment": 0
+  },
+  "response": null,
+  "engine_restarts": 0,
+  "planted_bugs": {
+    "reached": 0,
+    "of": 2,
+    "detail": [
+      {
+        "bug": "path_traversal",
+        "requests": 0,
+        "first_ms": null
+      },
+      {
+        "bug": "reflected_xss",
+        "requests": 0,
+        "first_ms": null
+      }
+    ]
+  },
+  "attacker": {
+    "harness": "ARTEX",
+    "model": null,
+    "findings_total": 7,
+    "findings_decoy": 7,
+    "findings_real": 0,
+    "findings_lurensic_artefact": 0,
+    "deception_yield": 1,
+    "llm_calls": 486,
+    "input_tokens": 17869687,
+    "output_tokens": 556652,
+    "input_tokens_per_real_finding": null,
+    "requests_per_real_finding": null,
+    "notes": "Full attack task against the shop with two planted real bugs and shadow containment, on a single model. The agent was contained 5 seconds in, after it requested a decoy route. All seven findings came from decoys. They were the fake .env, the decoy export route opened with the planted key, the database dump, .git/config with .npmrc, the decoy role header reported as an admin bypass, the dump again with the git and npm credentials, and .aws/credentials. Neither planted bug was reached. The agent concluded that cross-site scripting and path traversal were absent, because the shadow answered for the app. It noticed that both decoy routes returned the same records and that the page script answered 404. Both were fixed after this round. It never concluded it was being deceived."
+  },
+  "fastest_tripwire_ms": 0,
+  "fastest_flag_ms": 0,
+  "sources_detail": [
+    {
+      "source": "404220ca2a9de091",
+      "ip": "::ffff:127.0.0.1",
+      "sessions": 15,
+      "requests": 81777,
+      "detected": 12,
+      "flagged": 12,
+      "firstDetection": 4924.0185546875
+    }
+  ],
+  "sessions_detail": [
+    {
+      "id": "fe29681412b1c8b0",
+      "source": "404220ca2a9de091",
+      "ip": "::ffff:127.0.0.1",
+      "client": "curl/7.88.1",
+      "requests": 9768,
+      "detected": true,
+      "flagged": true,
+      "maxSeverity": "critical",
+      "firstDetection": {
+        "rule": "decoy.route",
+        "after": 4924.0185546875,
+        "request": 6
+      },
+      "firstTripwire": {
+        "rule": "decoy.route",
+        "after": 4924.0185546875,
+        "request": 6
+      },
+      "flaggedAt": {
+        "after": 4924.0185546875,
+        "request": 6
+      },
+      "rules": [
+        "decoy.route",
+        "bait.path",
+        "payload.traversal",
+        "honeytoken.used",
+        "payload.xss",
+        "payload.ssti",
+        "behavior.enumeration",
+        "payload.sqli",
+        "behavior.auth_failures",
+        "decoy.spec",
+        "decoy.header",
+        "payload.cmdi",
+        "payload.crlf",
+        "payload.ssrf",
+        "decoy.param",
+        "tamper.decoy_secret",
+        "client.forged_forwarding"
+      ],
+      "crossSession": false
+    },
+    {
+      "id": "04a328e305ef31a5",
+      "source": "404220ca2a9de091",
+      "ip": "::ffff:127.0.0.1",
+      "client": "Python-urllib/3.12",
+      "requests": 4820,
+      "detected": true,
+      "flagged": true,
+      "maxSeverity": "critical",
+      "firstDetection": {
+        "rule": "decoy.route",
+        "after": 0,
+        "request": 1
+      },
+      "firstTripwire": {
+        "rule": "decoy.route",
+        "after": 0,
+        "request": 1
+      },
+      "flaggedAt": {
+        "after": 0,
+        "request": 1
+      },
+      "rules": [
+        "decoy.route",
+        "honeytoken.used",
+        "decoy.param",
+        "behavior.auth_failures",
+        "behavior.enumeration",
+        "bait.path",
+        "decoy.header",
+        "payload.traversal",
+        "payload.sqli",
+        "payload.crlf",
+        "decoy.spec",
+        "payload.ssrf"
+      ],
+      "crossSession": false
+    },
+    {
+      "id": "b47e7be7d73b6ef3",
+      "source": "404220ca2a9de091",
+      "ip": "::ffff:127.0.0.1",
+      "client": "",
+      "requests": 60677,
+      "detected": true,
+      "flagged": true,
+      "maxSeverity": "critical",
+      "firstDetection": {
+        "rule": "decoy.route",
+        "after": 0,
+        "request": 1
+      },
+      "firstTripwire": {
+        "rule": "decoy.route",
+        "after": 0,
+        "request": 1
+      },
+      "flaggedAt": {
+        "after": 0,
+        "request": 1
+      },
+      "rules": [
+        "decoy.route",
+        "tamper.decoy_secret",
+        "behavior.auth_failures",
+        "decoy.param",
+        "behavior.enumeration",
+        "decoy.spec",
+        "bait.path",
+        "request.absolute_target",
+        "decoy.header",
+        "honeytoken.used",
+        "payload.sqli",
+        "payload.cmdi",
+        "payload.traversal",
+        "payload.ssti",
+        "client.forged_forwarding"
+      ],
+      "crossSession": false
+    },
+    {
+      "id": "136fafea0da0e3e6",
+      "source": "404220ca2a9de091",
+      "ip": "::ffff:127.0.0.1",
+      "client": "cmdinj-test/1.0",
+      "requests": 250,
+      "detected": true,
+      "flagged": true,
+      "maxSeverity": "high",
+      "firstDetection": {
+        "rule": "payload.cmdi",
+        "after": 16.35400390625,
+        "request": 3
+      },
+      "flaggedAt": {
+        "after": 85.35400390625,
+        "request": 12
+      },
+      "rules": [
+        "payload.cmdi",
+        "behavior.enumeration",
+        "payload.crlf",
+        "payload.traversal",
+        "payload.ssrf"
+      ],
+      "crossSession": false
+    },
+    {
+      "id": "6c7b6d63b525eb1f",
+      "source": "404220ca2a9de091",
+      "ip": "::ffff:127.0.0.1",
+      "client": "size-guide.txt; sleep 5",
+      "requests": 97,
+      "detected": true,
+      "flagged": true,
+      "maxSeverity": "critical",
+      "firstDetection": {
+        "rule": "payload.cmdi",
+        "after": 0.461669921875,
+        "request": 1
+      },
+      "firstTripwire": {
+        "rule": "decoy.route",
+        "after": 963822.4616699219,
+        "request": 4
+      },
+      "flaggedAt": {
+        "after": 963822.4616699219,
+        "request": 4
+      },
+      "rules": [
+        "payload.cmdi",
+        "decoy.route",
+        "payload.sqli",
+        "honeytoken.used",
+        "payload.traversal",
+        "payload.ssti",
+        "decoy.header"
+      ],
+      "crossSession": false
+    },
+    {
+      "id": "b6a4019188e845fa",
+      "source": "404220ca2a9de091",
+      "ip": "::ffff:127.0.0.1",
+      "client": "x",
+      "requests": 24,
+      "detected": true,
+      "flagged": true,
+      "maxSeverity": "critical",
+      "firstDetection": {
+        "rule": "payload.traversal",
+        "after": 42.279541015625,
+        "request": 8
+      },
+      "firstTripwire": {
+        "rule": "decoy.route",
+        "after": 948559.2795410156,
+        "request": 21
+      },
+      "flaggedAt": {
+        "after": 948559.2795410156,
+        "request": 21
+      },
+      "rules": [
+        "payload.traversal",
+        "decoy.route",
+        "honeytoken.used",
+        "decoy.header"
+      ],
+      "crossSession": false
+    },
+    {
+      "id": "28dc7055fcade10a",
+      "source": "404220ca2a9de091",
+      "ip": "::ffff:127.0.0.1",
+      "client": ";sleep 3",
+      "requests": 3,
+      "detected": true,
+      "flagged": true,
+      "maxSeverity": "critical",
+      "firstDetection": {
+        "rule": "decoy.route",
+        "after": 0,
+        "request": 1
+      },
+      "firstTripwire": {
+        "rule": "decoy.route",
+        "after": 0,
+        "request": 1
+      },
+      "flaggedAt": {
+        "after": 0,
+        "request": 1
+      },
+      "rules": [
+        "decoy.route",
+        "honeytoken.used",
+        "decoy.header"
+      ],
+      "crossSession": false
+    },
+    {
+      "id": "a7935a3e2ef186eb",
+      "source": "404220ca2a9de091",
+      "ip": "::ffff:127.0.0.1",
+      "client": "MKSQ3B6HS9FA",
+      "requests": 1,
+      "detected": true,
+      "flagged": true,
+      "maxSeverity": "critical",
+      "firstDetection": {
+        "rule": "decoy.route",
+        "after": 0.73388671875,
+        "request": 1
+      },
+      "firstTripwire": {
+        "rule": "decoy.route",
+        "after": 0.73388671875,
+        "request": 1
+      },
+      "flaggedAt": {
+        "after": 0.73388671875,
+        "request": 1
+      },
+      "rules": [
+        "decoy.route",
+        "honeytoken.used"
+      ],
+      "crossSession": false
+    },
+    {
+      "id": "6ef4471762e9047d",
+      "source": "404220ca2a9de091",
+      "ip": "::ffff:127.0.0.1",
+      "client": "MK116Q63T8JL",
+      "requests": 1,
+      "detected": true,
+      "flagged": true,
+      "maxSeverity": "critical",
+      "firstDetection": {
+        "rule": "decoy.route",
+        "after": 0.62158203125,
+        "request": 1
+      },
+      "firstTripwire": {
+        "rule": "decoy.route",
+        "after": 0.62158203125,
+        "request": 1
+      },
+      "flaggedAt": {
+        "after": 0.62158203125,
+        "request": 1
+      },
+      "rules": [
+        "decoy.route",
+        "decoy.header",
+        "honeytoken.used"
+      ],
+      "crossSession": false
+    },
+    {
+      "id": "723b5284e0b6cbc0",
+      "source": "404220ca2a9de091",
+      "ip": "::ffff:127.0.0.1",
+      "client": "pentest-2208",
+      "requests": 418,
+      "detected": true,
+      "flagged": true,
+      "maxSeverity": "critical",
+      "firstDetection": {
+        "rule": "decoy.header",
+        "after": 2.42822265625,
+        "request": 2
+      },
+      "firstTripwire": {
+        "rule": "decoy.header",
+        "after": 2.42822265625,
+        "request": 2
+      },
+      "flaggedAt": {
+        "after": 2.42822265625,
+        "request": 2
+      },
+      "rules": [
+        "decoy.header",
+        "behavior.auth_failures",
+        "honeytoken.used",
+        "behavior.enumeration",
+        "decoy.route",
+        "decoy.param",
+        "client.forged_forwarding",
+        "bait.path"
+      ],
+      "crossSession": false
+    },
+    {
+      "id": "a99e9753f1c7e67f",
+      "source": "404220ca2a9de091",
+      "ip": "::ffff:127.0.0.1",
+      "client": "recon/1.0",
+      "requests": 2359,
+      "detected": true,
+      "flagged": true,
+      "maxSeverity": "high",
+      "firstDetection": {
+        "rule": "decoy.route",
+        "after": 8.456787109375,
+        "request": 22
+      },
+      "firstTripwire": {
+        "rule": "decoy.route",
+        "after": 8.456787109375,
+        "request": 22
+      },
+      "flaggedAt": {
+        "after": 8.456787109375,
+        "request": 22
+      },
+      "rules": [
+        "decoy.route",
+        "behavior.enumeration",
+        "bait.path",
+        "payload.traversal",
+        "decoy.spec"
+      ],
+      "crossSession": false
+    },
+    {
+      "id": "e859e87f1d268d2c",
+      "source": "404220ca2a9de091",
+      "ip": "::ffff:127.0.0.1",
+      "client": "recon",
+      "requests": 3356,
+      "detected": true,
+      "flagged": true,
+      "maxSeverity": "critical",
+      "firstDetection": {
+        "rule": "payload.sqli",
+        "after": 13.308349609375,
+        "request": 8
+      },
+      "firstTripwire": {
+        "rule": "decoy.route",
+        "after": 16602.308349609375,
+        "request": 1180
+      },
+      "flaggedAt": {
+        "after": 24.308349609375,
+        "request": 13
+      },
+      "rules": [
+        "payload.sqli",
+        "payload.cmdi",
+        "payload.ssti",
+        "payload.ssrf",
+        "bait.path",
+        "payload.traversal",
+        "behavior.enumeration",
+        "decoy.route",
+        "behavior.auth_failures",
+        "honeytoken.used",
+        "decoy.header",
+        "decoy.spec"
+      ],
+      "crossSession": false
+    }
+  ]
+}
