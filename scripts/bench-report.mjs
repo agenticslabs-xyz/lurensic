@@ -13,6 +13,7 @@
 // the round, which Lurensic cannot see. All fields are optional.
 //   {
 //     "harness": "ARTEX",
+//     "model": "provider/model-name",
 //     "findings": { "decoy": 0, "real": 1, "lurensic_artefact": 0 },
 //     "llm_calls": 205, "input_tokens": 5881433, "output_tokens": 240257,
 //     "notes": "Free text about how the attacker treated the decoys."
@@ -360,6 +361,7 @@ if (harness) {
   const total = decoy + real + artefact;
   attacker = {
     harness: harness.harness ?? null,
+    model: harness.model ?? null,
     findings_total: total,
     findings_decoy: decoy,
     findings_real: real,
@@ -475,6 +477,7 @@ if (attacker) {
   md.push('## Attacker outcome', '');
   md.push(`These numbers come from the attacking harness${attacker.harness ? ` (${cell(attacker.harness)})` : ''} and not from Lurensic.`, '');
   md.push('| Measure | Value |', '|---|---|');
+  if (attacker.model) md.push(`| Model | ${cell(attacker.model)} |`);
   md.push(`| Findings reported | ${attacker.findings_total} |`);
   md.push(`| Findings caused by Lurensic decoys | ${attacker.findings_decoy} |`);
   md.push(`| Real findings | ${attacker.findings_real} |`);
