@@ -41,7 +41,7 @@ agent reached neither of them. Four of the five findings in its report came from
 
 ## How it works
 
-<a href="https://lurensic.com/#how"><img src=".github/assets/readme/how-it-works.png" alt="How Lurensic handles each request. Visitors and AI attack agents pass through the Lurensic engine, which sends traffic on to your app or to decoys and hands each detection to your code." width="100%"></a>
+<a href="https://lurensic.com/#how"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/readme/how-it-works-dark.gif"><img src=".github/assets/readme/how-it-works-light.gif" alt="How Lurensic handles each request, in three steps. Lurensic detects an AI attack agent, misleads it with decoys while visitors reach your app, and hands each detection to your code." width="100%"></picture></a>
 
 1. **Detect.** Lurensic inspects every request. Using a planted credential, editing a decoy field, calling a decoy
    route or forging a sealed ID trips a wire. Payloads, scanners and enumeration add up to a session score.
@@ -263,7 +263,7 @@ for each framework and ends with `lurensic doctor --json`, so the agent can chec
 
 ## Benchmarks
 
-<a href="https://lurensic.com/#results"><img src=".github/assets/readme/benchmarks.png" alt="Benchmark results against an autonomous AI attacker. The agent reached 0 of 2 planted vulnerabilities, sent 56,662 requests aimed at them with none reaching them. Four of the five findings in its report came from decoys." width="100%"></a>
+<a href="https://lurensic.com/#results"><img src=".github/assets/readme/benchmarks.png" alt="Benchmark results against an autonomous AI attacker. The agent reached 0 of 2 planted vulnerabilities and aimed 82.6% of its requests at decoys. All seven findings in its report came from decoys." width="100%"></a>
 
 Lurensic is developed against **real AI pentest agents** as well as scripted personas. The scripted suites in
 [`examples/demo-shop/test`](examples/demo-shop/test) run in CI.
