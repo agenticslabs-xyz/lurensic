@@ -1785,6 +1785,8 @@ impl Engine {
                 page,
                 self.app_401.as_deref(),
                 gate,
+                respond::RouteKind::of(&self.decoys.routes, path, &self.decoys.role),
+                req.now_ms,
             );
             timed = Some(if r.status < 300 {
                 mimic::Class::Ok

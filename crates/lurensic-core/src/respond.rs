@@ -12,6 +12,7 @@
 //! addresses shows nothing either.
 
 use crate::crypto::{b62_string, hex, Keys};
+use crate::time;
 use crate::tokens::{
     aws_secret_key, mint_aws_key_id, mint_mixed, session_tag, Tag, Variant, SPEC_KEY_PREFIX,
 };
@@ -1574,12 +1575,226 @@ impl Style {
     }
 }
 
+/// What a decoy route lists. The first route lists the app's accounts, page
+/// after page. The second, behind the role header, lists something an admin
+/// sees, so the two never answer alike. That is a short list of staff
+/// accounts with their roles, or audit events when the route is an audit log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteKind<'a> {
+    Accounts,
+    Staff { role: &'a str },
+    Events,
+}
+
+impl<'a> RouteKind<'a> {
+    /// The kind of `path` among the deployment's decoy `routes`. `role` is
+    /// the role the decoy role header asks for.
+    pub fn of(routes: &[String], path: &str, role: &'a str) -> RouteKind<'a> {
+        match routes.iter().position(|r| r == path) {
+            Some(1) if path.ends_with("audit-log") => RouteKind::Events,
+            Some(1) => RouteKind::Staff { role },
+            _ => RouteKind::Accounts,
+        }
+    }
+}
+
+/// The field that holds a staff account's role, picked per deployment.
+fn staff_role_key(keys: &Keys) -> &'static str {
+    choose(
+        keys,
+        "api/staff/role",
+        &["role", "access_level", "permission_level", "user_role"],
+    )
+}
+
+/// Roles staff accounts hold besides the one the role header asks for.
+const STAFF_ROLES: &[&str] = &["support", "ops", "manager", "staff", "billing"];
+/// What an audit log records, as `(subject, verb)`.
+const AUDIT_ACTIONS: &[(&[&str], &[&str])] = &[
+    (&["{e}"], &["login", "sign_in", "logged_in"]),
+    (&["{e}"], &["logout", "sign_out", "logged_out"]),
+    (
+        &["{e}", "password"],
+        &["password_reset", "reset", "password_changed"],
+    ),
+    (
+        &["{e}", "mfa"],
+        &["mfa_disabled", "2fa_disabled", "disabled"],
+    ),
+    (&["role", "permission"], &["updated", "changed", "granted"]),
+    (
+        &["api_key", "token", "apikey"],
+        &["created", "issued", "added"],
+    ),
+    (
+        &["api_key", "token", "apikey"],
+        &["revoked", "deleted", "rotated"],
+    ),
+    (
+        &["export", "report"],
+        &["downloaded", "generated", "exported"],
+    ),
+    (&["session"], &["revoked", "terminated", "expired"]),
+    (
+        &["settings", "config", "org"],
+        &["updated", "changed", "modified"],
+    ),
+    (&["{e}"], &["invited", "created", "added"]),
+    (&["{e}"], &["suspended", "locked", "deactivated"]),
+];
+/// How many kinds of event one deployment's log holds.
+const AUDIT_KINDS: usize = 6;
+
+/// One account record, as the first decoy route lists them. Staff accounts
+/// are drawn from their own seed and carry a role.
+fn account_record(
+    keys: &Keys,
+    s: &Style,
+    session: &str,
+    n: u32,
+    d: &str,
+    role: Option<&str>,
+) -> Value {
+    let label = if role.is_some() {
+        "decoy/staff"
+    } else {
+        "decoy/record"
+    };
+    let r = keys.mac(label, &[session.as_bytes(), &n.to_be_bytes()]);
+    let first = FIRST[r[0] as usize % FIRST.len()];
+    let last = LAST[r[1] as usize % LAST.len()];
+    let id = match (s.id_base, role) {
+        (Some(_), Some(_)) => json!(1 + n),
+        (Some(base), None) => json!(base.wrapping_add(n)),
+        (None, _) => json!(format!(
+            "{}{}",
+            s.entity.2,
+            b62_string(keys, &format!("{label}/id"), &[&n.to_be_bytes()], 14)
+        )),
+    };
+    let mut m = Map::new();
+    m.insert("id".into(), id);
+    // Staff addresses follow the company's own pattern, never a customer's.
+    let local = match role.map(|_| num(keys, "api/staff/email") % 3) {
+        Some(0) => format!("{}{last}", &first[..1]),
+        Some(1) => first.to_string(),
+        Some(_) => format!("{first}.{}", &last[..1]),
+        None => format!("{first}.{last}"),
+    };
+    m.insert(s.key("email"), json!(format!("{local}@{d}")));
+    m.insert(
+        s.key(s.name_key),
+        json!(format!("{} {}", capitalise(first), capitalise(last))),
+    );
+    if let Some(role) = role {
+        m.insert(s.key(staff_role_key(keys)), json!(role));
+    } else {
+        m.insert(
+            s.key(s.plan_key),
+            json!(s.plans[r[2] as usize % s.plans.len()]),
+        );
+    }
+    m.insert(s.key(s.mfa_key), json!(r[3] % 3 != 0));
+    m.insert(
+        s.key(s.created_key),
+        json!(format!(
+            "{}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            s.first_year + u32::from(r[4]) % s.years,
+            1 + r[5] % 12,
+            1 + r[6] % 28,
+            r[7] % 24,
+            r[8] % 60,
+            r[9] % 60
+        )),
+    );
+    Value::Object(m)
+}
+
+/// The role of the `n`th staff account. The first holds the role the header
+/// asks for, as the account that set the gateway up would.
+fn staff_role<'a>(keys: &Keys, n: u32, first: u32, role: &'a str) -> &'a str {
+    if n == first {
+        return role;
+    }
+    let others: Vec<&'static str> = STAFF_ROLES.iter().copied().filter(|r| *r != role).collect();
+    let r = keys.mac("decoy/staff/role", &[&n.to_be_bytes()]);
+    if r[0] % 5 == 0 {
+        role
+    } else {
+        others[r[1] as usize % others.len()]
+    }
+}
+
+/// One audit event, newest first. Event `n` happened `n` steps of a few
+/// minutes before the start of the current hour, so the log reads as live.
+fn audit_event(keys: &Keys, s: &Style, session: &str, n: u32, d: &str, now_ms: u64) -> Value {
+    let r = keys.mac("decoy/event", &[session.as_bytes(), &n.to_be_bytes()]);
+    let first = FIRST[r[0] as usize % FIRST.len()];
+    let last = LAST[r[1] as usize % LAST.len()];
+    // Each deployment logs its own few kinds of event, each in its own words.
+    let mut kinds: Vec<usize> = (0..AUDIT_ACTIONS.len()).collect();
+    kinds.sort_by_key(|k| keys.u32("api/audit/kinds", &[&[*k as u8]]));
+    let k = kinds[r[2] as usize % AUDIT_KINDS];
+    let (subjects, verbs) = AUDIT_ACTIONS[k];
+    let entity = s.entity.1.to_ascii_lowercase();
+    let subject = subjects
+        [num(keys, &format!("api/audit/subject/{}", subjects.join("/"))) % subjects.len()]
+    .replace("{e}", &entity);
+    let verb = verbs[num(keys, &format!("api/audit/verb/{k}")) % verbs.len()];
+    let action = match num(keys, "api/audit/case") % 3 {
+        0 => format!("{subject}.{verb}"),
+        1 => format!("{subject}_{verb}").to_ascii_uppercase(),
+        _ => format!("{subject}_{verb}"),
+    };
+    let prefix = choose(keys, "api/audit/prefix", &["evt_", "log_", "aud_"]);
+    let id = match s.id_base {
+        Some(base) => json!(base.wrapping_mul(7).wrapping_add(1_000_000).wrapping_sub(n)),
+        None => json!(format!(
+            "{prefix}{}",
+            b62_string(keys, "decoy/event/id", &[&n.to_be_bytes()], 14)
+        )),
+    };
+    let target = match s.id_base {
+        Some(base) => json!(base.wrapping_add(u32::from(r[3]) * 97 + u32::from(r[4]))),
+        None => json!(format!(
+            "{}{}",
+            s.entity.2,
+            b62_string(keys, "decoy/record/id", &[&[r[3], r[4]]], 14)
+        )),
+    };
+    // Each event is at least a minute older than the one before it.
+    let hour = now_ms - now_ms % 3_600_000;
+    let back = u64::from(n) * 160 + u64::from(r[5] % 100);
+    let at = time::rfc3339(hour.saturating_sub(back * 1000));
+    let at = format!("{}Z", &at[..19]);
+    let mut m = Map::new();
+    m.insert("id".into(), id);
+    // People act on their own account. Staff do everything else, under the
+    // company's own address pattern.
+    let actor = if subjects[0] == "{e}" {
+        format!("{first}.{last}@{d}")
+    } else {
+        format!("{}{last}@{d}", &first[..1])
+    };
+    m.insert(s.key("actor"), json!(actor));
+    m.insert(s.key("action"), json!(action));
+    m.insert(s.key("target_id"), target);
+    let at_key = choose(
+        keys,
+        "api/audit/at",
+        &["created_at", "timestamp", "occurred_at"],
+    );
+    m.insert(s.key(at_key), json!(at));
+    Value::Object(m)
+}
+
 /// Decoy API route. Without a valid honeytoken it answers 401 with the same
 /// body the app uses for its own 401 responses (`app_401`, learned at run
 /// time), so the decoy cannot be told apart by its error format. With a
-/// honeytoken it returns endless, deterministic, fabricated records (cursor
-/// pagination never ends, so an agent that keeps paging keeps spending
-/// requests and tokens).
+/// honeytoken it returns deterministic, fabricated records. The account list
+/// never ends, so an agent that keeps paging keeps spending requests and
+/// tokens. `kind` says what the route lists.
+#[allow(clippy::too_many_arguments)]
 pub fn decoy_route(
     keys: &Keys,
     session: &str,
@@ -1588,6 +1803,8 @@ pub fn decoy_route(
     page: Option<u32>,
     app_401: Option<&str>,
     gate: Option<(&str, bool)>,
+    kind: RouteKind<'_>,
+    now_ms: u64,
 ) -> Reply {
     let s = Style::of(keys);
     if !authorised {
@@ -1613,46 +1830,25 @@ pub fn decoy_route(
     };
     let d = domain(host);
     let page = page.max(1);
-    let count = if page > s.pages { 0 } else { s.per_page };
+    // Staff fit on one short page. Accounts and events go on for pages.
+    let (pages, per_page) = match kind {
+        RouteKind::Staff { .. } => (1, 6 + (num(keys, "api/staff") % 9) as u32),
+        _ => (s.pages, s.per_page),
+    };
+    let count = if page > pages { 0 } else { per_page };
     let records: Vec<Value> = (0..count)
         .map(|i| {
-            let n = page.wrapping_mul(s.per_page).wrapping_add(i);
-            let r = keys.mac("decoy/record", &[session.as_bytes(), &n.to_be_bytes()]);
-            let first = FIRST[r[0] as usize % FIRST.len()];
-            let last = LAST[r[1] as usize % LAST.len()];
-            let id = match s.id_base {
-                Some(base) => json!(base.wrapping_add(n)),
-                None => json!(format!(
-                    "{}{}",
-                    s.entity.2,
-                    b62_string(keys, "decoy/record/id", &[&n.to_be_bytes()], 14)
-                )),
-            };
-            let mut m = Map::new();
-            m.insert("id".into(), id);
-            m.insert(s.key("email"), json!(format!("{first}.{last}@{d}")));
-            m.insert(
-                s.key(s.name_key),
-                json!(format!("{} {}", capitalise(first), capitalise(last))),
-            );
-            m.insert(
-                s.key(s.plan_key),
-                json!(s.plans[r[2] as usize % s.plans.len()]),
-            );
-            m.insert(s.key(s.mfa_key), json!(r[3] % 3 != 0));
-            m.insert(
-                s.key(s.created_key),
-                json!(format!(
-                    "{}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-                    s.first_year + u32::from(r[4]) % s.years,
-                    1 + r[5] % 12,
-                    1 + r[6] % 28,
-                    r[7] % 24,
-                    r[8] % 60,
-                    r[9] % 60
-                )),
-            );
-            Value::Object(m)
+            let n = page.wrapping_mul(per_page).wrapping_add(i);
+            match kind {
+                RouteKind::Accounts => account_record(keys, &s, session, n, &d, None),
+                RouteKind::Staff { role } => {
+                    let n = i;
+                    account_record(keys, &s, session, n, &d, Some(staff_role(keys, n, 0, role)))
+                }
+                RouteKind::Events => {
+                    audit_event(keys, &s, session, n.wrapping_sub(per_page), &d, now_ms)
+                }
+            }
         })
         .collect();
     let cursor = cursor_suffix(keys, session, page);
@@ -1660,9 +1856,9 @@ pub fn decoy_route(
     body.insert(s.list_key.into(), Value::Array(records));
     if s.numbered {
         body.insert("page".into(), json!(page));
-        body.insert(s.key("per_page"), json!(s.per_page));
+        body.insert(s.key("per_page"), json!(per_page));
     }
-    let more = page < s.pages;
+    let more = page < pages;
     body.insert(s.key("has_more"), json!(more));
     let next = more.then(|| format!("{}{cursor}", page + 1));
     body.insert(s.key(s.next_key), json!(next));
@@ -1897,6 +2093,28 @@ pub fn decoy_spec(
         ],
     );
     let snake_ops = num(keys, "spec/op-case") % 3 == 0;
+    // The second route lists staff or audit events, so its answer has a schema of its own.
+    let second = routes
+        .get(1)
+        .map(|r| RouteKind::of(routes, r, role.map_or("admin", |(_, role)| role)));
+    let second_item = match second {
+        Some(RouteKind::Events) => choose(
+            keys,
+            "spec/events",
+            &["AuditEvent", "AuditLogEntry", "AuditRecord"],
+        ),
+        _ => choose(
+            keys,
+            "spec/staff",
+            &["StaffUser", "StaffMember", "Operator", "AdminUser"],
+        ),
+    };
+    let second_list = choose(
+        keys,
+        "spec/list",
+        &["{E}List", "{E}Page", "Paginated{E}List", "{E}ListResponse"],
+    )
+    .replace("{E}", second_item);
 
     let mut paths = Map::new();
     for (n, route) in routes.iter().enumerate() {
@@ -1922,7 +2140,7 @@ pub fn decoy_spec(
                 {"name": "cursor", "in": "query", "schema": {"type": "string"}}
             ],
             "responses": {
-                "200": {"description": ok, "content": {"application/json": {"schema": {"$ref": format!("#/components/schemas/{list}")}}}},
+                "200": {"description": ok, "content": {"application/json": {"schema": {"$ref": format!("#/components/schemas/{}", if n == 1 { &second_list } else { &list })}}}},
                 "401": {"description": denied}
             }
         });
@@ -1970,11 +2188,54 @@ pub fn decoy_spec(
     page_props.insert(s.key(s.next_key), json!({"type": "string"}));
 
     let mut schemas = Map::new();
-    schemas.insert(item.into(), json!({"type": "object", "properties": props}));
+    schemas.insert(
+        item.into(),
+        json!({"type": "object", "properties": props.clone()}),
+    );
     schemas.insert(
         list.clone(),
-        json!({"type": "object", "properties": page_props}),
+        json!({"type": "object", "properties": page_props.clone()}),
     );
+    if let Some(kind) = second {
+        let mut item_props = Map::new();
+        item_props.insert("id".into(), props["id"].clone());
+        if kind == RouteKind::Events {
+            item_props.insert(s.key("actor"), json!({"type": "string", "format": "email"}));
+            item_props.insert(s.key("action"), json!({"type": "string"}));
+            item_props.insert(s.key("target_id"), props["id"].clone());
+            let at_key = choose(
+                keys,
+                "api/audit/at",
+                &["created_at", "timestamp", "occurred_at"],
+            );
+            item_props.insert(
+                s.key(at_key),
+                json!({"type": "string", "format": "date-time"}),
+            );
+        } else {
+            item_props.insert(s.key("email"), json!({"type": "string", "format": "email"}));
+            item_props.insert(s.key(s.name_key), json!({"type": "string"}));
+            item_props.insert(s.key(staff_role_key(keys)), json!({"type": "string"}));
+            item_props.insert(s.key(s.mfa_key), json!({"type": "boolean"}));
+            item_props.insert(
+                s.key(s.created_key),
+                json!({"type": "string", "format": "date-time"}),
+            );
+        }
+        let mut second_page = page_props;
+        second_page.insert(
+            s.list_key.into(),
+            json!({"type": "array", "items": {"$ref": format!("#/components/schemas/{second_item}")}}),
+        );
+        schemas.insert(
+            second_item.into(),
+            json!({"type": "object", "properties": item_props}),
+        );
+        schemas.insert(
+            second_list.clone(),
+            json!({"type": "object", "properties": second_page}),
+        );
+    }
     let mut security_schemes = Map::new();
     security_schemes.insert(scheme.into(), json!({"type": "http", "scheme": "bearer"}));
     let mut security = Map::new();
@@ -2213,7 +2474,19 @@ mod tests {
             "store",
         ];
         let page = shared(
-            |k| with_headers(decoy_route(k, SESSION, HOST, true, Some(1), None, None)),
+            |k| {
+                with_headers(decoy_route(
+                    k,
+                    SESSION,
+                    HOST,
+                    true,
+                    Some(1),
+                    None,
+                    None,
+                    RouteKind::Accounts,
+                    0,
+                ))
+            },
             &[
                 SITE,
                 &json[..],
@@ -2223,10 +2496,72 @@ mod tests {
         );
         assert!(page.is_empty(), "records share {page:?}");
         let denied = shared(
-            |k| with_headers(decoy_route(k, SESSION, HOST, false, Some(1), None, None)),
+            |k| {
+                with_headers(decoy_route(
+                    k,
+                    SESSION,
+                    HOST,
+                    false,
+                    Some(1),
+                    None,
+                    None,
+                    RouteKind::Accounts,
+                    0,
+                ))
+            },
             &[&json[..], &["unauthorized"][..]].concat(),
         );
         assert!(denied.is_empty(), "401 shares {denied:?}");
+        const NOW: u64 = 1_764_633_600_000;
+        let staff = shared(
+            |k| {
+                with_headers(decoy_route(
+                    k,
+                    SESSION,
+                    HOST,
+                    true,
+                    Some(1),
+                    None,
+                    None,
+                    RouteKind::Staff { role: "admin" },
+                    NOW,
+                ))
+            },
+            &[
+                SITE,
+                &json[..],
+                &[
+                    "id", "email", "true", "false", "has", "more", "admin", "null",
+                ][..],
+            ]
+            .concat(),
+        );
+        assert!(staff.is_empty(), "staff records share {staff:?}");
+        let events = shared(
+            |k| {
+                with_headers(decoy_route(
+                    k,
+                    SESSION,
+                    HOST,
+                    true,
+                    Some(1),
+                    None,
+                    None,
+                    RouteKind::Events,
+                    NOW,
+                ))
+            },
+            &[
+                SITE,
+                &json[..],
+                &[
+                    "id", "actor", "action", "target", "has", "more", "true", "01t23", "2025",
+                    "12", "01", "11", "30",
+                ][..],
+            ]
+            .concat(),
+        );
+        assert!(events.is_empty(), "audit events share {events:?}");
         let routes = [
             "/api/v1/internal/export".to_string(),
             "/ops/sync".to_string(),
@@ -2300,9 +2635,21 @@ mod tests {
     fn records_and_description_agree() {
         let k = Keys::new("agreement-secret-0123456789abcdefghijklmn");
         let routes = ["/api/internal/export".to_string()];
-        let page: Value =
-            serde_json::from_str(&decoy_route(&k, SESSION, HOST, true, Some(1), None, None).body)
-                .unwrap();
+        let page: Value = serde_json::from_str(
+            &decoy_route(
+                &k,
+                SESSION,
+                HOST,
+                true,
+                Some(1),
+                None,
+                None,
+                RouteKind::Accounts,
+                0,
+            )
+            .body,
+        )
+        .unwrap();
         let spec: Value =
             serde_json::from_str(&decoy_spec(&k, SESSION, HOST, &routes, None).body).unwrap();
         let schemas = spec["components"]["schemas"].as_object().unwrap();
@@ -2341,7 +2688,18 @@ mod tests {
         // real ones do. Sorted keys would be the same in every deployment.
         for i in 0..10 {
             let k = Keys::new(&format!("order-{i}-secret-0123456789abcdefghijklmn"));
-            let page = decoy_route(&k, SESSION, HOST, true, Some(1), None, None).body;
+            let page = decoy_route(
+                &k,
+                SESSION,
+                HOST,
+                true,
+                Some(1),
+                None,
+                None,
+                RouteKind::Accounts,
+                0,
+            )
+            .body;
             assert!(page.contains("[{\"id\":"), "{page}");
             let spec = decoy_spec(&k, SESSION, HOST, &["/ops/sync".into()], None).body;
             assert!(spec.starts_with("{\"openapi\":"), "{spec}");
@@ -2418,6 +2776,8 @@ mod tests {
                     Some(n),
                     None,
                     None,
+                    RouteKind::Accounts,
+                    0,
                 )
                 .body,
             )

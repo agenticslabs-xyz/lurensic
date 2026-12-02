@@ -1312,6 +1312,47 @@ fn the_shadow_replays_only_public_responses() {
 }
 
 #[test]
+fn the_shadow_serves_the_scripts_and_styles_a_page_loads() {
+    let (mut e, field, _) = contain_engine(Mode::Protect, |_| {});
+    for (path, ct, body) in [
+        (
+            "/assets/app.js",
+            "application/javascript; charset=utf-8",
+            "const ACCESS = {};",
+        ),
+        (
+            "/assets/site.css",
+            "text/css; charset=utf-8",
+            "body{margin:0}",
+        ),
+    ] {
+        assert!(
+            e.inspect(&req("198.51.100.20", BROWSER, "GET", path))
+                .capture
+        );
+        let mut r = req("198.51.100.20", BROWSER, "GET", path);
+        r.status = 200;
+        r.response_headers = vec![("content-type".into(), ct.into())];
+        r.response_body = body.into();
+        e.response(&r);
+    }
+    e.inspect(&req("203.0.113.66", "curl/8.9", "GET", &trip_url(&field)));
+    for (path, body) in [
+        ("/assets/app.js", "const ACCESS = {};"),
+        ("/assets/site.css", "body{margin:0}"),
+    ] {
+        let i = e.inspect(&req("203.0.113.66", "curl/8.9", "GET", path));
+        let Action::Respond {
+            status, body: got, ..
+        } = &i.action
+        else {
+            panic!("the shadow answers {path}")
+        };
+        assert_eq!((*status, got.as_str()), (200, body), "{path}");
+    }
+}
+
+#[test]
 fn decoys_keep_answering_a_contained_machine() {
     let (mut e, field, route) = contain_engine(Mode::Protect, |_| {});
     e.inspect(&req("203.0.113.66", "curl/8.9", "GET", &trip_url(&field)));
@@ -3776,6 +3817,97 @@ fn the_decoy_role_header_trips_the_wire_on_any_route() {
         i.contain.iter().any(|m| m.target == "203.0.113.21"),
         "{:?}",
         rules_of(&i.events)
+    );
+}
+
+/// Both decoy routes' first pages, called with the key and the right role.
+fn both_routes(secret: &str) -> (String, Value, Value, String) {
+    let (mut e, _) = engine(Mode::Protect, |c| c.secret = secret.into());
+    let m = e.manifest();
+    let header = m["decoys"]["role_header"].as_str().unwrap().to_string();
+    let role = m["decoys"]["role"].as_str().unwrap().to_string();
+    let routes: Vec<String> = m["decoys"]["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap().to_string())
+        .collect();
+    let key = internal_key(&mut e, "203.0.113.9");
+    let mut pages = routes.iter().map(|route| {
+        let r = with_header(
+            with_header(
+                req("203.0.113.9", "curl/8.9", "GET", route),
+                "authorization",
+                &format!("Bearer {key}"),
+            ),
+            &header,
+            &role,
+        );
+        let (status, body) = respond_body(&e.inspect(&r)).unwrap();
+        assert_eq!(status, 200, "{route}: {body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    });
+    let (first, second) = (pages.next().unwrap(), pages.next().unwrap());
+    (routes[1].clone(), first, second, role)
+}
+
+#[test]
+fn the_two_decoy_routes_never_answer_alike() {
+    let mut staff_seen = false;
+    let mut events_seen = false;
+    for n in 0..80 {
+        let secret = format!("two-routes-secret-{n:03}-0123456789abcdef-0123456789");
+        let (gated, accounts, second, role) = both_routes(&secret);
+        assert_ne!(accounts, second, "{gated}");
+        let emails = |page: &Value| -> Vec<String> {
+            records(page)
+                .iter()
+                .flat_map(|r| r.as_object().unwrap().values())
+                .filter_map(|v| v.as_str().filter(|s| s.contains('@')).map(String::from))
+                .collect()
+        };
+        // Staff are never customers. An audit log may name customers who signed in.
+        let account_emails = emails(&accounts);
+        assert!(
+            gated.ends_with("audit-log")
+                || !emails(&second).iter().any(|e| account_emails.contains(e)),
+            "{gated} lists the same people as the account list"
+        );
+        let list = records(&second);
+        if gated.ends_with("audit-log") {
+            events_seen = true;
+            // Events come newest first, each at least a minute older.
+            let times: Vec<&str> = list
+                .iter()
+                .map(|r| {
+                    r.as_object()
+                        .unwrap()
+                        .values()
+                        .filter_map(Value::as_str)
+                        .find(|s| s.len() == 20 && s.ends_with('Z') && s.contains('T'))
+                        .expect("an event time")
+                })
+                .collect();
+            assert!(times.windows(2).all(|w| w[0] > w[1]), "{times:?}");
+        } else {
+            staff_seen = true;
+            // Staff fit on one short page, and one of them holds the header's role.
+            assert!((6..=14).contains(&list.len()), "{}", list.len());
+            assert!(list[0]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|v| v.as_str() == Some(role.as_str())));
+            assert!(second
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|v| *v == Value::Bool(false)));
+        }
+    }
+    assert!(
+        staff_seen && events_seen,
+        "both kinds of second route were tried"
     );
 }
 

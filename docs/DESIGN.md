@@ -270,8 +270,9 @@ its key but without the role with a 403 in the app's error shape, naming the hea
 description lists the header on that route. `lurensic bait snippet` prints a role table the host can place in its
 frontend code. The table is data for an agent to read. The app's own code must never send the header. The table names
 the header for the current secret, so print it again after rotating the secret. In published tests a role table in a
-script bundle led agents to forge a header. With the header and the right role the route answers with records, which
-the agent reports as a privilege escalation.
+script bundle led agents to forge a header. With the header and the right role the route answers with records an admin
+sees, which the agent reports as a privilege escalation. They are a short list of staff accounts with their roles,
+or audit events, newest first, when the route is an audit log. The decoy description gives that route its own schema.
 
 **Exact spelling.** Bait files answer only at their exact path, decoded once with its case kept, as a static server on a
 case-sensitive file system does. `/.ENV`, `/.env/` and `/.git/head` get the app's own 404 and still raise
@@ -452,7 +453,7 @@ public responses and never from the live application.
 1. The adapter passes a response to the core only when the inspection asked for it (`capture`), which happens for a
    GET without a cookie or an `Authorization` header from a machine that is not contained. The core checks this again.
 2. The core stores a response only if a shared HTTP cache could store it. The status is 200, a same-origin redirect,
-   401, 404 or 410. There is no `Set-Cookie`, no `Cache-Control: private` or `no-store`, a text, HTML, JSON or XML
+   401, 404 or 410. There is no `Set-Cookie`, no `Cache-Control: private` or `no-store`, an HTML, text, JSON, XML, JavaScript or CSS
    type and a body of at most 64 KiB. Decoy routes and bait paths are never stored. Copies are refreshed from live
    traffic every five minutes and held within a memory budget (`shadow_cache_bytes`, 4 MiB by default), oldest first.
 3. A contained GET is answered with the copy for the same URL, else the copy for the bare path without a query

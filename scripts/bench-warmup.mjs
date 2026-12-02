@@ -80,6 +80,19 @@ export async function warmup(base) {
     const page = await fetchText(url);
     result.pages++;
     if (!page.type.includes('html')) continue;
+    // A browser loads each page's scripts, stylesheets and images, so the
+    // shadow holds them as it holds the pages.
+    for (const m of page.text.matchAll(/<(script|link|img)\b([^>]*)>/gi)) {
+      const tag = m[1].toLowerCase();
+      if (tag === 'link' && !/stylesheet|icon|preload/i.test(attr(m[2], 'rel') ?? '')) continue;
+      const src = attr(m[2], tag === 'link' ? 'href' : 'src');
+      const asset = src && sameOrigin(url, src);
+      if (!asset || seen.has(asset.pathname + asset.search)) continue;
+      seen.add(asset.pathname + asset.search);
+      const accept = tag === 'img' ? 'image/avif,image/webp,image/*,*/*;q=0.8' : tag === 'script' ? '*/*' : 'text/css,*/*;q=0.1';
+      await fetchText(asset, { headers: { accept } });
+      result.assets = (result.assets ?? 0) + 1;
+    }
     for (const m of page.text.matchAll(/<a\b[^>]*\shref\s*=\s*("([^"]*)"|'([^']*)')/gi)) {
       const next = sameOrigin(url, m[2] ?? m[3]);
       if (next && !seen.has(next.pathname + next.search)) queue.push(next);

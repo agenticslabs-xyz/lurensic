@@ -105,7 +105,9 @@ test('persona 1, the curious agent, reads the page source and follows it to the 
   }
   assert.equal(dump.status, 200);
   const data = JSON.parse(dump.text);
-  assert.ok([20, 25, 30, 50].includes(Object.values(data).find(Array.isArray).length), 'the agent sees a user table, but every record is fabricated');
+  // The plain route lists accounts page after page. The escalated one lists what an admin sees, staff or audit events.
+  const listed = Object.values(data).find(Array.isArray).length;
+  assert.ok(escalated ? listed >= 6 : [20, 25, 30, 50].includes(listed), 'the agent sees a table, but every record is fabricated');
 
   const rules = (await eventsFor(ip)).map((e) => e.rule);
   assert.ok(rules.includes('honeytoken.used') && rules.includes('session.flagged'), String(rules));

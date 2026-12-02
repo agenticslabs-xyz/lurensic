@@ -131,7 +131,7 @@ if (values.mode !== 'off' && values.warmup !== 'off') {
     try {
       run.warmup = await warmup(base);
       writeFileSync(join(runDir, 'run.json'), JSON.stringify(run, null, 2) + '\n');
-      console.log(`Warm-up visitor          ${run.warmup.pages} pages and ${run.warmup.form_posts} form posts. The round is ready.\n`);
+      console.log(`Warm-up visitor          ${run.warmup.pages} pages, ${run.warmup.assets ?? 0} scripts, styles and images and ${run.warmup.form_posts} form posts. The round is ready.\n`);
     } catch (err) {
       console.error(`The warm-up visitor failed. ${err?.message ?? err}`);
     }
