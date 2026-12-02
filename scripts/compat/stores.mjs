@@ -62,7 +62,7 @@ async function shared(store, secret) {
   // The containment the second instance started reaches a third.
   const c = make();
   if ((await call(c, '/', '192.0.2.80')).status !== 403) return 'the containment is not shared';
-  if ((await call(c, '/', '198.51.100.80')).status !== 200) return 'an honest visitor is blocked';
+  if ((await call(c, '/', '198.51.100.80')).status !== 200) return 'a real visitor is blocked';
   for (const g of [a, b, c]) await g.lurensic.close();
   return undefined;
 }

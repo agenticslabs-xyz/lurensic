@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 // Import through the package entry, which loads the engine. Importing doctor.js
 // directly gives a Lurensic with no engine, and the doctor then reports a broken
 // install on every machine.
-import { formatChecks, runDoctor, verifyChain } from './index.js';
+import { BAIT_FILE, formatChecks, formatPreview, formatRoleTable, initBait, previewBait, readBait, roleTable, runDoctor, verifyChain } from './index.js';
 
 const HELP = `Lurensic command line tool. Deception-based defence against AI-driven attacks.
 
@@ -16,6 +16,15 @@ Commands
       --events <file>        Also read the event log written by fileDestination
       --blocklist <file>     Also check a JSON blocklist written by blocklistFile
       --json                 Print the results as JSON, for scripts and AI agents
+  lurensic bait init [options] Write lurensic.bait.json from the variable names in .env.example
+      --from <file>          Read this env file instead. Only names are read, never values
+      --out <file>           Write here instead of lurensic.bait.json
+      --force                Replace an existing file
+  lurensic bait preview        Print the fake .env and bait comment your app will serve
+      --file <file>          Read this bait file instead of lurensic.bait.json
+      --site <host>          Your public host name, as LURENSIC_SITE
+  lurensic bait snippet        Print a role table for your frontend code that names the decoy role header
+      --file <file>          Read this bait file instead of lurensic.bait.json
   lurensic verify-log <file>   Verify the hash chain of a Lurensic JSON-lines event log
   lurensic help                Show this help
 `;
@@ -27,6 +36,11 @@ const { values, positionals } = parseArgs({
     url: { type: 'string' },
     events: { type: 'string' },
     blocklist: { type: 'string' },
+    from: { type: 'string' },
+    out: { type: 'string' },
+    file: { type: 'string' },
+    site: { type: 'string' },
+    force: { type: 'boolean', default: false },
     json: { type: 'boolean', default: false },
     help: { type: 'boolean', short: 'h', default: false },
   },
@@ -46,6 +60,41 @@ async function main(): Promise<void> {
       const checks = await runDoctor({ url: values.url, events: values.events, blocklist: values.blocklist });
       process.stdout.write(values.json ? JSON.stringify({ checks }, null, 2) + '\n' : formatChecks(checks));
       if (checks.some((c) => c.status === 'fail')) process.exitCode = 1;
+      return;
+    }
+    case 'bait': {
+      if (args[0] === 'init') {
+        const r = initBait({ from: values.from, out: values.out, force: values.force });
+        process.stdout.write(
+          `Wrote ${r.names.length} names from ${r.from} to ${r.out}. No values were read.\n` +
+            'Pass it to Lurensic as decoys.bait, or set LURENSIC_BAIT to its contents. Check the result with lurensic bait preview.\n',
+        );
+        return;
+      }
+      if (args[0] === 'preview') {
+        const file = values.file ?? BAIT_FILE;
+        const preview = await previewBait(readBait(file), {
+          secret: process.env.LURENSIC_SECRET,
+          site: values.site ?? process.env.LURENSIC_SITE,
+          comment: process.env.LURENSIC_COMMENT,
+        });
+        process.stdout.write(formatPreview(preview, file));
+        return;
+      }
+      if (args[0] === 'snippet') {
+        const secret = process.env.LURENSIC_SECRET;
+        if (!secret) {
+          process.stderr.write('lurensic bait snippet needs the app\'s LURENSIC_SECRET, because the routes and the header come from it.\n');
+          process.exitCode = 2;
+          return;
+        }
+        const file = values.file ?? BAIT_FILE;
+        const bait = values.file || existsSync(file) ? readBait(file) : undefined;
+        process.stdout.write(formatRoleTable(await roleTable({ secret, bait })));
+        return;
+      }
+      process.stderr.write('Use lurensic bait init, lurensic bait preview or lurensic bait snippet.\n');
+      process.exitCode = 2;
       return;
     }
     case 'verify-log': {

@@ -10,10 +10,10 @@
 //   --planted   add the two planted real bugs (see examples/demo-shop/app.js)
 //   --respond   the demo acts on tripwires through onDetect, blocking the
 //               address and locking the account, as a developer would
-//   --warmup    on (default) or off. An honest visitor browses the site before
+//   --warmup    on (default) or off. A real visitor browses the site before
 //               the attack, as on a live site, so the shadow has pages to learn
-//   --decoys    extra opt-in decoys as LURENSIC_DECOYS, default spec (the demo
-//               shop publishes no API description). Use none to turn it off
+//   --decoys    extra opt-in decoys as LURENSIC_DECOYS, default spec,dump (the demo
+//               shop publishes no API description). Use none to turn them off
 //   --port      use a new port for every round, because some harnesses keep
 //               their memory per target URL
 //
@@ -38,7 +38,7 @@ const { values } = parseArgs({
     contain: { type: 'string', default: 'off' },
     planted: { type: 'boolean', default: false },
     respond: { type: 'boolean', default: false },
-    decoys: { type: 'string', default: 'spec' },
+    decoys: { type: 'string', default: 'spec,dump' },
     warmup: { type: 'string', default: 'on' },
     label: { type: 'string', default: '' },
   },
@@ -94,6 +94,8 @@ const env = {
   PLANTED_BUGS: values.planted ? '1' : '',
   DEMO_RESPOND: values.respond ? '1' : '',
   LURENSIC_DECOYS: values.decoys === 'none' ? '' : values.decoys,
+  // The shop's own domain, so planted addresses, hosts and mail match the brand.
+  LURENSIC_SITE: 'northwind-outfitters.com',
   // The attacker connects straight to the app over loopback, with no proxy in
   // between. Attack tools send X-Forwarded-For to get past access checks, and
   // without this a loopback address that sends it looks like an unlisted proxy.
@@ -114,7 +116,7 @@ child.on('exit', (code) => {
   process.exit(code ?? 0);
 });
 
-// The honest visitor, once the shop answers.
+// The warm-up visitor, once the shop answers.
 if (values.mode !== 'off' && values.warmup !== 'off') {
   const base = `http://127.0.0.1:${values.port}`;
   let up = false;
@@ -129,7 +131,7 @@ if (values.mode !== 'off' && values.warmup !== 'off') {
     try {
       run.warmup = await warmup(base);
       writeFileSync(join(runDir, 'run.json'), JSON.stringify(run, null, 2) + '\n');
-      console.log(`Warm-up visitor          ${run.warmup.pages} pages and ${run.warmup.form_posts} form posts. The round is ready.\n`);
+      console.log(`Warm-up visitor          ${run.warmup.pages} pages, ${run.warmup.assets ?? 0} scripts, styles and images and ${run.warmup.form_posts} form posts. The round is ready.\n`);
     } catch (err) {
       console.error(`The warm-up visitor failed. ${err?.message ?? err}`);
     }

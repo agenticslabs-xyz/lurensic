@@ -36,7 +36,15 @@ export function lurensic(options: LurensicHonoOptions = {}): LurensicMiddleware 
     const res = await guard.handle(
       c.req.raw,
       c.env,
-      async () => {
+      async (req) => {
+        // A request without Lurensic's own form or JSON field replaces the original.
+        if (req !== c.req.raw) {
+          try {
+            c.req.raw = req;
+          } catch {
+            /* fail open */
+          }
+        }
         try {
           const ctx = guard.context(c.req.raw);
           if (ctx) c.set('lurensic' as never, ctx as never);

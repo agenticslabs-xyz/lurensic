@@ -69,7 +69,7 @@ type Next = (request: Request) => Promise<Response>;
 const MAX_DECORATE = 1024 * 1024;
 /** The largest body kept for the shadow, as in the Express adapter. */
 const MAX_CAPTURE = 64 * 1024;
-const ENV_KEYS = ['LURENSIC_SECRET', 'LURENSIC_MODE', 'LURENSIC_DECOYS', 'LURENSIC_SITE', 'LURENSIC_CONTAINMENT', 'LURENSIC_PROXY', 'LURENSIC_DISABLED', 'NODE_ENV', 'RENDER'] as const;
+const ENV_KEYS = ['LURENSIC_SECRET', 'LURENSIC_SECRET_PREVIOUS', 'LURENSIC_MODE', 'LURENSIC_COMMENT', 'LURENSIC_BAIT', 'LURENSIC_DECOYS', 'LURENSIC_SITE', 'LURENSIC_CONTAINMENT', 'LURENSIC_PROXY', 'LURENSIC_DISABLED', 'NODE_ENV', 'RENDER'] as const;
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 const contexts = new WeakMap<Request, LurensicContext>();
@@ -172,8 +172,39 @@ function bindingsEnv(platform: unknown): Env {
   for (const key of ENV_KEYS) {
     const v = (platform as Record<string, unknown>)[key];
     if (typeof v === 'string') out[key] = v;
+    // Wrangler can bind a var as a JSON object, which suits LURENSIC_BAIT.
+    else if (key === 'LURENSIC_BAIT' && v && typeof v === 'object') out[key] = JSON.stringify(v);
   }
   return out;
+}
+
+/**
+ * The request without the fields Lurensic adds to forms and JSON responses,
+ * so the app only ever receives its own fields. A request without them, or
+ * with a body Lurensic did not read whole, is passed on as it came.
+ */
+export function withoutOwnFields(request: Request, info: HttpRequest, fields: string[], maxBody: number): Request {
+  const body = info.body;
+  if (!fields.length || !body || body.length >= maxBody || !fields.some((f) => body.includes(f))) return request;
+  const type = (request.headers.get('content-type') ?? '').toLowerCase();
+  let rebuilt: string | undefined;
+  if (type.startsWith('application/x-www-form-urlencoded')) {
+    const params = new URLSearchParams(body);
+    if (!fields.some((f) => params.has(f))) return request;
+    for (const f of fields) params.delete(f);
+    rebuilt = params.toString();
+  } else if (type.includes('json')) {
+    const parsed: unknown = JSON.parse(body);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return request;
+    const obj = parsed as Record<string, unknown>;
+    if (!fields.some((f) => Object.prototype.hasOwnProperty.call(obj, f))) return request;
+    for (const f of fields) delete obj[f];
+    rebuilt = JSON.stringify(obj);
+  }
+  if (rebuilt === undefined) return request;
+  const headers = new Headers(request.headers);
+  headers.delete('content-length');
+  return new Request(request, { body: rebuilt, headers });
 }
 
 async function readText(stream: ReadableStream<Uint8Array>, limit: number): Promise<string> {
@@ -378,7 +409,17 @@ export class FetchGuard {
     }
 
     const started = performance.now();
-    const res = await next(request);
+    let forApp = request;
+    try {
+      forApp = withoutOwnFields(request, info, k.ownFields(), k.maxBodyBytes);
+      if (forApp !== request) {
+        const ctx = contexts.get(request);
+        if (ctx) contexts.set(forApp, ctx);
+      }
+    } catch {
+      forApp = request;
+    }
+    const res = await next(forApp);
     let out = res;
     try {
       const facts: ResponseFacts = {

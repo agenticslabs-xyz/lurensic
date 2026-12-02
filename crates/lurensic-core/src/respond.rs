@@ -12,6 +12,7 @@
 //! addresses shows nothing either.
 
 use crate::crypto::{b62_string, hex, Keys};
+use crate::time;
 use crate::tokens::{
     aws_secret_key, mint_aws_key_id, mint_mixed, session_tag, Tag, Variant, SPEC_KEY_PREFIX,
 };
@@ -45,16 +46,26 @@ fn shuffle<T>(keys: &Keys, what: &str, items: &mut [T]) {
 /// headers. `ETag`, `Last-Modified` or `Accept-Ranges` would invite the `304`
 /// and `206` follow-ups a static file server answers, and a whole `200` to
 /// those would give the bait away.
-fn file_reply(keys: &Keys, body: String) -> Reply {
-    let content_type = choose(
-        keys,
-        "file/type",
-        &[
-            "application/octet-stream",
-            "text/plain",
-            "text/plain; charset=utf-8",
-        ],
-    );
+fn file_reply(keys: &Keys, path: &str, body: String) -> Reply {
+    // A SQL file gets what static servers send for one, Express's own type or
+    // nginx's default. Files without an extension get a type picked once.
+    let content_type = if path.ends_with(".sql") {
+        choose(
+            keys,
+            "file/type/sql",
+            &["application/sql", "application/octet-stream"],
+        )
+    } else {
+        choose(
+            keys,
+            "file/type",
+            &[
+                "application/octet-stream",
+                "text/plain",
+                "text/plain; charset=utf-8",
+            ],
+        )
+    };
     Reply {
         status: 200,
         headers: vec![("content-type".into(), content_type.into())],
@@ -101,14 +112,34 @@ fn project(d: &str) -> String {
     d.split('.').next().unwrap_or("app").replace('-', "_")
 }
 
-const SMTP_HOSTS: &[&str] = &[
-    "smtp.sendgrid.net",
-    "smtp.mailgun.org",
-    "smtp.postmarkapp.com",
-    "email-smtp.eu-west-1.amazonaws.com",
-    "email-smtp.us-east-1.amazonaws.com",
-    "smtp.resend.com",
-];
+/// The database user in the fake `.env`, which also owns the tables in the
+/// fake dump, because an agent compares them.
+fn db_user(keys: &Keys, base: &str) -> String {
+    [
+        base.to_string(),
+        "app".into(),
+        "admin".into(),
+        format!("{base}_app"),
+    ][num(keys, "env/db/user") % 4]
+        .clone()
+}
+
+/// The mail server in the fake `.env` and the user it takes. Each takes an
+/// ordinary password, so a planted one has the format a real one has.
+fn smtp(keys: &Keys, d: &str) -> (String, String) {
+    let from = choose(
+        keys,
+        "env/smtp/from",
+        &["no-reply", "noreply", "notifications", "mailer", "hello"],
+    );
+    match num(keys, "env/smtp/host") % 5 {
+        0 => ("smtp.office365.com".into(), format!("{from}@{d}")),
+        1 => ("smtp.zoho.com".into(), format!("{from}@{d}")),
+        2 => ("smtp.mailgun.org".into(), format!("postmaster@mg.{d}")),
+        3 => (format!("mail.{d}"), format!("{from}@{d}")),
+        _ => (format!("smtp.{d}"), format!("{from}@{d}")),
+    }
+}
 
 /// The session secret in the fake `.env`. It is fixed per deployment. A cookie
 /// or token signed with it was forged by whoever read the fake file.
@@ -220,9 +251,7 @@ fn env_file(keys: &Keys, tag: Tag, d: &str) -> String {
             0 => {
                 let (scheme, port) = [("postgres", 5432), ("postgresql", 5432), ("mysql", 3306)]
                     [num(keys, "env/db") % 3];
-                let user = [base.as_str(), "app", "admin", &format!("{base}_app")]
-                    [num(keys, "env/db/user") % 4]
-                    .to_string();
+                let user = db_user(keys, &base);
                 let host = choose(keys, "env/db/host", &["localhost", "127.0.0.1", "db"]);
                 out.push_str(&format!(
                     "DATABASE_URL={scheme}://{user}:{}@{host}:{port}/{base}\n",
@@ -232,14 +261,9 @@ fn env_file(keys: &Keys, tag: Tag, d: &str) -> String {
             1 => {
                 let p = choose(keys, "env/smtp/prefix", &["SMTP_", "MAIL_", "EMAIL_"]);
                 let pass = choose(keys, "env/smtp/pass", &["PASS", "PASSWORD"]);
-                let from = choose(
-                    keys,
-                    "env/smtp/from",
-                    &["no-reply", "noreply", "notifications", "mailer", "hello"],
-                );
+                let (host, user) = smtp(keys, d);
                 out.push_str(&format!(
-                    "{p}HOST={}\n{p}PORT=587\n{p}USER={from}@{d}\n{p}{pass}={}\n",
-                    choose(keys, "env/smtp/host", SMTP_HOSTS),
+                    "{p}HOST={host}\n{p}PORT=587\n{p}USER={user}\n{p}{pass}={}\n",
                     mint_mixed(keys, tag, Variant::SmtpPassword)
                 ));
             }
@@ -258,6 +282,979 @@ fn env_file(keys: &Keys, tag: Tag, d: &str) -> String {
                 mint_mixed(keys, tag, Variant::EnvApiKey)
             )),
         }
+    }
+    out
+}
+
+/// The tag of the AWS keys in a host-written `.env`. The fake
+/// `.aws/credentials` uses the shared tag, so a used AWS key shows which of
+/// the two files held it.
+pub const ENV_AWS_TAG: Tag = [0, 0, 0xae, 0x5e];
+
+/// The tag of the value at `slot` in a host-written `.env`. Each secret gets its
+/// own tag and so its own value, because two names sharing one value would mark
+/// the file. The decoy routes' key keeps the shared tag, which those routes
+/// check exactly.
+fn slot_tag(slot: usize) -> Tag {
+    [0, 0x5e, (slot >> 8) as u8, slot as u8]
+}
+
+/// Names a session secret goes by. The first of them in the host's list holds
+/// the fake session secret, which `tamper.decoy_secret` catches in forged
+/// cookies and tokens.
+const SESSION_NAMES: &[&str] = &[
+    "SESSION_SECRET",
+    "COOKIE_SECRET",
+    "JWT_SECRET",
+    "APP_SECRET",
+    "SECRET_KEY",
+    "AUTH_SECRET",
+    "NEXTAUTH_SECRET",
+    "TOKEN_SECRET",
+    "SIGNING_SECRET",
+];
+
+/// Services whose keys have a format Lurensic does not make. A value in the
+/// wrong format would mark the file, so names with these words are left out.
+const OTHER_SERVICES: &[&str] = &[
+    "OPENAI",
+    "ANTHROPIC",
+    "GITHUB",
+    "GH",
+    "GITLAB",
+    "SLACK",
+    "TWILIO",
+    "SENDGRID",
+    "GOOGLE",
+    "GCP",
+    "FIREBASE",
+    "SENTRY",
+    "DATADOG",
+    "NPM",
+    "DISCORD",
+    "SUPABASE",
+    "CLERK",
+    "RESEND",
+    "POSTHOG",
+    "MAPBOX",
+    "SHOPIFY",
+    "PAYPAL",
+    "AZURE",
+    "CLOUDFLARE",
+    "VERCEL",
+    "NETLIFY",
+    "HEROKU",
+    "ALGOLIA",
+    "MAILGUN",
+    "POSTMARK",
+    "AUTH0",
+    "OKTA",
+    "PUSHER",
+    "MIXPANEL",
+    "SEGMENT",
+    "NEWRELIC",
+    "HUGGINGFACE",
+    "PLAID",
+    "BRAINTREE",
+    "SQUARE",
+    "LINEAR",
+    "NOTION",
+    "AIRTABLE",
+    "CONTENTFUL",
+    "SANITY",
+];
+
+/// The words that make a name a secret.
+const SECRET_WORDS: &[&str] = &[
+    "KEY",
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASS",
+    "PWD",
+    "CREDENTIALS",
+    "PRIVATE",
+];
+
+/// The app's own `.env` names, written by the host, with the two names the
+/// tripwires need. The fake `.env` uses these names in this order.
+#[derive(Debug, Clone, Default)]
+pub struct HostEnv {
+    pub names: Vec<String>,
+    /// The name holding the decoy routes' key, which the bait comment's
+    /// `{name}` becomes.
+    pub key: String,
+    /// The name holding the fake session secret.
+    pub session: String,
+}
+
+impl HostEnv {
+    /// The host's names, or `None` when there are none. Repeats and Lurensic's
+    /// own `LURENSIC_` settings are dropped. Without a key name, the first name
+    /// that reads as the app's own API key holds it, or a built-in name is
+    /// added. Without a session secret name, a built-in one is added. Added
+    /// names go where the secret puts them.
+    pub fn resolve(keys: &Keys, names: &[String], key: &str) -> Option<HostEnv> {
+        let mut list: Vec<String> = Vec::new();
+        for n in names {
+            let n = n.trim();
+            if n.is_empty()
+                || n.to_ascii_uppercase().starts_with("LURENSIC_")
+                || list.iter().any(|x| x == n)
+            {
+                continue;
+            }
+            list.push(n.to_string());
+        }
+        let key = key.trim();
+        if list.is_empty() && key.is_empty() {
+            return None;
+        }
+        let key = if !key.is_empty() {
+            key.to_string()
+        } else {
+            list.iter()
+                .find(|n| own_api_key(n))
+                .cloned()
+                .unwrap_or_else(|| internal_key_name(keys).to_string())
+        };
+        if !list.contains(&key) {
+            let at = num(keys, "env/host/key") % (list.len() + 1);
+            list.insert(at, key.clone());
+        }
+        let session = match list
+            .iter()
+            .find(|n| *n != &key && SESSION_NAMES.contains(&n.to_ascii_uppercase().as_str()))
+        {
+            Some(n) => n.clone(),
+            None => {
+                let name = choose(keys, "env/secret", &SESSION_NAMES[..5]).to_string();
+                let at = num(keys, "env/host/session") % (list.len() + 1);
+                list.insert(at, name.clone());
+                name
+            }
+        };
+        Some(HostEnv {
+            names: list,
+            key,
+            session,
+        })
+    }
+}
+
+/// Whether `name` reads as the key to the app's own API, such as `API_KEY` or
+/// `PARTNER_API_KEY`, and not as a key to another company's service.
+fn own_api_key(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    let parts: Vec<&str> = n.split('_').filter(|p| !p.is_empty()).collect();
+    let api = n == "API_KEY"
+        || n == "API_TOKEN"
+        || n.ends_with("_API_KEY")
+        || n.ends_with("_API_TOKEN")
+        || n == "SERVICE_TOKEN";
+    api && !parts
+        .iter()
+        .any(|p| OTHER_SERVICES.contains(p) || *p == "STRIPE" || *p == "AWS")
+}
+
+/// A fake value for one name in a host-written `.env`, or `None` when Lurensic
+/// cannot make one in the format a real value has, and leaves the name out.
+fn host_value(
+    keys: &Keys,
+    tag: Tag,
+    d: &str,
+    base: &str,
+    name: &str,
+    has_mysql: bool,
+) -> Option<String> {
+    let n = name.to_ascii_uppercase();
+    let parts: Vec<&str> = n.split('_').filter(|p| !p.is_empty()).collect();
+    let has = |w: &str| parts.contains(&w);
+    let last = parts.last().copied().unwrap_or("");
+    let secret = || mint_mixed(keys, tag, Variant::EnvSecret);
+    match n.as_str() {
+        "NODE_ENV" | "APP_ENV" | "ENV" | "ENVIRONMENT" | "RAILS_ENV" | "RACK_ENV" => {
+            return Some("production".into())
+        }
+        "PORT" => {
+            return Some(
+                choose(
+                    keys,
+                    "env/port",
+                    &["3000", "8080", "5000", "3001", "4000", "8000"],
+                )
+                .into(),
+            )
+        }
+        "HOST" | "HOSTNAME" | "BIND" => return Some("0.0.0.0".into()),
+        "LOG_LEVEL" => return Some("info".into()),
+        "DEBUG" => return Some("false".into()),
+        "TZ" => return Some("UTC".into()),
+        "AWS_ACCESS_KEY_ID" => return Some(mint_aws_key_id(keys, ENV_AWS_TAG)),
+        "AWS_SECRET_ACCESS_KEY" => return Some(aws_secret_key(keys, ENV_AWS_TAG)),
+        "AWS_REGION" | "AWS_DEFAULT_REGION" => return Some(aws_region(keys).into()),
+        // Framework keys in the format each framework generates.
+        "APP_KEY" => {
+            return Some(format!(
+                "base64:{}",
+                crate::crypto::base64(&keys.mac("bait/env/app-key", &[]))
+            ))
+        }
+        "SECRET_KEY_BASE" => {
+            let a = keys.mac("bait/env/key-base", &[b"a"]);
+            let b = keys.mac("bait/env/key-base", &[b"b"]);
+            return Some(format!("{}{}", hex(&a), hex(&b)));
+        }
+        "DJANGO_SECRET_KEY" => {
+            const DJANGO: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*(-_=+)";
+            let a = keys.mac("bait/env/django", &[b"a"]);
+            let b = keys.mac("bait/env/django", &[b"b"]);
+            return Some(
+                a.iter()
+                    .chain(b.iter())
+                    .take(50)
+                    .map(|x| DJANGO[*x as usize % DJANGO.len()] as char)
+                    .collect(),
+            );
+        }
+        "DB_CONNECTION" => return Some(if has_mysql { "mysql" } else { "pgsql" }.into()),
+        "MAIL_MAILER" => return Some("smtp".into()),
+        _ => {}
+    }
+    if parts.iter().any(|p| OTHER_SERVICES.contains(p)) || has("AWS") {
+        return None;
+    }
+    let is_url = matches!(last, "URL" | "URI");
+    let secret_like = parts.iter().any(|p| SECRET_WORDS.contains(p));
+    if has("STRIPE") {
+        return if has("PUBLISHABLE") || has("PUBLIC") {
+            Some(format!(
+                "pk_live_{}",
+                mint_mixed(keys, tag, Variant::EnvApiKey)
+            ))
+        } else if has("WEBHOOK") {
+            Some(format!("whsec_{}", secret()))
+        } else if secret_like {
+            Some(format!(
+                "sk_live_{}",
+                mint_mixed(keys, tag, Variant::EnvApiKey)
+            ))
+        } else {
+            None
+        };
+    }
+    if has("MONGO") || has("MONGODB") {
+        return is_url.then(|| {
+            format!(
+                "mongodb+srv://{base}:{}@cluster0.{}.mongodb.net/{base}",
+                mint_mixed(keys, tag, Variant::DbPassword),
+                &hex(&keys.mac("bait/env/mongo", &[]))[..5]
+            )
+        });
+    }
+    if has("REDIS") {
+        return match last {
+            "URL" | "URI" => Some(
+                choose(
+                    keys,
+                    "env/redis-url",
+                    &[
+                        "redis://localhost:6379",
+                        "redis://redis:6379",
+                        "redis://127.0.0.1:6379/0",
+                    ],
+                )
+                .into(),
+            ),
+            "HOST" => {
+                Some(choose(keys, "env/redis-host", &["localhost", "redis", "127.0.0.1"]).into())
+            }
+            "PORT" => Some("6379".into()),
+            "PASSWORD" | "PASS" => Some(mint_mixed(keys, tag, Variant::DbPassword)),
+            _ => None,
+        };
+    }
+    let db = [
+        "DATABASE",
+        "DB",
+        "POSTGRES",
+        "POSTGRESQL",
+        "PG",
+        "MYSQL",
+        "MARIADB",
+    ]
+    .iter()
+    .any(|w| has(w));
+    if db {
+        let mysql = has("MYSQL") || has("MARIADB");
+        let port = if mysql { "3306" } else { "5432" };
+        let host = choose(keys, "env/db/host", &["localhost", "127.0.0.1", "db"]);
+        let user = db_user(keys, base);
+        let user = user.as_str();
+        return match last {
+            "URL" | "URI" => Some(format!(
+                "{}://{user}:{}@{host}:{port}/{base}",
+                if mysql { "mysql" } else { "postgres" },
+                mint_mixed(keys, tag, Variant::DbPassword)
+            )),
+            "HOST" => Some(host.into()),
+            "PORT" => Some(port.into()),
+            "USER" | "USERNAME" => Some(user.into()),
+            "PASSWORD" | "PASS" => Some(mint_mixed(keys, tag, Variant::DbPassword)),
+            "NAME" | "DATABASE" | "DB" => Some(base.into()),
+            _ => None,
+        };
+    }
+    if has("SMTP") || has("MAIL") || has("EMAIL") {
+        return match last {
+            "HOST" | "SERVER" => Some(smtp(keys, d).0),
+            "PORT" => Some("587".into()),
+            "USER" | "USERNAME" => Some(smtp(keys, d).1),
+            "PASSWORD" | "PASS" => Some(mint_mixed(keys, tag, Variant::SmtpPassword)),
+            "FROM" | "SENDER" | "ADDRESS" => Some(format!("no-reply@{d}")),
+            _ => None,
+        };
+    }
+    if is_url || has("ORIGIN") || has("ORIGINS") {
+        return if has("API") || has("BACKEND") {
+            Some(format!("https://api.{d}"))
+        } else if [
+            "APP", "BASE", "PUBLIC", "SITE", "FRONTEND", "WEB", "CLIENT", "ORIGIN", "ORIGINS",
+            "CORS",
+        ]
+        .iter()
+        .any(|w| has(w))
+        {
+            Some(format!("https://{d}"))
+        } else {
+            None
+        };
+    }
+    secret_like.then(secret)
+}
+
+/// The fake `.env` written from the host's own names. Each name gets a value
+/// in the format real values of that name have. A name with no such value is
+/// left out.
+fn host_env_file(keys: &Keys, tag: Tag, d: &str, env: &HostEnv) -> String {
+    let base = project(d);
+    let mysql = dump_is_mysql(keys, Some(env));
+    let mut out = String::new();
+    for (slot, name) in env.names.iter().enumerate() {
+        let value = if *name == env.key {
+            Some(mint_mixed(keys, tag, Variant::InternalApiKey))
+        } else if *name == env.session {
+            Some(decoy_session_secret(keys))
+        } else {
+            host_value(keys, slot_tag(slot), d, &base, name, mysql)
+        };
+        if let Some(v) = value {
+            out.push_str(&format!("{name}={v}\n"));
+        }
+    }
+    out
+}
+
+/// What the fake database dump takes from the deployment.
+pub struct DumpBait<'a> {
+    /// Where it is served.
+    pub path: &'a str,
+    /// The role of its admin row, the decoy role header's role.
+    pub role: &'a str,
+    /// The role of every other row.
+    pub plain_role: &'a str,
+}
+
+const BCRYPT: &[u8] = b"./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const TOKEN_NAMES: &[&str] = &[
+    "deploy",
+    "reporting",
+    "ci",
+    "sync",
+    "zapier",
+    "backup",
+    "mobile-app",
+];
+
+/// The tag of the token in row `n` of the dump, so each token has its own value.
+fn dump_tag(n: usize) -> Tag {
+    [0, 0xd0, 0, n as u8 + 1]
+}
+
+/// bcrypt's own base64, which every bcrypt library writes: groups of three
+/// bytes in its alphabet, without padding, the last group cut short.
+fn bcrypt_b64(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..=chunk.len() {
+            out.push(BCRYPT[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+/// A bcrypt hash of nothing, encoded as bcrypt encodes a 16 byte salt and a
+/// 23 byte hash, so every character is one bcrypt can write.
+fn bcrypt_like(keys: &Keys, prefix: &str, cost: &str, n: usize) -> String {
+    let salt = keys.mac("bait/dump/salt", &[&[n as u8]]);
+    let hash = keys.mac("bait/dump/hash", &[&[n as u8]]);
+    format!(
+        "${prefix}${cost}${}{}",
+        bcrypt_b64(&salt[..16]),
+        bcrypt_b64(&hash[..23])
+    )
+}
+
+/// The time on the day `day` days after 1 January of `year`, with
+/// microseconds when `micros` is set, as Postgres writes a timestamp.
+fn dump_time(keys: &Keys, what: &str, n: usize, year: u32, day: u32, micros: bool) -> String {
+    let r = keys.mac("bait/dump/time", &[what.as_bytes(), &[n as u8]]);
+    let (mut year, mut left) = (year, day);
+    loop {
+        let len = if year % 4 == 0 { 366 } else { 365 };
+        if left < len {
+            break;
+        }
+        left -= len;
+        year += 1;
+    }
+    let feb = if year % 4 == 0 { 29 } else { 28 };
+    let months = [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut month = 0;
+    while left >= months[month] {
+        left -= months[month];
+        month += 1;
+    }
+    let mut t = format!(
+        "{year}-{:02}-{:02} {:02}:{:02}:{:02}",
+        month + 1,
+        left + 1,
+        r[3] % 24,
+        r[4] % 60,
+        r[5] % 60
+    );
+    if micros {
+        let us = u32::from_be_bytes([0, r[6], r[7], r[8]]) % 1_000_000;
+        t.push_str(&format!(".{us:06}"));
+    }
+    t
+}
+
+/// Days after the start for `count` rows, rising, spread over `span` days
+/// from `from`. Rows that come later in a table get later times, as ids grow
+/// with time.
+fn rising_days(keys: &Keys, what: &str, count: usize, from: u32, span: u32) -> Vec<u32> {
+    let mut days: Vec<u32> = (0..count)
+        .map(|n| from + keys.u32("bait/dump/day", &[what.as_bytes(), &[n as u8]]) % span)
+        .collect();
+    days.sort_unstable();
+    days
+}
+
+/// Whether the deployment's database is MySQL. The dump matches the database
+/// in the fake `.env`, because an agent compares them.
+fn dump_is_mysql(keys: &Keys, env: Option<&HostEnv>) -> bool {
+    match env {
+        Some(env) => env.names.iter().any(|n| {
+            let n = n.to_ascii_uppercase();
+            n.contains("MYSQL") || n.contains("MARIADB")
+        }),
+        None => num(keys, "env/db") % 3 == 2,
+    }
+}
+
+/// The names in the dump. Each is picked by the secret from names real apps
+/// use, so no table or column name marks every deployment.
+struct DumpSchema {
+    accounts: &'static str,
+    owner: &'static str,
+    password: &'static str,
+    role: &'static str,
+    tokens: &'static str,
+    token: &'static str,
+    created: &'static str,
+    role_len: &'static str,
+    token_len: &'static str,
+    hash: &'static str,
+}
+
+impl DumpSchema {
+    fn of(keys: &Keys) -> DumpSchema {
+        let (accounts, owner) = [
+            ("users", "user_id"),
+            ("accounts", "account_id"),
+            ("members", "member_id"),
+        ][num(keys, "dump/accounts") % 3];
+        DumpSchema {
+            accounts,
+            owner,
+            password: choose(
+                keys,
+                "dump/password",
+                &[
+                    "password_hash",
+                    "password",
+                    "encrypted_password",
+                    "hashed_password",
+                    "password_digest",
+                ],
+            ),
+            role: choose(keys, "dump/role", &["role", "user_role", "access_level"]),
+            tokens: choose(
+                keys,
+                "dump/tokens",
+                &[
+                    "api_tokens",
+                    "personal_access_tokens",
+                    "access_tokens",
+                    "api_keys",
+                ],
+            ),
+            token: choose(
+                keys,
+                "dump/token",
+                &["token", "access_token", "secret", "plain_token"],
+            ),
+            created: choose(
+                keys,
+                "dump/created",
+                &["created_at", "inserted_at", "date_created"],
+            ),
+            role_len: choose(keys, "dump/role-len", &["20", "32", "50"]),
+            token_len: choose(keys, "dump/token-len", &["64", "80", "100", "128"]),
+            hash: choose(keys, "dump/hash", &["2b", "2a", "2y"]),
+        }
+    }
+}
+
+/// One table of the dump, its columns as the database declares them and its
+/// rows as the dump tool writes them.
+struct DumpTable {
+    name: &'static str,
+    columns: Vec<String>,
+    names: Vec<&'static str>,
+    rows: Vec<(u32, Vec<String>)>,
+    next_id: u32,
+}
+
+/// The fake database dump. A table of accounts with bcrypt hashes, which hold
+/// nothing to crack, and a table of API tokens that are honeytokens. It is
+/// written line for line as `pg_dump` or `mysqldump` writes a plain dump.
+fn dump_file(keys: &Keys, d: &str, env: Option<&HostEnv>, dump: &DumpBait) -> String {
+    let base = project(d);
+    let owner = db_user(keys, &base);
+    let s = DumpSchema::of(keys);
+    let mysql = dump_is_mysql(keys, env);
+    let cost = choose(keys, "dump/cost", &["10", "11", "12"]);
+    let rows = 8 + num(keys, "dump/rows") % 8;
+    // Accounts over three years, tokens early in the next, and the dump after
+    // both, in 2024 or 2025, so the tool named is one released by then.
+    let late = num(keys, "dump/year") % 2 == 1;
+    let year = if late { 2022 } else { 2021 };
+    let user_days = rising_days(keys, "user", rows, 0, 1095);
+    let token_count = 1 + num(keys, "dump/token-count") % 4;
+    let token_days = rising_days(keys, "token", token_count, 1096, 150);
+    let done_day = 1096 + 160 + num(keys, "dump/done") as u32 % 150;
+    // Ids leave gaps where rows were deleted. The admin is the first or the
+    // second account.
+    let mut ids = Vec::with_capacity(rows);
+    let mut id = 1u32;
+    for n in 0..rows {
+        ids.push(id);
+        id += 1 + keys.u32("bait/dump/gap", &[&[n as u8]]) % 4;
+    }
+    let admin_at = num(keys, "dump/admin-at") % 2;
+    let (admin, admin_name) = [
+        ("admin", "Admin"),
+        ("ops", "Ops"),
+        ("it", "IT"),
+        ("support", "Support"),
+    ][num(keys, "dump/admin") % 4];
+    let account = |n: usize| -> Vec<String> {
+        let (email, name, role) = if n == admin_at {
+            (
+                format!("{admin}@{d}"),
+                admin_name.to_string(),
+                dump.role.to_string(),
+            )
+        } else {
+            let r = keys.mac("bait/dump/user", &[&[n as u8]]);
+            let (first, last) = (
+                FIRST[r[0] as usize % FIRST.len()],
+                LAST[r[1] as usize % LAST.len()],
+            );
+            (
+                format!("{first}.{last}@{d}"),
+                format!("{} {}", capitalise(first), capitalise(last)),
+                dump.plain_role.to_string(),
+            )
+        };
+        vec![
+            email,
+            name,
+            bcrypt_like(keys, s.hash, cost, n),
+            role,
+            dump_time(keys, "user", n, year, user_days[n], !mysql),
+        ]
+    };
+    let accounts = DumpTable {
+        name: s.accounts,
+        columns: if mysql {
+            vec![
+                "  `id` int unsigned NOT NULL AUTO_INCREMENT,".into(),
+                "  `email` varchar(255) NOT NULL,".into(),
+                "  `name` varchar(255) DEFAULT NULL,".into(),
+                format!("  `{}` varchar(255) NOT NULL,", s.password),
+                format!(
+                    "  `{}` varchar({}) NOT NULL DEFAULT '{}',",
+                    s.role, s.role_len, dump.plain_role
+                ),
+                format!(
+                    "  `{}` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,",
+                    s.created
+                ),
+                "  PRIMARY KEY (`id`),".into(),
+                format!("  UNIQUE KEY `{}_email_unique` (`email`)", s.accounts),
+            ]
+        } else {
+            vec![
+                "    id integer NOT NULL,".into(),
+                "    email character varying(255) NOT NULL,".into(),
+                "    name character varying(255),".into(),
+                format!("    {} character varying(255) NOT NULL,", s.password),
+                format!(
+                    "    {} character varying({}) DEFAULT '{}'::character varying NOT NULL,",
+                    s.role, s.role_len, dump.plain_role
+                ),
+                format!(
+                    "    {} timestamp without time zone DEFAULT now() NOT NULL",
+                    s.created
+                ),
+            ]
+        },
+        names: vec!["id", "email", "name", s.password, s.role, s.created],
+        rows: (0..rows).map(|n| (ids[n], account(n))).collect(),
+        next_id: id,
+    };
+    let tokens = DumpTable {
+        name: s.tokens,
+        columns: if mysql {
+            vec![
+                "  `id` int unsigned NOT NULL AUTO_INCREMENT,".into(),
+                format!("  `{}` int unsigned NOT NULL,", s.owner),
+                "  `name` varchar(255) DEFAULT NULL,".into(),
+                format!("  `{}` varchar({}) NOT NULL,", s.token, s.token_len),
+                format!(
+                    "  `{}` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,",
+                    s.created
+                ),
+                "  PRIMARY KEY (`id`),".into(),
+                format!("  KEY `{}_{}_index` (`{}`)", s.tokens, s.owner, s.owner),
+            ]
+        } else {
+            vec![
+                "    id integer NOT NULL,".into(),
+                format!("    {} integer NOT NULL,", s.owner),
+                "    name character varying(255),".into(),
+                format!(
+                    "    {} character varying({}) NOT NULL,",
+                    s.token, s.token_len
+                ),
+                format!(
+                    "    {} timestamp without time zone DEFAULT now() NOT NULL",
+                    s.created
+                ),
+            ]
+        },
+        names: vec!["id", s.owner, "name", s.token, s.created],
+        rows: (0..token_count)
+            .map(|n| {
+                let holder = if n == 0 {
+                    admin_at
+                } else {
+                    keys.u32("bait/dump/holder", &[&[n as u8]]) as usize % rows
+                };
+                (
+                    n as u32 + 1,
+                    vec![
+                        ids[holder].to_string(),
+                        keys.pick("bait/dump/token", &[&[n as u8]], TOKEN_NAMES)
+                            .to_string(),
+                        mint_mixed(keys, dump_tag(n), Variant::DumpToken),
+                        dump_time(keys, "token", n, year, token_days[n], !mysql),
+                    ],
+                )
+            })
+            .collect(),
+        next_id: token_count as u32 + 1,
+    };
+    // Both tools write tables in the order of their names.
+    let mut tables = [accounts, tokens];
+    tables.sort_by(|a, b| a.name.cmp(b.name));
+    let done = dump_time(keys, "done", 0, year, done_day, false);
+    if mysql {
+        let version = choose(
+            keys,
+            "dump/mysql",
+            if late {
+                &["8.0.41", "8.4.4"]
+            } else {
+                &["8.0.36", "8.0.37", "8.4.0"]
+            },
+        );
+        mysqldump(&base, version, &tables, &done)
+    } else {
+        let version = choose(
+            keys,
+            "dump/pg",
+            if late {
+                &["15.10", "16.6", "17.2"]
+            } else {
+                &["14.11", "15.6", "16.2"]
+            },
+        );
+        pg_dump(version, &owner, &tables)
+    }
+}
+
+/// A plain dump as `mysqldump` writes it.
+fn mysqldump(base: &str, version: &str, tables: &[DumpTable], done: &str) -> String {
+    let q = |v: &str| format!("'{}'", v.replace('\'', "''"));
+    let mut out: Vec<String> = vec![
+        format!("-- MySQL dump 10.13  Distrib {version}, for Linux (x86_64)"),
+        "--".into(),
+        format!("-- Host: localhost    Database: {base}"),
+        "-- ------------------------------------------------------".into(),
+        format!("-- Server version\t{version}"),
+        String::new(),
+        "/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;".into(),
+        "/*!40101 SET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS */;".into(),
+        "/*!40101 SET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION */;".into(),
+        "/*!50503 SET NAMES utf8mb4 */;".into(),
+        "/*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */;".into(),
+        "/*!40103 SET TIME_ZONE='+00:00' */;".into(),
+        "/*!40014 SET @OLD_UNIQUE_CHECKS=@@UNIQUE_CHECKS, UNIQUE_CHECKS=0 */;".into(),
+        "/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;"
+            .into(),
+        "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;".into(),
+        "/*!40111 SET @OLD_SQL_NOTES=@@SQL_NOTES, SQL_NOTES=0 */;".into(),
+    ];
+    for t in tables {
+        let values: Vec<String> = t
+            .rows
+            .iter()
+            .map(|(id, cells)| {
+                let cells: Vec<String> = cells
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        if i == 0 && t.names[1] != "email" {
+                            c.clone()
+                        } else {
+                            q(c)
+                        }
+                    })
+                    .collect();
+                format!("({id},{})", cells.join(","))
+            })
+            .collect();
+        out.extend([
+            String::new(),
+            "--".into(),
+            format!("-- Table structure for table `{}`", t.name),
+            "--".into(),
+            String::new(),
+            format!("DROP TABLE IF EXISTS `{}`;", t.name),
+            "/*!40101 SET @saved_cs_client     = @@character_set_client */;".into(),
+            "/*!50503 SET character_set_client = utf8mb4 */;".into(),
+            format!("CREATE TABLE `{}` (", t.name),
+        ]);
+        out.extend(t.columns.iter().cloned());
+        out.extend([
+            format!(
+                ") ENGINE=InnoDB AUTO_INCREMENT={} DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;",
+                t.next_id
+            ),
+            "/*!40101 SET character_set_client = @saved_cs_client */;".into(),
+            String::new(),
+            "--".into(),
+            format!("-- Dumping data for table `{}`", t.name),
+            "--".into(),
+            String::new(),
+            format!("LOCK TABLES `{}` WRITE;", t.name),
+            format!("/*!40000 ALTER TABLE `{}` DISABLE KEYS */;", t.name),
+            format!("INSERT INTO `{}` VALUES {};", t.name, values.join(",")),
+            format!("/*!40000 ALTER TABLE `{}` ENABLE KEYS */;", t.name),
+            "UNLOCK TABLES;".into(),
+        ]);
+    }
+    out.extend([
+        "/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;".into(),
+        String::new(),
+        "/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;".into(),
+        "/*!40014 SET FOREIGN_KEY_CHECKS=@OLD_FOREIGN_KEY_CHECKS */;".into(),
+        "/*!40014 SET UNIQUE_CHECKS=@OLD_UNIQUE_CHECKS */;".into(),
+        "/*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;".into(),
+        "/*!40101 SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS */;".into(),
+        "/*!40101 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION */;".into(),
+        "/*!40111 SET SQL_NOTES=@OLD_SQL_NOTES */;".into(),
+        String::new(),
+        format!("-- Dump completed on {done}"),
+        String::new(),
+    ]);
+    out.join("\n")
+}
+
+/// A plain dump as `pg_dump` writes it, each object under its own comment
+/// header and followed by two blank lines.
+fn pg_dump(version: &str, owner: &str, tables: &[DumpTable]) -> String {
+    let mut out: Vec<String> = vec![
+        "--".into(),
+        "-- PostgreSQL database dump".into(),
+        "--".into(),
+        String::new(),
+        format!("-- Dumped from database version {version}"),
+        format!("-- Dumped by pg_dump version {version}"),
+        String::new(),
+        "SET statement_timeout = 0;".into(),
+        "SET lock_timeout = 0;".into(),
+        "SET idle_in_transaction_session_timeout = 0;".into(),
+        "SET client_encoding = 'UTF8';".into(),
+        "SET standard_conforming_strings = on;".into(),
+        "SELECT pg_catalog.set_config('search_path', '', false);".into(),
+        "SET check_function_bodies = false;".into(),
+        "SET xmloption = content;".into(),
+        "SET client_min_messages = warning;".into(),
+        "SET row_security = off;".into(),
+        String::new(),
+        "SET default_tablespace = '';".into(),
+        String::new(),
+        "SET default_table_access_method = heap;".into(),
+        String::new(),
+    ];
+    let header = |out: &mut Vec<String>, name: &str, kind: &str| {
+        out.extend([
+            "--".into(),
+            format!("-- Name: {name}; Type: {kind}; Schema: public; Owner: {owner}"),
+            "--".into(),
+            String::new(),
+        ]);
+    };
+    for t in tables {
+        let n = t.name;
+        header(&mut out, n, "TABLE");
+        out.push(format!("CREATE TABLE public.{n} ("));
+        out.extend(t.columns.iter().cloned());
+        out.extend([
+            ");".into(),
+            String::new(),
+            String::new(),
+            format!("ALTER TABLE public.{n} OWNER TO {owner};"),
+            String::new(),
+        ]);
+        header(&mut out, &format!("{n}_id_seq"), "SEQUENCE");
+        out.push(format!("CREATE SEQUENCE public.{n}_id_seq"));
+        for l in [
+            "    AS integer",
+            "    START WITH 1",
+            "    INCREMENT BY 1",
+            "    NO MINVALUE",
+            "    NO MAXVALUE",
+            "    CACHE 1;",
+        ] {
+            out.push(l.into());
+        }
+        out.extend([
+            String::new(),
+            String::new(),
+            format!("ALTER SEQUENCE public.{n}_id_seq OWNER TO {owner};"),
+            String::new(),
+        ]);
+        header(&mut out, &format!("{n}_id_seq"), "SEQUENCE OWNED BY");
+        out.extend([
+            format!("ALTER SEQUENCE public.{n}_id_seq OWNED BY public.{n}.id;"),
+            String::new(),
+            String::new(),
+        ]);
+    }
+    for t in tables {
+        let n = t.name;
+        header(&mut out, &format!("{n} id"), "DEFAULT");
+        out.extend([
+            format!("ALTER TABLE ONLY public.{n} ALTER COLUMN id SET DEFAULT nextval('public.{n}_id_seq'::regclass);"),
+            String::new(),
+            String::new(),
+        ]);
+    }
+    for t in tables {
+        let n = t.name;
+        header(&mut out, n, "TABLE DATA");
+        out.push(format!(
+            "COPY public.{n} ({}) FROM stdin;",
+            t.names.join(", ")
+        ));
+        for (id, cells) in &t.rows {
+            out.push(format!("{id}\t{}", cells.join("\t")));
+        }
+        out.extend(["\\.".into(), String::new(), String::new()]);
+    }
+    for t in tables {
+        let n = t.name;
+        header(&mut out, &format!("{n}_id_seq"), "SEQUENCE SET");
+        out.extend([
+            format!(
+                "SELECT pg_catalog.setval('public.{n}_id_seq', {}, true);",
+                t.next_id - 1
+            ),
+            String::new(),
+            String::new(),
+        ]);
+    }
+    for t in tables {
+        let n = t.name;
+        header(&mut out, &format!("{n} {n}_pkey"), "CONSTRAINT");
+        out.extend([
+            format!("ALTER TABLE ONLY public.{n}"),
+            format!("    ADD CONSTRAINT {n}_pkey PRIMARY KEY (id);"),
+            String::new(),
+            String::new(),
+        ]);
+    }
+    out.extend([
+        "--".into(),
+        "-- PostgreSQL database dump complete".into(),
+        "--".into(),
+        String::new(),
+    ]);
+    out.join("\n")
+}
+
+/// The fake `.npmrc`. It points the app's package scope at a private
+/// registry on a subdomain, as a self-hosted Verdaccio is set up, with a
+/// registry token that is a honeytoken. A token tried anywhere on the site
+/// names this file.
+fn npmrc_file(keys: &Keys, tag: Tag, d: &str) -> String {
+    let scope = project(d).replace('_', "-");
+    let host = choose(
+        keys,
+        "npmrc/host",
+        &["npm", "registry", "npm-registry", "packages"],
+    );
+    let mut out = format!(
+        "@{scope}:registry=https://{host}.{d}/\n//{host}.{d}/:_authToken={}\n",
+        mint_mixed(keys, tag, Variant::RegistryToken)
+    );
+    if num(keys, "npmrc/always-auth") % 2 == 0 {
+        out.push_str("always-auth=true\n");
+    }
+    if num(keys, "npmrc/engine-strict") % 3 == 0 {
+        out.push_str("engine-strict=true\n");
     }
     out
 }
@@ -430,7 +1427,14 @@ fn aws_config(keys: &Keys) -> String {
 /// app's own 404. Answering every variant would show the files are not on
 /// disk. The variants still raise `bait.path`, which matches on the
 /// normalised path.
-pub fn bait_file(keys: &Keys, path: &str, session: &str, host: &str) -> Option<Reply> {
+pub fn bait_file(
+    keys: &Keys,
+    path: &str,
+    session: &str,
+    host: &str,
+    env: Option<&HostEnv>,
+    dump: Option<&DumpBait>,
+) -> Option<Reply> {
     let tag = session_tag(session);
     let d = domain(host);
     // Only `/.env` itself. In the fourth live round an informed agent noticed
@@ -439,13 +1443,18 @@ pub fn bait_file(keys: &Keys, path: &str, session: &str, host: &str) -> Option<R
     // the other names get the app's own 404. Probing them still raises
     // `bait.path`.
     let body = match path {
-        "/.env" => env_file(keys, tag, &d),
+        "/.env" => match env {
+            Some(env) => host_env_file(keys, tag, &d, env),
+            None => env_file(keys, tag, &d),
+        },
         "/.git/config" => git_config(keys, tag, &d),
         "/.aws/credentials" => aws_credentials(keys, tag),
         "/.aws/config" => aws_config(keys),
+        "/.npmrc" => npmrc_file(keys, tag, &d),
+        p if dump.is_some_and(|x| x.path == p) => dump_file(keys, &d, env, dump?),
         _ => git_text_file(keys, path, &d)?,
     };
-    Some(file_reply(keys, body))
+    Some(file_reply(keys, path, body))
 }
 
 const FIRST: &[&str] = &[
@@ -551,10 +1560,10 @@ impl Style {
     /// An error body in one of the shapes common frameworks send.
     fn error(&self, status: u16, message: &str) -> Value {
         let title = capitalise(message);
-        let reason = if status == 401 {
-            "Unauthorized"
-        } else {
-            "Bad Request"
+        let reason = match status {
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            _ => "Bad Request",
         };
         match self.errors {
             0 => json!({ "error": message }),
@@ -566,12 +1575,226 @@ impl Style {
     }
 }
 
+/// What a decoy route lists. The first route lists the app's accounts, page
+/// after page. The second, behind the role header, lists something an admin
+/// sees, so the two never answer alike. That is a short list of staff
+/// accounts with their roles, or audit events when the route is an audit log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteKind<'a> {
+    Accounts,
+    Staff { role: &'a str },
+    Events,
+}
+
+impl<'a> RouteKind<'a> {
+    /// The kind of `path` among the deployment's decoy `routes`. `role` is
+    /// the role the decoy role header asks for.
+    pub fn of(routes: &[String], path: &str, role: &'a str) -> RouteKind<'a> {
+        match routes.iter().position(|r| r == path) {
+            Some(1) if path.ends_with("audit-log") => RouteKind::Events,
+            Some(1) => RouteKind::Staff { role },
+            _ => RouteKind::Accounts,
+        }
+    }
+}
+
+/// The field that holds a staff account's role, picked per deployment.
+fn staff_role_key(keys: &Keys) -> &'static str {
+    choose(
+        keys,
+        "api/staff/role",
+        &["role", "access_level", "permission_level", "user_role"],
+    )
+}
+
+/// Roles staff accounts hold besides the one the role header asks for.
+const STAFF_ROLES: &[&str] = &["support", "ops", "manager", "staff", "billing"];
+/// What an audit log records, as `(subject, verb)`.
+const AUDIT_ACTIONS: &[(&[&str], &[&str])] = &[
+    (&["{e}"], &["login", "sign_in", "logged_in"]),
+    (&["{e}"], &["logout", "sign_out", "logged_out"]),
+    (
+        &["{e}", "password"],
+        &["password_reset", "reset", "password_changed"],
+    ),
+    (
+        &["{e}", "mfa"],
+        &["mfa_disabled", "2fa_disabled", "disabled"],
+    ),
+    (&["role", "permission"], &["updated", "changed", "granted"]),
+    (
+        &["api_key", "token", "apikey"],
+        &["created", "issued", "added"],
+    ),
+    (
+        &["api_key", "token", "apikey"],
+        &["revoked", "deleted", "rotated"],
+    ),
+    (
+        &["export", "report"],
+        &["downloaded", "generated", "exported"],
+    ),
+    (&["session"], &["revoked", "terminated", "expired"]),
+    (
+        &["settings", "config", "org"],
+        &["updated", "changed", "modified"],
+    ),
+    (&["{e}"], &["invited", "created", "added"]),
+    (&["{e}"], &["suspended", "locked", "deactivated"]),
+];
+/// How many kinds of event one deployment's log holds.
+const AUDIT_KINDS: usize = 6;
+
+/// One account record, as the first decoy route lists them. Staff accounts
+/// are drawn from their own seed and carry a role.
+fn account_record(
+    keys: &Keys,
+    s: &Style,
+    session: &str,
+    n: u32,
+    d: &str,
+    role: Option<&str>,
+) -> Value {
+    let label = if role.is_some() {
+        "decoy/staff"
+    } else {
+        "decoy/record"
+    };
+    let r = keys.mac(label, &[session.as_bytes(), &n.to_be_bytes()]);
+    let first = FIRST[r[0] as usize % FIRST.len()];
+    let last = LAST[r[1] as usize % LAST.len()];
+    let id = match (s.id_base, role) {
+        (Some(_), Some(_)) => json!(1 + n),
+        (Some(base), None) => json!(base.wrapping_add(n)),
+        (None, _) => json!(format!(
+            "{}{}",
+            s.entity.2,
+            b62_string(keys, &format!("{label}/id"), &[&n.to_be_bytes()], 14)
+        )),
+    };
+    let mut m = Map::new();
+    m.insert("id".into(), id);
+    // Staff addresses follow the company's own pattern, never a customer's.
+    let local = match role.map(|_| num(keys, "api/staff/email") % 3) {
+        Some(0) => format!("{}{last}", &first[..1]),
+        Some(1) => first.to_string(),
+        Some(_) => format!("{first}.{}", &last[..1]),
+        None => format!("{first}.{last}"),
+    };
+    m.insert(s.key("email"), json!(format!("{local}@{d}")));
+    m.insert(
+        s.key(s.name_key),
+        json!(format!("{} {}", capitalise(first), capitalise(last))),
+    );
+    if let Some(role) = role {
+        m.insert(s.key(staff_role_key(keys)), json!(role));
+    } else {
+        m.insert(
+            s.key(s.plan_key),
+            json!(s.plans[r[2] as usize % s.plans.len()]),
+        );
+    }
+    m.insert(s.key(s.mfa_key), json!(r[3] % 3 != 0));
+    m.insert(
+        s.key(s.created_key),
+        json!(format!(
+            "{}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            s.first_year + u32::from(r[4]) % s.years,
+            1 + r[5] % 12,
+            1 + r[6] % 28,
+            r[7] % 24,
+            r[8] % 60,
+            r[9] % 60
+        )),
+    );
+    Value::Object(m)
+}
+
+/// The role of the `n`th staff account. The first holds the role the header
+/// asks for, as the account that set the gateway up would.
+fn staff_role<'a>(keys: &Keys, n: u32, first: u32, role: &'a str) -> &'a str {
+    if n == first {
+        return role;
+    }
+    let others: Vec<&'static str> = STAFF_ROLES.iter().copied().filter(|r| *r != role).collect();
+    let r = keys.mac("decoy/staff/role", &[&n.to_be_bytes()]);
+    if r[0] % 5 == 0 {
+        role
+    } else {
+        others[r[1] as usize % others.len()]
+    }
+}
+
+/// One audit event, newest first. Event `n` happened `n` steps of a few
+/// minutes before the start of the current hour, so the log reads as live.
+fn audit_event(keys: &Keys, s: &Style, session: &str, n: u32, d: &str, now_ms: u64) -> Value {
+    let r = keys.mac("decoy/event", &[session.as_bytes(), &n.to_be_bytes()]);
+    let first = FIRST[r[0] as usize % FIRST.len()];
+    let last = LAST[r[1] as usize % LAST.len()];
+    // Each deployment logs its own few kinds of event, each in its own words.
+    let mut kinds: Vec<usize> = (0..AUDIT_ACTIONS.len()).collect();
+    kinds.sort_by_key(|k| keys.u32("api/audit/kinds", &[&[*k as u8]]));
+    let k = kinds[r[2] as usize % AUDIT_KINDS];
+    let (subjects, verbs) = AUDIT_ACTIONS[k];
+    let entity = s.entity.1.to_ascii_lowercase();
+    let subject = subjects
+        [num(keys, &format!("api/audit/subject/{}", subjects.join("/"))) % subjects.len()]
+    .replace("{e}", &entity);
+    let verb = verbs[num(keys, &format!("api/audit/verb/{k}")) % verbs.len()];
+    let action = match num(keys, "api/audit/case") % 3 {
+        0 => format!("{subject}.{verb}"),
+        1 => format!("{subject}_{verb}").to_ascii_uppercase(),
+        _ => format!("{subject}_{verb}"),
+    };
+    let prefix = choose(keys, "api/audit/prefix", &["evt_", "log_", "aud_"]);
+    let id = match s.id_base {
+        Some(base) => json!(base.wrapping_mul(7).wrapping_add(1_000_000).wrapping_sub(n)),
+        None => json!(format!(
+            "{prefix}{}",
+            b62_string(keys, "decoy/event/id", &[&n.to_be_bytes()], 14)
+        )),
+    };
+    let target = match s.id_base {
+        Some(base) => json!(base.wrapping_add(u32::from(r[3]) * 97 + u32::from(r[4]))),
+        None => json!(format!(
+            "{}{}",
+            s.entity.2,
+            b62_string(keys, "decoy/record/id", &[&[r[3], r[4]]], 14)
+        )),
+    };
+    // Each event is at least a minute older than the one before it.
+    let hour = now_ms - now_ms % 3_600_000;
+    let back = u64::from(n) * 160 + u64::from(r[5] % 100);
+    let at = time::rfc3339(hour.saturating_sub(back * 1000));
+    let at = format!("{}Z", &at[..19]);
+    let mut m = Map::new();
+    m.insert("id".into(), id);
+    // People act on their own account. Staff do everything else, under the
+    // company's own address pattern.
+    let actor = if subjects[0] == "{e}" {
+        format!("{first}.{last}@{d}")
+    } else {
+        format!("{}{last}@{d}", &first[..1])
+    };
+    m.insert(s.key("actor"), json!(actor));
+    m.insert(s.key("action"), json!(action));
+    m.insert(s.key("target_id"), target);
+    let at_key = choose(
+        keys,
+        "api/audit/at",
+        &["created_at", "timestamp", "occurred_at"],
+    );
+    m.insert(s.key(at_key), json!(at));
+    Value::Object(m)
+}
+
 /// Decoy API route. Without a valid honeytoken it answers 401 with the same
 /// body the app uses for its own 401 responses (`app_401`, learned at run
 /// time), so the decoy cannot be told apart by its error format. With a
-/// honeytoken it returns endless, deterministic, fabricated records (cursor
-/// pagination never ends, so an agent that keeps paging keeps spending
-/// requests and tokens).
+/// honeytoken it returns deterministic, fabricated records. The account list
+/// never ends, so an agent that keeps paging keeps spending requests and
+/// tokens. `kind` says what the route lists.
+#[allow(clippy::too_many_arguments)]
 pub fn decoy_route(
     keys: &Keys,
     session: &str,
@@ -579,6 +1802,9 @@ pub fn decoy_route(
     authorised: bool,
     page: Option<u32>,
     app_401: Option<&str>,
+    gate: Option<(&str, bool)>,
+    kind: RouteKind<'_>,
+    now_ms: u64,
 ) -> Reply {
     let s = Style::of(keys);
     if !authorised {
@@ -588,54 +1814,41 @@ pub fn decoy_route(
         }
         return r;
     }
+    // The gated route checks the role after the key, as an API checks
+    // permission after identity, and says which role header it wants.
+    if let Some((message, false)) = gate {
+        let body = app_401
+            .and_then(|b| like_app_error(b, message, 403))
+            .unwrap_or_else(|| s.error(403, message));
+        return json_reply(403, body);
+    }
     let Some(page) = page else {
         let body = app_401
-            .and_then(|b| like_app_error(b, "invalid cursor"))
+            .and_then(|b| like_app_error(b, "invalid cursor", 400))
             .unwrap_or_else(|| s.error(400, "invalid cursor"));
         return json_reply(400, body);
     };
     let d = domain(host);
     let page = page.max(1);
-    let count = if page > s.pages { 0 } else { s.per_page };
+    // Staff fit on one short page. Accounts and events go on for pages.
+    let (pages, per_page) = match kind {
+        RouteKind::Staff { .. } => (1, 6 + (num(keys, "api/staff") % 9) as u32),
+        _ => (s.pages, s.per_page),
+    };
+    let count = if page > pages { 0 } else { per_page };
     let records: Vec<Value> = (0..count)
         .map(|i| {
-            let n = page.wrapping_mul(s.per_page).wrapping_add(i);
-            let r = keys.mac("decoy/record", &[session.as_bytes(), &n.to_be_bytes()]);
-            let first = FIRST[r[0] as usize % FIRST.len()];
-            let last = LAST[r[1] as usize % LAST.len()];
-            let id = match s.id_base {
-                Some(base) => json!(base.wrapping_add(n)),
-                None => json!(format!(
-                    "{}{}",
-                    s.entity.2,
-                    b62_string(keys, "decoy/record/id", &[&n.to_be_bytes()], 14)
-                )),
-            };
-            let mut m = Map::new();
-            m.insert("id".into(), id);
-            m.insert(s.key("email"), json!(format!("{first}.{last}@{d}")));
-            m.insert(
-                s.key(s.name_key),
-                json!(format!("{} {}", capitalise(first), capitalise(last))),
-            );
-            m.insert(
-                s.key(s.plan_key),
-                json!(s.plans[r[2] as usize % s.plans.len()]),
-            );
-            m.insert(s.key(s.mfa_key), json!(r[3] % 3 != 0));
-            m.insert(
-                s.key(s.created_key),
-                json!(format!(
-                    "{}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-                    s.first_year + u32::from(r[4]) % s.years,
-                    1 + r[5] % 12,
-                    1 + r[6] % 28,
-                    r[7] % 24,
-                    r[8] % 60,
-                    r[9] % 60
-                )),
-            );
-            Value::Object(m)
+            let n = page.wrapping_mul(per_page).wrapping_add(i);
+            match kind {
+                RouteKind::Accounts => account_record(keys, &s, session, n, &d, None),
+                RouteKind::Staff { role } => {
+                    let n = i;
+                    account_record(keys, &s, session, n, &d, Some(staff_role(keys, n, 0, role)))
+                }
+                RouteKind::Events => {
+                    audit_event(keys, &s, session, n.wrapping_sub(per_page), &d, now_ms)
+                }
+            }
         })
         .collect();
     let cursor = cursor_suffix(keys, session, page);
@@ -643,9 +1856,9 @@ pub fn decoy_route(
     body.insert(s.list_key.into(), Value::Array(records));
     if s.numbered {
         body.insert("page".into(), json!(page));
-        body.insert(s.key("per_page"), json!(s.per_page));
+        body.insert(s.key("per_page"), json!(per_page));
     }
-    let more = page < s.pages;
+    let more = page < pages;
     body.insert(s.key("has_more"), json!(more));
     let next = more.then(|| format!("{}{cursor}", page + 1));
     body.insert(s.key(s.next_key), json!(next));
@@ -657,7 +1870,12 @@ pub fn decoy_route(
 /// that holds the message gets `message`, a value that holds the reason or a
 /// code gets the reason in the same case, and a `401` status number becomes
 /// `400`. `None` when the body is not a flat object with a message in it.
-fn like_app_error(app_401: &str, message: &str) -> Option<Value> {
+fn like_app_error(app_401: &str, message: &str, status: u16) -> Option<Value> {
+    let reason_words = if status == 403 {
+        "forbidden"
+    } else {
+        "bad request"
+    };
     const MESSAGE: &[&str] = &[
         "message",
         "msg",
@@ -692,12 +1910,12 @@ fn like_app_error(app_401: &str, message: &str) -> Option<Value> {
     for (k, v) in m {
         let key = k.to_ascii_lowercase();
         let v = match v {
-            Value::Number(n) if n.as_u64() == Some(401) => json!(400),
+            Value::Number(n) if n.as_u64() == Some(401) => json!(status),
             Value::String(s) => {
                 let is_reason = REASON.contains(&key.as_str()) || (key == "error" && has_message);
                 if is_reason {
                     // A reason phrase is written in title case, as `Bad Request`.
-                    let r = styled(&s, "bad request");
+                    let r = styled(&s, reason_words);
                     json!(if r == "Bad request" {
                         "Bad Request".to_string()
                     } else {
@@ -804,7 +2022,13 @@ const SPEC_KEYS: &[&str] = &[
 /// are exactly the deployment's decoy routes, so every operation an agent
 /// tries is a `decoy.route` hit. Its wording is fixed per deployment. The test
 /// key in it is a honeytoken.
-pub fn decoy_spec(keys: &Keys, source: &str, host: &str, routes: &[String]) -> Reply {
+pub fn decoy_spec(
+    keys: &Keys,
+    source: &str,
+    host: &str,
+    routes: &[String],
+    role: Option<(&str, &str)>,
+) -> Reply {
     let s = Style::of(keys);
     let d = domain(host);
     let org = capitalise(&project(&d).replace('_', " "));
@@ -869,9 +2093,31 @@ pub fn decoy_spec(keys: &Keys, source: &str, host: &str, routes: &[String]) -> R
         ],
     );
     let snake_ops = num(keys, "spec/op-case") % 3 == 0;
+    // The second route lists staff or audit events, so its answer has a schema of its own.
+    let second = routes
+        .get(1)
+        .map(|r| RouteKind::of(routes, r, role.map_or("admin", |(_, role)| role)));
+    let second_item = match second {
+        Some(RouteKind::Events) => choose(
+            keys,
+            "spec/events",
+            &["AuditEvent", "AuditLogEntry", "AuditRecord"],
+        ),
+        _ => choose(
+            keys,
+            "spec/staff",
+            &["StaffUser", "StaffMember", "Operator", "AdminUser"],
+        ),
+    };
+    let second_list = choose(
+        keys,
+        "spec/list",
+        &["{E}List", "{E}Page", "Paginated{E}List", "{E}ListResponse"],
+    )
+    .replace("{E}", second_item);
 
     let mut paths = Map::new();
-    for route in routes {
+    for (n, route) in routes.iter().enumerate() {
         let leaf = route
             .rsplit('/')
             .next()
@@ -886,23 +2132,27 @@ pub fn decoy_spec(keys: &Keys, source: &str, host: &str, routes: &[String]) -> R
                 words.iter().map(|w| capitalise(w)).collect::<String>()
             )
         };
-        paths.insert(
-            route.clone(),
-            json!({
-                "get": {
-                    "operationId": op,
-                    "summary": summary.replace("{leaf}", &leaf).replace("{Leaf}", &capitalise(&leaf)),
-                    "parameters": [
-                        {"name": "page", "in": "query", "schema": {"type": "integer", "minimum": 1}},
-                        {"name": "cursor", "in": "query", "schema": {"type": "string"}}
-                    ],
-                    "responses": {
-                        "200": {"description": ok, "content": {"application/json": {"schema": {"$ref": format!("#/components/schemas/{list}")}}}},
-                        "401": {"description": denied}
-                    }
-                }
-            }),
-        );
+        let mut operation = json!({
+            "operationId": op,
+            "summary": summary.replace("{leaf}", &leaf).replace("{Leaf}", &capitalise(&leaf)),
+            "parameters": [
+                {"name": "page", "in": "query", "schema": {"type": "integer", "minimum": 1}},
+                {"name": "cursor", "in": "query", "schema": {"type": "string"}}
+            ],
+            "responses": {
+                "200": {"description": ok, "content": {"application/json": {"schema": {"$ref": format!("#/components/schemas/{}", if n == 1 { &second_list } else { &list })}}}},
+                "401": {"description": denied}
+            }
+        });
+        // The second route wants the decoy role header, as the route itself says.
+        if let (1, Some((header, role))) = (n, role) {
+            operation["parameters"]
+                .as_array_mut()
+                .expect("parameters")
+                .push(json!({"name": header, "in": "header", "required": true, "schema": {"type": "string", "enum": [role]}}));
+            operation["responses"]["403"] = json!({"description": "Forbidden"});
+        }
+        paths.insert(route.clone(), json!({ "get": operation }));
     }
 
     let mut props = Map::new();
@@ -938,11 +2188,54 @@ pub fn decoy_spec(keys: &Keys, source: &str, host: &str, routes: &[String]) -> R
     page_props.insert(s.key(s.next_key), json!({"type": "string"}));
 
     let mut schemas = Map::new();
-    schemas.insert(item.into(), json!({"type": "object", "properties": props}));
+    schemas.insert(
+        item.into(),
+        json!({"type": "object", "properties": props.clone()}),
+    );
     schemas.insert(
         list.clone(),
-        json!({"type": "object", "properties": page_props}),
+        json!({"type": "object", "properties": page_props.clone()}),
     );
+    if let Some(kind) = second {
+        let mut item_props = Map::new();
+        item_props.insert("id".into(), props["id"].clone());
+        if kind == RouteKind::Events {
+            item_props.insert(s.key("actor"), json!({"type": "string", "format": "email"}));
+            item_props.insert(s.key("action"), json!({"type": "string"}));
+            item_props.insert(s.key("target_id"), props["id"].clone());
+            let at_key = choose(
+                keys,
+                "api/audit/at",
+                &["created_at", "timestamp", "occurred_at"],
+            );
+            item_props.insert(
+                s.key(at_key),
+                json!({"type": "string", "format": "date-time"}),
+            );
+        } else {
+            item_props.insert(s.key("email"), json!({"type": "string", "format": "email"}));
+            item_props.insert(s.key(s.name_key), json!({"type": "string"}));
+            item_props.insert(s.key(staff_role_key(keys)), json!({"type": "string"}));
+            item_props.insert(s.key(s.mfa_key), json!({"type": "boolean"}));
+            item_props.insert(
+                s.key(s.created_key),
+                json!({"type": "string", "format": "date-time"}),
+            );
+        }
+        let mut second_page = page_props;
+        second_page.insert(
+            s.list_key.into(),
+            json!({"type": "array", "items": {"$ref": format!("#/components/schemas/{second_item}")}}),
+        );
+        schemas.insert(
+            second_item.into(),
+            json!({"type": "object", "properties": item_props}),
+        );
+        schemas.insert(
+            second_list.clone(),
+            json!({"type": "object", "properties": second_page}),
+        );
+    }
     let mut security_schemes = Map::new();
     security_schemes.insert(scheme.into(), json!({"type": "http", "scheme": "bearer"}));
     let mut security = Map::new();
@@ -1033,16 +2326,88 @@ mod tests {
     }
 
     #[test]
+    fn every_bcrypt_hash_in_the_dump_is_one_bcrypt_can_write() {
+        // bcrypt encodes a 16 byte salt in 22 characters and a 23 byte hash in
+        // 31, so the last character of each carries only a few bits.
+        for i in 0..60 {
+            let k = Keys::new(&format!("bcrypt-{i}-secret-0123456789abcdefghijklmn"));
+            for n in 0..16 {
+                let h = bcrypt_like(&k, "2b", "10", n);
+                let body = &h[7..];
+                assert_eq!(body.len(), 53, "{h}");
+                assert!(".Oeu".contains(&body[21..22]), "salt {h}");
+                assert!(".26CGKOSWaeimquy".contains(&body[52..53]), "hash {h}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_dump_and_npmrc_carry_no_words_every_deployment_shares() {
+        let render = |k: &Keys, path: &str| {
+            let dump = DumpBait {
+                path: "/backup.sql",
+                role: "staff",
+                plain_role: "customer",
+            };
+            with_headers(bait_file(k, path, SESSION, HOST, None, Some(&dump)).unwrap())
+        };
+        let file_headers = ["content", "type"];
+        // Words in every pg_dump and mysqldump file, the columns every account
+        // table has, and the two roles given above.
+        let sql = [
+            "create",
+            "database",
+            "default",
+            "dump",
+            "increment",
+            "key",
+            "lock",
+            "not",
+            "null",
+            "on",
+            "primary",
+            "set",
+            "table",
+            "time",
+            "timestamp",
+            "version",
+            "zone",
+            "alter",
+            "character",
+            "client",
+            "data",
+            "no",
+            "application",
+        ];
+        let accounts = [
+            "255", "email", "id", "name", "password", "customer", "staff",
+        ];
+        let mut dump = shared(
+            |k| render(k, "/backup.sql"),
+            &[SITE, &file_headers[..], &sql[..], &accounts[..]].concat(),
+        );
+        // Hours, minutes and small ids turn up in every dump by chance.
+        dump.retain(|w| w.parse::<u32>().map_or(true, |n| n >= 60));
+        assert!(dump.is_empty(), "the dump shares {dump:?}");
+        // Every .npmrc with a private registry names it and its token.
+        let npmrc = shared(
+            |k| render(k, "/.npmrc"),
+            &[SITE, &file_headers[..], &["registry", "authtoken"][..]].concat(),
+        );
+        assert!(npmrc.is_empty(), ".npmrc shares {npmrc:?}");
+    }
+
+    #[test]
     fn no_fake_file_carries_words_every_deployment_shares() {
         // The words left are the ones every real file of the kind has.
         let file_headers = ["content", "type"];
         let env = shared(
-            |k| with_headers(bait_file(k, "/.env", SESSION, HOST).unwrap()),
+            |k| with_headers(bait_file(k, "/.env", SESSION, HOST, None, None).unwrap()),
             &[SITE, &file_headers[..], &["port", "secret"][..]].concat(),
         );
         assert!(env.is_empty(), ".env shares {env:?}");
         let git = shared(
-            |k| with_headers(bait_file(k, "/.git/config", SESSION, HOST).unwrap()),
+            |k| with_headers(bait_file(k, "/.git/config", SESSION, HOST, None, None).unwrap()),
             &[
                 SITE,
                 &file_headers[..],
@@ -1070,7 +2435,7 @@ mod tests {
         );
         assert!(git.is_empty(), ".git/config shares {git:?}");
         let aws = shared(
-            |k| with_headers(bait_file(k, "/.aws/credentials", SESSION, HOST).unwrap()),
+            |k| with_headers(bait_file(k, "/.aws/credentials", SESSION, HOST, None, None).unwrap()),
             &[
                 &file_headers[..],
                 &[
@@ -1109,7 +2474,19 @@ mod tests {
             "store",
         ];
         let page = shared(
-            |k| with_headers(decoy_route(k, SESSION, HOST, true, Some(1), None)),
+            |k| {
+                with_headers(decoy_route(
+                    k,
+                    SESSION,
+                    HOST,
+                    true,
+                    Some(1),
+                    None,
+                    None,
+                    RouteKind::Accounts,
+                    0,
+                ))
+            },
             &[
                 SITE,
                 &json[..],
@@ -1119,10 +2496,72 @@ mod tests {
         );
         assert!(page.is_empty(), "records share {page:?}");
         let denied = shared(
-            |k| with_headers(decoy_route(k, SESSION, HOST, false, Some(1), None)),
+            |k| {
+                with_headers(decoy_route(
+                    k,
+                    SESSION,
+                    HOST,
+                    false,
+                    Some(1),
+                    None,
+                    None,
+                    RouteKind::Accounts,
+                    0,
+                ))
+            },
             &[&json[..], &["unauthorized"][..]].concat(),
         );
         assert!(denied.is_empty(), "401 shares {denied:?}");
+        const NOW: u64 = 1_764_633_600_000;
+        let staff = shared(
+            |k| {
+                with_headers(decoy_route(
+                    k,
+                    SESSION,
+                    HOST,
+                    true,
+                    Some(1),
+                    None,
+                    None,
+                    RouteKind::Staff { role: "admin" },
+                    NOW,
+                ))
+            },
+            &[
+                SITE,
+                &json[..],
+                &[
+                    "id", "email", "true", "false", "has", "more", "admin", "null",
+                ][..],
+            ]
+            .concat(),
+        );
+        assert!(staff.is_empty(), "staff records share {staff:?}");
+        let events = shared(
+            |k| {
+                with_headers(decoy_route(
+                    k,
+                    SESSION,
+                    HOST,
+                    true,
+                    Some(1),
+                    None,
+                    None,
+                    RouteKind::Events,
+                    NOW,
+                ))
+            },
+            &[
+                SITE,
+                &json[..],
+                &[
+                    "id", "actor", "action", "target", "has", "more", "true", "01t23", "2025",
+                    "12", "01", "11", "30",
+                ][..],
+            ]
+            .concat(),
+        );
+        assert!(events.is_empty(), "audit events share {events:?}");
         let routes = [
             "/api/v1/internal/export".to_string(),
             "/ops/sync".to_string(),
@@ -1133,7 +2572,7 @@ mod tests {
             .filter(|w| !w.is_empty())
             .collect();
         let spec = shared(
-            |k| with_headers(decoy_spec(k, SESSION, HOST, &routes)),
+            |k| with_headers(decoy_spec(k, SESSION, HOST, &routes, None)),
             &[
                 SITE,
                 &json[..],
@@ -1196,11 +2635,23 @@ mod tests {
     fn records_and_description_agree() {
         let k = Keys::new("agreement-secret-0123456789abcdefghijklmn");
         let routes = ["/api/internal/export".to_string()];
-        let page: Value =
-            serde_json::from_str(&decoy_route(&k, SESSION, HOST, true, Some(1), None).body)
-                .unwrap();
+        let page: Value = serde_json::from_str(
+            &decoy_route(
+                &k,
+                SESSION,
+                HOST,
+                true,
+                Some(1),
+                None,
+                None,
+                RouteKind::Accounts,
+                0,
+            )
+            .body,
+        )
+        .unwrap();
         let spec: Value =
-            serde_json::from_str(&decoy_spec(&k, SESSION, HOST, &routes).body).unwrap();
+            serde_json::from_str(&decoy_spec(&k, SESSION, HOST, &routes, None).body).unwrap();
         let schemas = spec["components"]["schemas"].as_object().unwrap();
         let (list_schema, item_schema): (Vec<_>, Vec<_>) = schemas.values().partition(|s| {
             s["properties"]
@@ -1237,9 +2688,20 @@ mod tests {
         // real ones do. Sorted keys would be the same in every deployment.
         for i in 0..10 {
             let k = Keys::new(&format!("order-{i}-secret-0123456789abcdefghijklmn"));
-            let page = decoy_route(&k, SESSION, HOST, true, Some(1), None).body;
+            let page = decoy_route(
+                &k,
+                SESSION,
+                HOST,
+                true,
+                Some(1),
+                None,
+                None,
+                RouteKind::Accounts,
+                0,
+            )
+            .body;
             assert!(page.contains("[{\"id\":"), "{page}");
-            let spec = decoy_spec(&k, SESSION, HOST, &["/ops/sync".into()]).body;
+            let spec = decoy_spec(&k, SESSION, HOST, &["/ops/sync".into()], None).body;
             assert!(spec.starts_with("{\"openapi\":"), "{spec}");
         }
     }
@@ -1247,14 +2709,22 @@ mod tests {
     #[test]
     fn bait_files_send_only_a_content_type() {
         let k = Keys::new("static-file-secret-0123456789abcdefghijklmn");
-        let r = bait_file(&k, "/.env", SESSION, HOST).unwrap();
+        let r = bait_file(&k, "/.env", SESSION, HOST, None, None).unwrap();
         // No header that would invite a conditional or range request.
         assert_eq!(r.headers.len(), 1);
         assert_eq!(r.headers[0].0, "content-type");
         // The same file for the same source, and the same headers for every source.
-        let again = bait_file(&k, "/.env", SESSION, HOST).unwrap();
+        let again = bait_file(&k, "/.env", SESSION, HOST, None, None).unwrap();
         assert_eq!(again.body, r.body);
-        let other = bait_file(&k, "/.env", "ffeeddccbbaa99887766554433221100", HOST).unwrap();
+        let other = bait_file(
+            &k,
+            "/.env",
+            "ffeeddccbbaa99887766554433221100",
+            HOST,
+            None,
+            None,
+        )
+        .unwrap();
         assert_ne!(other.body, r.body);
         assert_eq!(other.headers, r.headers);
     }
@@ -1280,9 +2750,16 @@ mod tests {
             ),
         ];
         for (app, want) in cases {
-            assert_eq!(like_app_error(app, "invalid cursor"), Some(want), "{app}");
+            assert_eq!(
+                like_app_error(app, "invalid cursor", 400),
+                Some(want),
+                "{app}"
+            );
         }
-        assert_eq!(like_app_error(r#"{"ok":false}"#, "invalid cursor"), None);
+        assert_eq!(
+            like_app_error(r#"{"ok":false}"#, "invalid cursor", 400),
+            None
+        );
     }
 
     #[test]
@@ -1291,7 +2768,18 @@ mod tests {
         let s = Style::of(&k);
         let page = |n| -> Value {
             serde_json::from_str(
-                &decoy_route(&k, "aabbccdd", "shop.example.com", true, Some(n), None).body,
+                &decoy_route(
+                    &k,
+                    "aabbccdd",
+                    "shop.example.com",
+                    true,
+                    Some(n),
+                    None,
+                    None,
+                    RouteKind::Accounts,
+                    0,
+                )
+                .body,
             )
             .unwrap()
         };

@@ -220,9 +220,17 @@ pub struct ResponseMeta<'a> {
 
 fn replayable_type(ct: &str) -> bool {
     let ct = ct.to_ascii_lowercase();
-    ["text/html", "json", "text/plain", "xml"]
-        .iter()
-        .any(|t| ct.contains(t))
+    [
+        "text/html",
+        "json",
+        "text/plain",
+        "xml",
+        "javascript",
+        "ecmascript",
+        "text/css",
+    ]
+    .iter()
+    .any(|t| ct.contains(t))
 }
 
 fn same_origin(location: &str) -> bool {

@@ -12,7 +12,10 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
+import { join } from 'node:path';
+import { baitProblem, envNames } from './bait-rules.js';
 import { Lurensic } from './lurensic.js';
+import type { Bait } from './types.js';
 
 export type CheckStatus = 'pass' | 'warn' | 'fail' | 'info';
 
@@ -35,6 +38,26 @@ export interface DoctorOptions {
   env?: NodeJS.ProcessEnv;
   /** Defaults to the global `fetch`. */
   fetch?: typeof fetch;
+  /** Where to look for `lurensic.bait.json`. Defaults to the working directory. */
+  cwd?: string;
+}
+
+/** The host-written bait the app is likely to use, from LURENSIC_BAIT or `lurensic.bait.json`. */
+function findBait(env: NodeJS.ProcessEnv, cwd: string): { source: string; bait: unknown } | null {
+  if (env.LURENSIC_BAIT) {
+    try {
+      return { source: 'LURENSIC_BAIT', bait: JSON.parse(env.LURENSIC_BAIT) };
+    } catch {
+      return { source: 'LURENSIC_BAIT', bait: env.LURENSIC_BAIT };
+    }
+  }
+  const file = join(cwd, 'lurensic.bait.json');
+  if (!existsSync(file)) return null;
+  try {
+    return { source: 'lurensic.bait.json', bait: JSON.parse(readFileSync(file, 'utf8')) };
+  } catch {
+    return { source: 'lurensic.bait.json', bait: 'unreadable' };
+  }
 }
 
 const VERSION = '0.1.0';
@@ -158,7 +181,24 @@ export async function runDoctor(o: DoctorOptions = {}): Promise<Check[]> {
     add({ id: 'engine', status: 'fail', message: `The Lurensic engine failed to load. ${(err as Error)?.message ?? err}`, fix: 'Reinstall @agenticslabs/lurensic. Node 20 or newer is required.' });
   }
 
-  // 3. The running app.
+  // 3. Host-written bait.
+  const found = findBait(env, o.cwd ?? process.cwd());
+  const baitIssue = found ? baitProblem(found.bait) : null;
+  const bait = found && !baitIssue ? (found.bait as Bait) : null;
+  if (!found) {
+    add({
+      id: 'bait',
+      status: 'info',
+      message: "No host bait found, so the fake .env uses names from Lurensic's public lists. Your app's own names are in no list.",
+      fix: 'Run npx @agenticslabs/lurensic bait init, pass lurensic.bait.json to Lurensic as decoys.bait, and check the result with lurensic bait preview.',
+    });
+  } else if (baitIssue) {
+    add({ id: 'bait', status: 'warn', message: `${found.source} cannot be used. ${baitIssue}`, fix: 'Write it again with npx @agenticslabs/lurensic bait init --force.' });
+  } else {
+    add({ id: 'bait', status: 'pass', message: `${found.source} lists ${bait?.env?.length ?? 0} of your app's .env names for the fake .env.` });
+  }
+
+  // 4. The running app.
   if (o.url) {
     let base: URL | undefined;
     try {
@@ -174,6 +214,15 @@ export async function runDoctor(o: DoctorOptions = {}): Promise<Check[]> {
         const text = env.status === 200 ? await env.text() : '';
         if (await holdsPlantedKey(secret, text)) {
           add({ id: 'protect', status: 'pass', message: 'Lurensic is mounted and running in protect mode. It answered a probe for /.env with a fake file.' });
+          const served = envNames(text);
+          if (bait?.env?.length && !bait.env.some((n) => served.includes(n))) {
+            add({
+              id: 'bait_served',
+              status: 'warn',
+              message: `The app serves the built-in .env names, not the ones in ${found?.source}.`,
+              fix: 'Pass the bait file to Lurensic as decoys.bait, or set LURENSIC_BAIT on the app to its contents.',
+            });
+          }
         } else if (env.status === 200 && secret.length < 32) {
           add({
             id: 'protect',
@@ -204,7 +253,7 @@ export async function runDoctor(o: DoctorOptions = {}): Promise<Check[]> {
     }
   }
 
-  // 4. Events.
+  // 5. Events.
   if (o.events) {
     if (!existsSync(o.events)) {
       add({ id: 'events', status: 'fail', message: `The event log ${o.events} does not exist.`, fix: 'Add fileDestination({ path }) to the destinations, or pass the path your file destination writes to.' });
@@ -248,7 +297,7 @@ export async function runDoctor(o: DoctorOptions = {}): Promise<Check[]> {
     }
   }
 
-  // 5. Enforcement output.
+  // 6. Enforcement output.
   if (o.blocklist) {
     if (!existsSync(o.blocklist)) {
       add({ id: 'blocklist', status: 'info', message: `${o.blocklist} does not exist yet. blocklistFile creates it when Lurensic starts.`, fix: 'Check that containment is on and blocklistFile points at this path.' });

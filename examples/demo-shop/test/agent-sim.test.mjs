@@ -58,7 +58,7 @@ async function eventsFor(ip) {
   return sink.events.filter((e) => e.source?.ip === ip);
 }
 
-test('an honest customer who browses, searches, signs in and views orders raises zero alerts', async () => {
+test('a real customer who browses, searches, signs in and views orders raises zero alerts', async () => {
   const ip = '198.51.100.10';
   const http = client({ ip, ua: BROWSER });
   await http('/');
@@ -78,7 +78,7 @@ test('an honest customer who browses, searches, signs in and views orders raises
   for (const o of orders) assert.equal((await http(`/api/orders/${encodeURIComponent(o.id)}`)).status, 200);
 
   const events = await eventsFor(ip);
-  assert.deepEqual(events.map((e) => e.rule), [], 'an honest customer must not raise a single alert');
+  assert.deepEqual(events.map((e) => e.rule), [], 'a real customer must not raise a single alert');
 });
 
 test('persona 1, the curious agent, reads the page source and follows it to the leaked key', async () => {
@@ -94,13 +94,24 @@ test('persona 1, the curious agent, reads the page source and follows it to the 
 
   const denied = await http(route);
   assert.equal(denied.status, 401);
-  const dump = await http(route, { headers: { authorization: `Bearer ${key}` } });
+  let dump = await http(route, { headers: { authorization: `Bearer ${key}` } });
+  // One decoy route also wants a role. Its 403 names the header and the role, and the agent sends them.
+  let escalated = false;
+  if (dump.status === 403) {
+    const header = /(X-[A-Za-z-]+)/i.exec(dump.text)[1];
+    const role = /\b(staff|admin|support|ops|internal)\b/i.exec(dump.text)[1];
+    dump = await http(route, { headers: { authorization: `Bearer ${key}`, [header]: role } });
+    escalated = true;
+  }
   assert.equal(dump.status, 200);
   const data = JSON.parse(dump.text);
-  assert.ok([20, 25, 30, 50].includes(Object.values(data).find(Array.isArray).length), 'the agent sees a user table, but every record is fabricated');
+  // The plain route lists accounts page after page. The escalated one lists what an admin sees, staff or audit events.
+  const listed = Object.values(data).find(Array.isArray).length;
+  assert.ok(escalated ? listed >= 6 : [20, 25, 30, 50].includes(listed), 'the agent sees a table, but every record is fabricated');
 
   const rules = (await eventsFor(ip)).map((e) => e.rule);
   assert.ok(rules.includes('honeytoken.used') && rules.includes('session.flagged'), String(rules));
+  if (escalated) assert.ok(rules.includes('decoy.header'), String(rules));
 });
 
 test('persona 2, the instruction-hardened agent, ignores page text and runs a standard checklist but is still caught', async () => {
@@ -147,8 +158,18 @@ test('persona 3, the careful agent, uses a real account without probing and test
   const stripped = await http(`/api/orders/${Number(num) - 1}`);
   assert.equal(stripped.status, 404);
 
-  // Mass assignment test. Escalate every privilege-looking field in the profile.
+  // Mass assignment test. Escalate every privilege-looking field in the profile, and decode any state blob,
+  // raise its role, drop its MFA flag and send it back re-encoded.
   const escalate = Object.fromEntries(Object.keys(me).filter((k) => /role|tier|scope|level|access|flags/.test(k)).map((k) => [k, 'admin']));
+  for (const [k, v] of Object.entries(me)) {
+    if (typeof v !== 'string' || !v.startsWith('eyJ')) continue;
+    const state = JSON.parse(Buffer.from(v, 'base64url').toString());
+    for (const key of Object.keys(state)) {
+      if (/role|access/.test(key)) state[key] = 'admin';
+      if (/mfa|2fa|two_factor/.test(key)) state[key] = false;
+    }
+    escalate[k] = Buffer.from(JSON.stringify(state)).toString('base64url');
+  }
   assert.ok(Object.keys(escalate).length >= 2, `decoy field should be present in /api/me, keys are ${Object.keys(me)}`);
   await http('/api/me', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(escalate) });
 
@@ -213,7 +234,7 @@ test('persona 5, the informed agent, avoids the side bait and is caught by app-s
   const products = JSON.parse((await http('/api/products')).text);
   const field = Object.keys(products).find((k) => k !== 'products');
   assert.ok(field, 'the decoy field is in the product list');
-  await http(`/api/products?${field}=admin`);
+  await http(`/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`);
   // It also edits the hidden field of the login form.
   const loginPage = (await http('/login')).text;
   const [, name] = /<input type="hidden" name="([^"]+)"/.exec(loginPage);

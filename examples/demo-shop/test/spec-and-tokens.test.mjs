@@ -1,7 +1,7 @@
 // Personas for API-first agents, run against the demo shop with the decoy API
 // description turned on. A spec-driven agent looks for the API description
 // first and tests every operation it lists. A token forger sends a JWT with no
-// signature. An honest customer must still raise nothing.
+// signature. A real customer must still raise nothing.
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { after, before, test } from 'node:test';
@@ -43,7 +43,7 @@ async function eventsFor(ip) {
   return sink.events.filter((e) => e.source?.ip === ip);
 }
 
-test('an honest customer raises nothing with the decoy description on', async () => {
+test('a real customer raises nothing with the decoy description on', async () => {
   const ip = '198.51.100.60';
   for (const path of ['/', '/products', '/products/1', '/search?q=boots', '/about', '/login', '/api/products']) {
     assert.ok((await get(path, ip, BROWSER)).status < 500);

@@ -105,7 +105,7 @@ test('a contained machine never reaches the routes', async () => {
   const home = await call(app, '/', {}, '198.51.100.40');
   await call(app, '/nothing-here', {}, '198.51.100.40');
   const field = mw.lurensic.manifest().decoys.json_field;
-  assert.equal((await call(app, `/api/products?${field}=admin`, {}, '203.0.113.77')).status, 404);
+  assert.equal((await call(app, `/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`, {}, '203.0.113.77')).status, 404);
   const before = { ...hits };
   const strip = (s) => s.replace(/<!--[\s\S]*?-->\n?/g, '');
   assert.equal(strip((await call(app, '/', {}, '203.0.113.77')).body), strip(home.body), 'the shadow serves the public page');
@@ -190,4 +190,27 @@ test('LURENSIC_PROXY=none turns off the automatic Render setting, and an unknown
   const mw = lurensic({ secret: SECRET, clientAddress: 'rendr', destinations: [], logger: { warn: (m) => warnings.push(m) } });
   await buildApp(mw).request('/', {}, { incoming: { socket: { remoteAddress: '::1' } } });
   assert.ok(warnings.some((m) => m.includes('"rendr" is not a client address preset')), warnings.join('\n'));
+});
+
+test('the app never receives the decoy field, so a strict validator accepts a real visitor\'s form and JSON', async () => {
+  const mem = memoryDestination();
+  const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { forms: true, json: true }, destinations: [mem], logger: quiet });
+  const app = new Hono();
+  app.use(mw);
+  app.get('/signup', (c) => c.html('<!doctype html><html><body><form method="post"><input name="email"></form></body></html>'));
+  const strict = async (c) => {
+    const body = (c.req.header('content-type') ?? '').includes('json') ? await c.req.json() : await c.req.parseBody();
+    const unknown = Object.keys(body).filter((k) => !['email', 'name'].includes(k));
+    return unknown.length ? c.json({ unknown }, 400) : c.json(body, 201);
+  };
+  app.post('/signup', strict);
+  app.patch('/api/me', strict);
+  const html = (await call(app, '/signup')).body;
+  const [, name, value] = /<input type="hidden" name="([^"]+)" value="([^"]+)">/.exec(html);
+  const form = await call(app, '/signup', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: `${name}=${value}&email=a%40b.c` });
+  assert.equal(form.status, 201, form.body);
+  assert.deepEqual(JSON.parse(form.body), { email: 'a@b.c' });
+  const json = await call(app, '/api/me', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ [name]: value, name: 'Sam' }) });
+  assert.equal(json.status, 201, json.body);
+  assert.deepEqual(JSON.parse(json.body), { name: 'Sam' });
 });

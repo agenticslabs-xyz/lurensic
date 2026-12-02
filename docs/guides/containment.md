@@ -22,7 +22,7 @@ before you enforce it.
 containment: {
   trigger: 'tripwire',       // or 'flagged'
   action: 'shadow',          // or 'block'
-  ttlSeconds: 86400,         // how long a machine stays contained after its last trigger
+  ttlSeconds: 3600,          // how long a machine stays contained after its last detection
   allow: ['203.0.113.0/24'], // addresses and ranges that are never contained
   maxEntries: 10000,         // contained machines held in memory
   shadowCacheBytes: 4194304, // memory for the shadow's copies of public pages
@@ -31,9 +31,9 @@ containment: {
 
 | Option | Default | What it does |
 |---|---|---|
-| `trigger` | `tripwire` | `tripwire` contains only on actions honest visitors cannot take. `flagged` also contains sessions flagged by accumulated signals, which catches more and risks more false positives. |
+| `trigger` | `tripwire` | `tripwire` contains only on actions real visitors cannot take. `flagged` also contains sessions flagged by accumulated signals, which catches more and risks more false positives. |
 | `action` | `shadow` | `shadow` serves copies of public pages and the app's own 404s. `block` answers `403 Forbidden`. |
-| `ttlSeconds` | one day | A machine stays contained this long after its last trigger. |
+| `ttlSeconds` | one hour | A machine stays contained this long after its last detection. Each new detection restarts the window. |
 | `allow` | none | Never contained. Use it for your offices, monitoring, uptime checks and authorised penetration testers. |
 
 ## What counts as a machine
@@ -42,8 +42,8 @@ An IPv4 address, or an IPv6 /64. Every tool and user agent on that machine is co
 credential used from a new address contains the new address and the machine it was originally handed to.
 
 Several people can share one address, for example in an office or behind a VPN. They are contained together with an
-attacker among them. Only tripwires contain by default, containment expires and `allow` covers known shared
-addresses.
+attacker among them. Only tripwires contain by default. Containment ends an hour after the last detection from the address.
+`allow` covers known shared addresses.
 
 ## Protection against misuse
 
@@ -51,9 +51,9 @@ Containment blocks addresses, so Lurensic makes it hard to get someone else bloc
 
 - **Forged address headers.** Lurensic only uses `X-Forwarded-For` and `CF-Connecting-IP` from hops you trust. See
   [Behind a proxy or CDN](behind-a-proxy.md).
-- **Cross-site forgery.** An attacker's web page could make a visitor's browser submit a changed decoy field to your
-  site. Browsers mark such requests with `Sec-Fetch-Site: cross-site` or a foreign `Origin`. Lurensic never
-  contains on them. The detection is still logged.
+- **Crafted links and forms.** An attacker can put a decoy route or a planted key in a link, an image tag or a form
+  on another site. Lurensic never contains a browser, link preview or search crawler that follows such a link.
+  Requests another site made a browser send never contain either. The detection is still logged.
 - **The doctor.** `lurensic doctor` never touches a tripwire, so checking your setup never contains you.
 
 ## The shadow

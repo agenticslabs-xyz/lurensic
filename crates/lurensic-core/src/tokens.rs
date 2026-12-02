@@ -37,7 +37,7 @@ use crate::crypto::{
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Shape {
     /// The length of each honeytoken variant, indexed by the variant's number.
-    pub mixed: [usize; 8],
+    pub mixed: [usize; 11],
     pub canary: usize,
     /// The length of the random part of a decoy API cursor.
     pub cursor: usize,
@@ -68,14 +68,17 @@ impl Variant {
             | Variant::DbPassword
             | Variant::AdminPassword
             | Variant::GitDeployPassword
-            | Variant::SmtpPassword => &PASSWORD_LENS,
+            | Variant::SmtpPassword
+            | Variant::EnvSecret
+            | Variant::DumpToken
+            | Variant::RegistryToken => &PASSWORD_LENS,
         }
     }
 }
 
 impl Shape {
     pub fn derive(keys: &Keys) -> Shape {
-        let mut mixed = [0; 8];
+        let mut mixed = [0; 11];
         for (v, len) in mixed.iter_mut().enumerate().skip(1) {
             let Some(variant) = Variant::from_u8(v as u8) else {
                 continue;
@@ -119,6 +122,13 @@ pub enum Variant {
     GitDeployPassword = 5,
     SmtpPassword = 6,
     SpecSandboxKey = 7,
+    /// Any other secret in a host-written `.env`, such as a token for a
+    /// service Lurensic has no format for.
+    EnvSecret = 8,
+    /// An API token in the fake database dump.
+    DumpToken = 9,
+    /// The package registry token in the fake `.npmrc`.
+    RegistryToken = 10,
 }
 
 impl Variant {
@@ -131,6 +141,9 @@ impl Variant {
             5 => Variant::GitDeployPassword,
             6 => Variant::SmtpPassword,
             7 => Variant::SpecSandboxKey,
+            8 => Variant::EnvSecret,
+            9 => Variant::DumpToken,
+            10 => Variant::RegistryToken,
             _ => return None,
         })
     }
@@ -144,6 +157,9 @@ impl Variant {
             Variant::GitDeployPassword => "git_deploy_password",
             Variant::SmtpPassword => "env_smtp_password",
             Variant::SpecSandboxKey => "spec_sandbox_key",
+            Variant::EnvSecret => "env_secret",
+            Variant::DumpToken => "dump_api_token",
+            Variant::RegistryToken => "npmrc_registry_token",
         }
     }
 }

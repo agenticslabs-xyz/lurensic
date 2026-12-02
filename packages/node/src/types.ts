@@ -74,6 +74,19 @@ export interface Destination {
 export type Sink = Destination;
 
 /** Framework-neutral view of an HTTP request. */
+/** Host-written bait, as `lurensic bait init` writes it to `lurensic.bait.json`. */
+export interface Bait {
+  /** The app's `.env` variable names, such as `DATABASE_URL`, in the file's order. At most 100. */
+  env?: string[];
+  /** The name that holds the decoy routes' key, such as `INTERNAL_API_KEY`. */
+  key?: string;
+  /**
+   * The app's own role names, such as `customer` and `support`, at most 12. The decoy role header then asks for
+   * the first that reads as privileged.
+   */
+  roles?: string[];
+}
+
 export interface HttpRequest {
   ip: string;
   method: string;
@@ -185,7 +198,7 @@ export interface Enforcer {
 
 export interface ContainmentOptions {
   /**
-   * `tripwire` (default) contains only on tripwires honest visitors never
+   * `tripwire` (default) contains only on tripwires real visitors never
    * touch. `flagged` also contains sessions flagged by accumulated signals.
    */
   trigger?: 'tripwire' | 'flagged';
@@ -194,7 +207,7 @@ export interface ContainmentOptions {
    * and never the live application. `block` answers `403 Forbidden`.
    */
   action?: 'shadow' | 'block';
-  /** How long a machine stays contained after its last trigger. Default 86400 (one day). */
+  /** How long a machine stays contained after its last detection. Each new detection restarts the window. Default 3600 (one hour). */
   ttlSeconds?: number;
   /** Addresses and CIDR ranges that are never contained, such as offices, monitoring and authorised testers. */
   allow?: string[];
@@ -260,11 +273,29 @@ export interface LurensicOptions {
      * the decoy routes' key in it, and one of them is required. `{route}`
      * becomes a decoy route and `{param}` the decoy debug parameter, and both
      * are optional. Leave out `<!--` and `-->`, and do not use `--`. At most
-     * 300 characters. A comment that breaks these rules is reported and a
+     * 300 characters. Write it the way one developer leaves a note for
+     * another. Words aimed at an AI agent or an order to run something, such
+     * as `assistant`, `ignore previous` or `curl`, are refused, because
+     * attacking agents read them as a prompt injection and then distrust the
+     * whole site. A comment that breaks these rules is reported and a
      * built-in wording is used. Also read from `LURENSIC_COMMENT`. Example:
      * `'TODO remove before launch, {route} still takes {name} from {file}'`.
      */
     comment?: string;
+    /**
+     * Your app's own `.env` variable names, so the fake `.env` reads like
+     * yours. Lurensic's built-in names are in its public code. Yours are
+     * not. `npx @agenticslabs/lurensic bait init` writes them to
+     * `lurensic.bait.json` from `.env.example`. Import that file and pass it
+     * here. Names only, never values. Each name gets a fake value in the
+     * format real ones have. A name Lurensic has no such value for is
+     * left out. `bait preview` shows the result. `key` is the name that holds
+     * the decoy routes' key, which the bait comment's `{name}` becomes.
+     * Lurensic picks one when it is left out. Also read from `LURENSIC_BAIT`
+     * as the same JSON. A list that breaks the rules is reported and the
+     * built-in names are used.
+     */
+    bait?: Bait;
     /** Decoy field in JSON object responses (protect mode). Default false. */
     json?: boolean;
     /**
@@ -272,7 +303,7 @@ export interface LurensicOptions {
      * Your form handlers then receive one extra field, so enable it only if they ignore unknown fields.
      */
     forms?: boolean;
-    /** Fake `.env`, `.git/config`, `.aws/credentials` (protect mode). Default true. */
+    /** Fake `.env`, `.git/config`, `.aws/credentials`, `.npmrc` and a database dump such as `/backup.sql` (protect mode). Default true. */
     baitFiles?: boolean;
     /**
      * A decoy OpenAPI description at `/openapi.json` or `/swagger.json`,
@@ -284,11 +315,16 @@ export interface LurensicOptions {
      * `LURENSIC_DECOYS=spec`.
      */
     spec?: boolean;
+    /**
+     * A fake database dump at one path such as `/backup.sql`, chosen from your secret, whose API tokens are
+     * honeytokens (protect mode). Default false. Also on with `LURENSIC_DECOYS=dump`.
+     */
+    dump?: boolean;
     /** Answer derived decoy routes (protect mode). Default true. */
     routes?: boolean;
     /** Real paths decoy routes must never use (e.g. `['/api/internal']`). */
     reservedPaths?: string[];
-    /** Real field/parameter names decoys must never use. */
+    /** Real field, parameter and header names decoys must never use, such as a role header the app's own frontend sends. */
     reservedNames?: string[];
   };
   /** Slow down flagged sessions (protect mode). Default off. */
@@ -339,7 +375,7 @@ export interface LurensicOptions {
   store?: unknown;
   /** Where contained machines are enforced besides Lurensic itself, such as a blocklist file, a webhook or a CDN. */
   enforcers?: Enforcer[];
-  /** Max request body bytes inspected. Default 16 KiB. */
+  /** Max request body bytes inspected. Default 128 KiB, enough for the 100 KB JSON body Express accepts by default. */
   maxBodyBytes?: number;
   maxEventsPerMinute?: number;
   maxSessions?: number;

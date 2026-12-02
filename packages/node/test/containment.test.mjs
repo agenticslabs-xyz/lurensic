@@ -27,7 +27,7 @@ const request = (ip, query = '', path = '/api/products') => ({
 function guard(extra = {}) {
   const k = new Lurensic({ secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, destinations: [], logger: quiet, ...extra });
   const field = k.manifest().decoys.json_field;
-  return { k, trip: (ip) => k.inspect(request(ip, `${field}=admin`)) };
+  return { k, trip: (ip) => k.inspect(request(ip, `${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`)) };
 }
 
 test('a tripwire contains the machine and hands it to enforcers once', async () => {

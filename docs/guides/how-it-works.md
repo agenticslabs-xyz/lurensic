@@ -55,7 +55,7 @@ flowchart TB
 | Tripwires | a planted credential used, a decoy field changed, a decoy route called, a sealed ID forged | The session is flagged at once. With containment on, the machine is cut off. |
 | Signals | SQL injection, XSS, traversal and other payloads, scanner user agents, bursts of 404s or failed logins | Points add up to a score. 30 makes a session suspicious, 70 flags it. |
 
-Honest visitors cannot touch a tripwire by accident. Each one is an action only an attacker takes, which is why
+Real visitors cannot touch a tripwire by accident. Each one is an action only an attacker takes, which is why
 tripwires can start containment and signals by default cannot.
 
 ## Deception
@@ -69,7 +69,7 @@ flowchart LR
     U --> T(["honeytoken.used<br/>tripwire"])
     B["Agent reads the page source"] --> CM["Comment with a decoy route<br/>whose key is in .env"]
     CM --> T2(["decoy.route or<br/>honeytoken.used"])
-    J["Agent reads JSON or a form"] --> DF["Decoy field<br/>billing_access_level=default"]
+    J["Agent reads JSON or a form"] --> DF["Decoy field<br/>_state=eyJyb2xlIjoi…"]
     DF --> T3(["decoy.param<br/>when it sends admin"])
 ```
 
@@ -112,7 +112,7 @@ stateDiagram-v2
     Clean --> Contained: tripwire
     Suspicious --> Contained: tripwire
     Flagged --> Contained: tripwire, or any flag with trigger flagged
-    Contained --> Clean: expiry (one day) or release
+    Contained --> Clean: an hour after the last detection, or release
 ```
 
 A contained machine never reaches your application again until the containment ends. What it gets instead depends on

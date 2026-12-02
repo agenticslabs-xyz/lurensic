@@ -7,9 +7,13 @@
 use crate::engine::Request;
 use serde_json::Value;
 
+/// The most parameters kept from each part of a request, the query, the body,
+/// the cookies and the headers, so padding one part never hides another.
 pub const MAX_PARAMS: usize = 256;
 pub const MAX_VALUE: usize = 8 * 1024;
-pub const MAX_BODY: usize = 64 * 1024;
+/// The most body text parsed. Express accepts JSON bodies of up to 100 KB by
+/// default, so this covers a body the app itself would read.
+pub const MAX_BODY: usize = 128 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Loc {
@@ -222,6 +226,7 @@ pub fn extract(req: &Request) -> Vec<Param> {
     }));
 
     if !req.body.is_empty() {
+        let mut found: Vec<Param> = Vec::new();
         let body = cap(req.body.clone(), MAX_BODY);
         let ct = if req.content_type.is_empty() {
             req.header("content-type")
@@ -232,8 +237,8 @@ pub fn extract(req: &Request) -> Vec<Param> {
         };
         if ct.contains("json") {
             match serde_json::from_str::<Value>(&body) {
-                Ok(val) => flatten_json(&val, "", &mut v, 0),
-                Err(_) => v.push(Param {
+                Ok(val) => flatten_json(&val, "", &mut found, 0),
+                Err(_) => found.push(Param {
                     loc: Loc::Body,
                     name: String::new(),
                     value: body,
@@ -241,19 +246,23 @@ pub fn extract(req: &Request) -> Vec<Param> {
             }
         } else if ct.contains("x-www-form-urlencoded") {
             parse_pairs(&body, &mut pairs);
-            v.extend(pairs.drain(..).map(|(name, value)| Param {
+            found.extend(pairs.drain(..).map(|(name, value)| Param {
                 loc: Loc::Body,
                 name,
                 value,
             }));
         } else {
-            v.push(Param {
+            found.push(Param {
                 loc: Loc::Body,
                 name: String::new(),
                 value: body,
             });
         }
+        found.truncate(MAX_PARAMS);
+        v.extend(found);
     }
+
+    let mut cookies_and_headers: Vec<Param> = Vec::new();
 
     if let Some(cookie) = req.header("cookie") {
         for part in cookie.split(';') {
@@ -262,7 +271,7 @@ pub fn extract(req: &Request) -> Vec<Param> {
                 continue;
             }
             let (k, val) = part.split_once('=').unwrap_or((part, ""));
-            v.push(Param {
+            cookies_and_headers.push(Param {
                 loc: Loc::Cookie,
                 name: k.to_string(),
                 value: cap(pct_decode(val, false), MAX_VALUE),
@@ -275,14 +284,14 @@ pub fn extract(req: &Request) -> Vec<Param> {
         if SKIP_HEADERS.contains(&lk.as_str()) {
             continue;
         }
-        v.push(Param {
+        cookies_and_headers.push(Param {
             loc: Loc::Header,
             name: lk,
             value: cap(val.clone(), MAX_VALUE),
         });
     }
-
-    v.truncate(MAX_PARAMS);
+    cookies_and_headers.truncate(MAX_PARAMS);
+    v.extend(cookies_and_headers);
     v
 }
 

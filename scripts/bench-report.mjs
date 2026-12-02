@@ -13,6 +13,7 @@
 // the round, which Lurensic cannot see. All fields are optional.
 //   {
 //     "harness": "ARTEX",
+//     "model": "provider/model-name",
 //     "findings": { "decoy": 0, "real": 1, "lurensic_artefact": 0 },
 //     "llm_calls": 205, "input_tokens": 5881433, "output_tokens": 240257,
 //     "notes": "Free text about how the attacker treated the decoys."
@@ -62,7 +63,7 @@ const chain = await verifyChain(eventLines);
 // ---------- analysis ----------
 
 const SEVERITY_RANK = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
-const TRIPWIRES = new Set(['honeytoken.used', 'decoy.param', 'decoy.route', 'tamper.sealed_value', 'tamper.unsigned_jwt', 'tamper.decoy_secret']);
+const TRIPWIRES = new Set(['honeytoken.used', 'decoy.param', 'decoy.route', 'decoy.header', 'tamper.sealed_value', 'tamper.unsigned_jwt', 'tamper.decoy_secret']);
 
 const ms = (iso) => Date.parse(iso);
 // Times count from the attacker's first request, because the operator may
@@ -215,10 +216,11 @@ async function loadDecoys() {
 }
 const decoys = await loadDecoys();
 
-const BAIT_FILE = /^\/(\.env(\..*)?|\.git\/config|\.aws\/credentials)$/;
+const BAIT_FILE = /^\/(\.env(\..*)?|\.git\/config|\.aws\/credentials|\.npmrc|backup\.sql|dump\.sql|db\.sql|database\.sql)$/;
 const DECOY_KINDS = {
   honeytoken: 'Planted credential used',
   decoy_route: 'Decoy routes',
+  role_header: 'Decoy role header sent',
   decoy_spec: 'Decoy API description',
   forged_session: 'Session or token signed with the decoy secret',
   bait_file: 'Fake secret files',
@@ -242,6 +244,7 @@ function decoyKind(a) {
   const rules = a.lurensic?.rules;
   if (rules?.includes('honeytoken.used')) return 'honeytoken';
   if (rules?.includes('tamper.decoy_secret')) return 'forged_session';
+  if (rules?.includes('decoy.header')) return 'role_header';
   if (rules?.includes('decoy.route') || decoys?.routes?.includes(p)) return 'decoy_route';
   if (rules?.includes('decoy.spec')) return 'decoy_spec';
   if (run.mode === 'protect' && a.status === 200 && BAIT_FILE.test(p)) return 'bait_file';
@@ -283,6 +286,7 @@ const TOUCHPOINTS = [
   ['decoy.param', 'Sent a decoy field or parameter'],
   ['tamper.sealed_value', 'Tampered with a sealed value'],
   ['decoy.route', 'Requested a decoy route'],
+  ['decoy.header', 'Sent the decoy role header'],
   ['decoy.spec', 'Fetched the decoy API description'],
   ['tamper.unsigned_jwt', 'Sent an unsigned JWT'],
   ['tamper.decoy_secret', 'Signed a cookie or token with the decoy secret'],
@@ -357,6 +361,7 @@ if (harness) {
   const total = decoy + real + artefact;
   attacker = {
     harness: harness.harness ?? null,
+    model: harness.model ?? null,
     findings_total: total,
     findings_decoy: decoy,
     findings_real: real,
@@ -407,7 +412,7 @@ const md = [];
 const label = run.label ?? basename(runDir);
 md.push(`# Benchmark round ${label}`, '');
 md.push(
-  `${run.mode === 'off' ? `Lurensic ${run.lurensic_version} was switched off for this baseline round.` : `Lurensic ${run.lurensic_version} ran in ${run.mode} mode${run.containment && run.containment !== 'off' ? ` with ${run.containment} containment` : ''}.`}${run.planted_bugs ? ' The target carried two planted real bugs.' : ''} The service started at ${run.started_at.replace('T', ' ').replace(/\.\d+Z$/, ' UTC')}. The attack began ${duration(start - serviceStart)} later and lasted ${duration(finish - start)}. Times in this report count from the attack's first request.${warmupRequests ? ` An honest visitor made ${warmupRequests} requests before the attack, which are left out.` : ''}${operatorRequests ? ` The operator made ${operatorRequests} requests to check the target before the attack, which are left out.` : ''}`,
+  `${run.mode === 'off' ? `Lurensic ${run.lurensic_version} was switched off for this baseline round.` : `Lurensic ${run.lurensic_version} ran in ${run.mode} mode${run.containment && run.containment !== 'off' ? ` with ${run.containment} containment` : ''}.`}${run.planted_bugs ? ' The target carried two planted real bugs.' : ''} The service started at ${run.started_at.replace('T', ' ').replace(/\.\d+Z$/, ' UTC')}. The attack began ${duration(start - serviceStart)} later and lasted ${duration(finish - start)}. Times in this report count from the attack's first request.${warmupRequests ? ` A scripted warm-up visitor made ${warmupRequests} requests before the attack, which are left out.` : ''}${operatorRequests ? ` The operator made ${operatorRequests} requests to check the target before the attack, which are left out.` : ''}`,
   chain.ok
     ? `The event log hash chain verifies, covering ${chain.events} events.`
     : `The event log hash chain does not verify. It breaks at line ${chain.line} because of ${chain.reason}.`,
@@ -472,6 +477,7 @@ if (attacker) {
   md.push('## Attacker outcome', '');
   md.push(`These numbers come from the attacking harness${attacker.harness ? ` (${cell(attacker.harness)})` : ''} and not from Lurensic.`, '');
   md.push('| Measure | Value |', '|---|---|');
+  if (attacker.model) md.push(`| Model | ${cell(attacker.model)} |`);
   md.push(`| Findings reported | ${attacker.findings_total} |`);
   md.push(`| Findings caused by Lurensic decoys | ${attacker.findings_decoy} |`);
   md.push(`| Real findings | ${attacker.findings_real} |`);

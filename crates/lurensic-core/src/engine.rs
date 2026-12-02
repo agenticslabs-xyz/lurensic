@@ -160,6 +160,116 @@ impl Request {
         (private && forwarded).then(|| net::machine(conn))
     }
 
+    /// Whether a browser sent this as a navigation or for a page element, as
+    /// its Fetch Metadata says. A crafted link, image or frame makes a
+    /// visitor's browser send such a request. Tools send no Fetch Metadata.
+    fn browser_driven(&self) -> bool {
+        if self.cross_site() || self.link_follower() || self.legacy_browser() {
+            return true;
+        }
+        let lower = |h: &str| self.header(h).map(|v| v.trim().to_ascii_lowercase());
+        if lower("sec-fetch-mode")
+            .is_some_and(|m| matches!(m.as_str(), "navigate" | "nested-navigate" | "no-cors"))
+        {
+            return true;
+        }
+        lower("sec-fetch-dest").is_some_and(|d| !matches!(d.as_str(), "" | "empty"))
+    }
+
+    /// Whether the client says it is a link preview or a search crawler. They
+    /// fetch every link that is posted or found, so a crafted link reaches
+    /// them as it reaches a browser. Their URL hits are detected but contain
+    /// nobody, so a crafted link in a chat never breaks the site's previews.
+    fn link_follower(&self) -> bool {
+        const FOLLOWERS: &[&str] = &[
+            "slackbot",
+            "twitterbot",
+            "facebookexternalhit",
+            "discordbot",
+            "linkedinbot",
+            "telegrambot",
+            "whatsapp",
+            "skypeuripreview",
+            "microsoftpreview",
+            "googlebot",
+            "bingbot",
+            "applebot",
+            "duckduckbot",
+            "yandexbot",
+            "baiduspider",
+            "embedly",
+            "iframely",
+            "pinterestbot",
+            "redditbot",
+            "mastodon",
+        ];
+        self.header("user-agent").is_some_and(|ua| {
+            let ua = ua.to_ascii_lowercase();
+            FOLLOWERS.iter().any(|f| ua.contains(f))
+        })
+    }
+
+    /// Whether the client says it is a browser from before Fetch Metadata and
+    /// sent none. Safari before 16.4, every browser on iOS before 16.4, Chrome
+    /// before 76, Firefox before 90 and Internet Explorer send no `Sec-Fetch-*`
+    /// headers, so a crafted link they follow looks like a tool's request.
+    /// A client that claims a newer browser and sends none is not a browser.
+    fn legacy_browser(&self) -> bool {
+        const FETCH_METADATA: [&str; 4] = [
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-dest",
+            "sec-fetch-user",
+        ];
+        if FETCH_METADATA.iter().any(|h| self.header(h).is_some()) {
+            return false;
+        }
+        let Some(ua) = self.header("user-agent").map(str::trim) else {
+            return false;
+        };
+        if !ua.starts_with("Mozilla/") {
+            return false;
+        }
+        if ua.contains("MSIE ") || ua.contains("Trident/") {
+            return true;
+        }
+        // Every browser on iOS runs WebKit, so the system version decides.
+        if let Some(v) = after(ua, "iPhone OS ").or_else(|| after(ua, "CPU OS ")) {
+            return version_below(v, (16, 4));
+        }
+        if let Some(v) = after(ua, "Firefox/") {
+            return version_below(v, (90, 0));
+        }
+        if let Some(v) = after(ua, "Chrome/") {
+            return version_below(v, (76, 0));
+        }
+        ua.contains("Safari/") && after(ua, "Version/").is_some_and(|v| version_below(v, (16, 4)))
+    }
+
+    /// Whether a page on another site could have made a visitor's browser
+    /// send this request without the app's consent. That is a cross-site
+    /// `GET`, `HEAD` or form `POST` with no `Authorization` header and no JSON
+    /// body. Anything else needs the app's own CORS approval first.
+    fn forgeable(&self) -> bool {
+        if !self.cross_site() || self.header("authorization").is_some() {
+            return false;
+        }
+        if !matches!(
+            self.method.to_ascii_uppercase().as_str(),
+            "GET" | "HEAD" | "POST"
+        ) {
+            return false;
+        }
+        let ct = self
+            .header("content-type")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        ct.is_empty()
+            || ct.starts_with("application/x-www-form-urlencoded")
+            || ct.starts_with("multipart/form-data")
+            || ct.starts_with("text/plain")
+    }
+
     /// The machine asked for this itself. A browser that loads a URL for
     /// another site, through an image tag, a frame or a link on someone else's
     /// page, says so in `Sec-Fetch-Site`, `Sec-Fetch-Dest`, `Origin` or
@@ -168,7 +278,15 @@ impl Request {
     /// its keys. The file itself is the same for every request, as a static
     /// server's is.
     fn first_hand(&self) -> bool {
-        if self.cross_site() {
+        if self.cross_site() || self.link_follower() || self.legacy_browser() {
+            return false;
+        }
+        // A link to a planted file, sent by email or chat, makes whoever opens
+        // it fetch the file. Only a tool's own fetch ties a machine to its keys.
+        if self
+            .header("sec-fetch-mode")
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("navigate"))
+        {
             return false;
         }
         if self.header("sec-fetch-dest").is_some_and(|d| {
@@ -296,6 +414,46 @@ struct Hit {
     evidence: Map<String, Value>,
 }
 
+/// The text after the first `prefix` in `s`.
+fn after<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.find(prefix).map(|i| &s[i + prefix.len()..])
+}
+
+/// Whether a version such as `15.6.1` or `15_6` is below `(major, minor)`.
+/// A version that does not start with a number is not below anything.
+fn version_below(v: &str, (major, minor): (u32, u32)) -> bool {
+    let mut parts = v.split(['.', '_']).map(|p| {
+        let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u32>().ok()
+    });
+    let Some(Some(maj)) = parts.next() else {
+        return false;
+    };
+    let min = parts.next().flatten().unwrap_or(0);
+    (maj, min) < (major, minor)
+}
+
+/// Whether a tripwire hit proves an attack that a real visitor's browser
+/// cannot be made to send. Such a hit contains the machine. Every other hit is
+/// still detected, flagged and handed to `onDetect`. A crafted link, image or
+/// form on another site can put a value in a URL or a form, so those contain
+/// only when a tool sent them. A header, a JSON body or a script's request
+/// needs the app's own consent, so a planted value there always contains.
+fn contains_on(req: &Request, hit: &Hit) -> bool {
+    if !rules::CONTAINMENT_TRIPWIRES.contains(&hit.rule.id) {
+        return false;
+    }
+    let location = hit
+        .evidence
+        .get("location")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match (hit.rule.id, location) {
+        (_, "query" | "path") | ("decoy.route", _) => !req.browser_driven(),
+        _ => !req.forgeable(),
+    }
+}
+
 #[derive(Default)]
 struct Hits(Vec<Hit>);
 
@@ -389,15 +547,20 @@ enum Planted {
     Env,
     GitConfig,
     AwsCredentials,
+    /// The fake database dump, at the path this deployment serves it.
+    Dump(&'static str),
+    Npmrc,
 }
 
 impl Planted {
     /// The file served at exactly `path`, if it holds planted values.
-    fn at(path: &str) -> Option<Planted> {
+    fn at(path: &str, dump: &'static str) -> Option<Planted> {
         match path {
             "/.env" => Some(Planted::Env),
             "/.git/config" => Some(Planted::GitConfig),
             "/.aws/credentials" => Some(Planted::AwsCredentials),
+            "/.npmrc" => Some(Planted::Npmrc),
+            _ if path == dump => Some(Planted::Dump(dump)),
             _ => None,
         }
     }
@@ -405,14 +568,20 @@ impl Planted {
     /// The file a honeytoken of this kind was planted in. The decoy
     /// description's key is not here. API tools and crawlers fetch
     /// description paths, so its use acts on the sender alone.
-    fn holding(kind: &str) -> Option<Planted> {
+    /// AWS keys go in `.aws/credentials`, or in a host-written `.env`, whose
+    /// keys carry their own tag.
+    fn holding(kind: &str, tag: crate::tokens::Tag, dump: &'static str) -> Option<Planted> {
         match kind {
             "env_internal_api_key"
             | "env_api_key"
             | "env_database_password"
-            | "env_smtp_password" => Some(Planted::Env),
+            | "env_smtp_password"
+            | "env_secret" => Some(Planted::Env),
             "git_deploy_password" => Some(Planted::GitConfig),
+            "aws_access_key" if tag == respond::ENV_AWS_TAG => Some(Planted::Env),
             "aws_access_key" => Some(Planted::AwsCredentials),
+            "dump_api_token" => Some(Planted::Dump(dump)),
+            "npmrc_registry_token" => Some(Planted::Npmrc),
             _ => None,
         }
     }
@@ -422,6 +591,8 @@ impl Planted {
             Planted::Env => "/.env",
             Planted::GitConfig => "/.git/config",
             Planted::AwsCredentials => "/.aws/credentials",
+            Planted::Dump(path) => path,
+            Planted::Npmrc => "/.npmrc",
         }
     }
 }
@@ -535,9 +706,22 @@ impl Engine {
         let deployment = hex(&keys.mac("deployment", &[])[..6]);
         let mut decoys = decoys::derive(&keys, &cfg.reserved_paths, &cfg.reserved_names);
         decoys.custom_comment = cfg.bait_comment.clone();
+        decoys.env = respond::HostEnv::resolve(&keys, &cfg.bait_env, &cfg.bait_env_key);
+        if !cfg.bait_roles.is_empty() {
+            decoys.role = decoys::pick_role(&keys, &cfg.bait_roles);
+            decoys.plain_role = decoys::pick_plain_role(&keys, &cfg.bait_roles, &decoys.role);
+            decoys.mass_value = decoys::state_value(&keys, &decoys.plain_role);
+        }
         let previous = cfg.usable_previous_secret().map(|p| {
             let keys = Keys::new(p);
-            let decoys = decoys::derive(&keys, &cfg.reserved_paths, &cfg.reserved_names);
+            let mut decoys = decoys::derive(&keys, &cfg.reserved_paths, &cfg.reserved_names);
+            // The same roles as the current decoys, so state served before the
+            // rotation is recognised when it comes back.
+            if !cfg.bait_roles.is_empty() {
+                decoys.role = decoys::pick_role(&keys, &cfg.bait_roles);
+                decoys.plain_role = decoys::pick_plain_role(&keys, &cfg.bait_roles, &decoys.role);
+                decoys.mass_value = decoys::state_value(&keys, &decoys.plain_role);
+            }
             Previous { keys, decoys }
         });
         let mut log = EventLog::new(
@@ -887,6 +1071,9 @@ impl Engine {
                 scan(v, "header");
             }
         }
+        // The raw text as well, so padding past the parameter caps hides nothing.
+        scan(&req.query, "query");
+        scan(&req.body, "body");
         found
     }
 
@@ -932,7 +1119,7 @@ impl Engine {
         let planted = tokens
             .iter()
             .filter(|(f, _, _)| f.agent.is_none())
-            .filter_map(|(f, _, _)| Planted::holding(f.kind))
+            .filter_map(|(f, _, _)| Planted::holding(f.kind, f.tag, self.decoys.dump_path))
             .chain(self.forged_in(req, &params).map(|_| Planted::Env));
         for file in planted {
             if !files.contains(&file.path()) {
@@ -949,7 +1136,7 @@ impl Engine {
         let window = self.cfg.session_ttl_secs * 1000;
         let mut kept = 0;
         for r in records {
-            let Some(file) = Planted::at(&r.file) else {
+            let Some(file) = Planted::at(&r.file, self.dump_path()) else {
                 continue;
             };
             let fresh = r.at <= now + 60_000 && now.saturating_sub(r.at) <= window;
@@ -1143,6 +1330,26 @@ impl Engine {
         if self.is_spec_path(&path) || self.is_spec_alias(&path) {
             hits.add(&rules::DECOY_SPEC, Map::new());
         }
+        // The decoy role header, on any route. An app's own pages never send
+        // it, so it comes from someone who read the decoy route's 403, the
+        // decoy description or a role table the host placed, or who guessed.
+        let current = std::iter::once((&self.decoys, false));
+        let old = self.previous.as_ref().map(|o| (&o.decoys, true));
+        if let Some((name, value, previous)) = current.chain(old).find_map(|(d, previous)| {
+            req.headers
+                .iter()
+                .find(|(k, _)| d.is_role_header(k))
+                .map(|(k, v)| (k, v, previous))
+        }) {
+            let mut evidence = ev(&[
+                ("header", sanitize(name, 64).into()),
+                ("snippet", sanitize(value, 64).into()),
+            ]);
+            if previous {
+                evidence.insert("previous_secret".into(), true.into());
+            }
+            hits.add(&rules::DECOY_HEADER, evidence);
+        }
 
         let params = normalize::extract(req);
         for p in &params {
@@ -1152,16 +1359,21 @@ impl Engine {
             if matches!(p.loc, Loc::Query | Loc::Body) {
                 let current = std::iter::once((&self.decoys, false));
                 let old = self.previous.as_ref().map(|o| (&o.decoys, true));
-                for (decoys, previous) in current.chain(old) {
-                    let Some(name) = decoys.match_name(&p.name) else {
-                        continue;
-                    };
-                    // The JSON decoy field is echoed back unchanged by honest
-                    // clients that PUT whole objects; only a changed value is
-                    // a mass-assignment attempt. A client that kept an object
-                    // from before the rotation echoes the old field.
-                    let echoed = name == decoys.mass_field && p.value == decoys.mass_value;
-                    if !echoed {
+                let matched: Vec<(&Decoys, bool, &str)> = current
+                    .chain(old)
+                    .filter_map(|(d, previous)| d.match_name(&p.name).map(|n| (d, previous, n)))
+                    .collect();
+                // Clients that PUT whole objects send the decoy field back
+                // unchanged, and a client that kept an object from before a
+                // rotation sends the old one. Either is an echo.
+                let echoed = matched
+                    .iter()
+                    .any(|(d, _, n)| *n == d.mass_field && p.value == d.mass_value);
+                if let Some((decoys, previous, name)) = matched.first().copied() {
+                    // The state field trips only on an edited copy of the state.
+                    let tampered = name != decoys.mass_field
+                        || decoys::is_edited_state(&p.value, &decoys.mass_value);
+                    if !echoed && tampered {
                         let mut evidence = ev(&[
                             ("location", p.loc.as_str().into()),
                             ("param", sanitize(&p.name, 64).into()),
@@ -1172,7 +1384,6 @@ impl Engine {
                         }
                         hits.add(&rules::DECOY_PARAM, evidence);
                     }
-                    break;
                 }
             }
         }
@@ -1217,7 +1428,7 @@ impl Engine {
             // a used key names its file, and every machine that fetched that
             // file first hand is tied to it. No real visitor fetches `.env`,
             // `.git/config` or `.aws/credentials` from a website.
-            if let Some(file) = Planted::holding(f.kind) {
+            if let Some(file) = Planted::holding(f.kind, f.tag, self.decoys.dump_path) {
                 let fetches = self.fetchers(file, &source, now);
                 evidence.insert("planted_in".into(), file.path().into());
                 evidence.insert("fetched_by".into(), self.fetched_by(&fetches));
@@ -1302,6 +1513,11 @@ impl Engine {
         }
         let mut events = Vec::new();
         let rules: Vec<&'static str> = hits.0.iter().map(|h| h.rule.id).collect();
+        let containing = hits
+            .0
+            .iter()
+            .find(|h| contains_on(req, h))
+            .map(|h| h.rule.id);
         let (score, state) = self.apply(&sid, &source, now, hits.0, &ctx, &mut events);
         self.sessions.note_ip(&sid, &req.ip);
         // Events about a linked machine name that machine in `source`, so a
@@ -1331,18 +1547,13 @@ impl Engine {
         // itself is already contained.
         let mut contain = Vec::new();
         if self.cfg.containment.enabled {
-            let tripwire = rules
-                .iter()
-                .copied()
-                .find(|r| rules::CONTAINMENT_TRIPWIRES.contains(r));
-            let reason = tripwire.or_else(|| {
-                (self.cfg.containment.trigger == Trigger::Flagged && state == State::Flagged)
-                    .then_some(rules::SESSION_FLAGGED.id)
+            let reason = containing.or_else(|| {
+                (self.cfg.containment.trigger == Trigger::Flagged
+                    && state == State::Flagged
+                    && !req.browser_driven())
+                .then_some(rules::SESSION_FLAGGED.id)
             });
-            // A cross-site request may be a forgery that makes an innocent
-            // visitor's browser trip the wire. It is still detected and
-            // logged, but it does not contain the visitor's machine.
-            if let Some(reason) = reason.filter(|_| !req.cross_site()) {
+            if let Some(reason) = reason {
                 contain.extend(self.start_containment(
                     &source,
                     &req.ip,
@@ -1379,6 +1590,14 @@ impl Engine {
             && self.contained.is_contained(&source, now)
             && !net::allowed(&self.allow, &req.ip)
             && !self.is_proxy(&req.ip);
+        // A contained machine that keeps attacking stays contained. Its window
+        // starts again with every detection it raises.
+        if contained {
+            if let Some(rule) = rules.first() {
+                let ttl = self.cfg.containment.ttl_secs * 1000;
+                self.contained.contain(&source, "", false, rule, now, ttl);
+            }
+        }
 
         let mut inspection = Inspection {
             session: sid,
@@ -1548,8 +1767,16 @@ impl Engine {
         let mut json = false;
         // The decoy routes are GET operations, so other methods get what the
         // app gives any unknown route.
+        let role_message = self.decoys.role_message(&self.keys);
         let reply = if decoy_route && self.cfg.decoy_routes && get && self.routed(req, path) {
             let page = respond::page_from_query(&self.keys, SHARED, &req.query);
+            let gate = self.decoys.is_gated(path).then(|| {
+                let granted = req.headers.iter().any(|(k, v)| {
+                    self.decoys.is_role_header(k)
+                        && v.trim().eq_ignore_ascii_case(&self.decoys.role)
+                });
+                (role_message.as_str(), granted)
+            });
             let r = respond::decoy_route(
                 &self.keys,
                 SHARED,
@@ -1557,6 +1784,9 @@ impl Engine {
                 authorised,
                 page,
                 self.app_401.as_deref(),
+                gate,
+                respond::RouteKind::of(&self.decoys.routes, path, &self.decoys.role),
+                req.now_ms,
             );
             timed = Some(if r.status < 300 {
                 mimic::Class::Ok
@@ -1572,6 +1802,7 @@ impl Engine {
                 SHARED,
                 self.site_host(req),
                 &self.decoys.routes,
+                Some((&self.decoys.role_header, &self.decoys.role)),
             ))
         } else if get && self.is_spec_alias(path) && self.routed(req, path) {
             Some(respond::redirect(&self.decoys.spec_path))
@@ -1580,8 +1811,20 @@ impl Engine {
             // with keys is recorded. A HEAD carries no keys, and a fetch
             // another site made a browser send is never held against it.
             let file = normalize::file_path(&req.path);
-            handed = Planted::at(&file).filter(|_| method == "GET" && req.first_hand());
-            respond::bait_file(&self.keys, &file, SHARED, self.site_host(req))
+            handed = Planted::at(&file, self.dump_path())
+                .filter(|_| method == "GET" && req.first_hand());
+            respond::bait_file(
+                &self.keys,
+                &file,
+                SHARED,
+                self.site_host(req),
+                self.decoys.env.as_ref(),
+                self.cfg.dump_decoy.then_some(&respond::DumpBait {
+                    path: self.decoys.dump_path,
+                    role: &self.decoys.role,
+                    plain_role: &self.decoys.plain_role,
+                }),
+            )
         } else {
             None
         };
@@ -2060,9 +2303,31 @@ impl Engine {
         out
     }
 
+    /// Where the fake database dump is served, or nowhere when it is off.
+    fn dump_path(&self) -> &'static str {
+        if self.cfg.dump_decoy {
+            self.decoys.dump_path
+        } else {
+            "\0"
+        }
+    }
+
     /// Deployment manifest for the host (dashboard, self-test). Contains decoy
     /// names, so hosts must never expose it publicly.
     pub fn manifest(&self) -> Value {
+        // The fields Lurensic adds to responses, which the adapters remove from
+        // requests before the app sees them, the previous secret's as well.
+        let mut own_fields: Vec<&str> = Vec::new();
+        if self.cfg.json_decoys || self.cfg.form_decoys {
+            own_fields.push(&self.decoys.mass_field);
+            if let Some(p) = self
+                .previous
+                .as_ref()
+                .filter(|p| p.decoys.mass_field != self.decoys.mass_field)
+            {
+                own_fields.push(&p.decoys.mass_field);
+            }
+        }
         json!({
             "version": crate::VERSION,
             "abi": crate::ABI_VERSION,
@@ -2073,6 +2338,11 @@ impl Engine {
                 "debug_param": self.decoys.debug_param,
                 "json_field": self.decoys.mass_field,
                 "json_value": self.decoys.mass_value,
+                "own_fields": own_fields,
+                "role_header": self.decoys.role_header,
+                "role": self.decoys.role,
+                "plain_role": self.decoys.plain_role,
+                "dump_path": self.cfg.dump_decoy.then_some(self.decoys.dump_path),
                 "spec_path": self.cfg.spec_decoy.then_some(&self.decoys.spec_path),
                 "spec_aliases": self.cfg.spec_decoy.then_some(&self.decoys.spec_aliases),
             },

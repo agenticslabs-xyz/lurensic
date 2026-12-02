@@ -129,7 +129,7 @@ test('form decoys add a hidden field to POST forms and catch an edited value', a
   assert.equal(page.match(/type="hidden"/g).length, 1, 'only the POST form gets the field');
   const post = (body, ua) => call(app, '/signup', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': ua }, body });
   await post(`${name}=${value}&email=a%40b.c`, 'browser');
-  await post(`${name}=admin&email=a%40b.c`, 'agent');
+  await post(`${name}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9&email=a%40b.c`, 'agent');
   await app.lurensic.flush();
   assert.deepEqual(mem.events.filter((e) => e.rule === 'decoy.param').map((e) => e.source.user_agent), ['agent']);
 });
@@ -143,7 +143,7 @@ test('a contained machine never reaches the application handlers', async () => {
   await visitor('/nothing-here');
 
   const field = app.lurensic.manifest().decoys.json_field;
-  assert.equal((await attacker(`/api/products?${field}=admin`)).status, 404, 'the tripping request is answered by the shadow');
+  assert.equal((await attacker(`/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`)).status, 404, 'the tripping request is answered by the shadow');
   const before = { ...hits };
   const shadowHome = await attacker('/');
   assert.equal(shadowHome.status, 200);
@@ -163,7 +163,7 @@ test('block containment answers 403 and observe mode never contains', async () =
   for (const [mode, expected] of [['protect', 403], ['observe', 200]]) {
     const app = lurensic(buildApp(), { secret: SECRET, mode, decoys: { json: true }, containment: { action: 'block' }, destinations: [], logger: quiet });
     const field = app.lurensic.manifest().decoys.json_field;
-    await call(app, `/api/me?${field}=admin`);
+    await call(app, `/api/me?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`);
     assert.equal((await call(app, '/')).status, expected, mode);
     await app.lurensic.close();
   }
@@ -226,7 +226,7 @@ test('behind a proxy that clientAddress does not list, attacks are reported and 
   const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, destinations: [mem], logger: { warn: (m) => warnings.push(m) } });
   const field = app.lurensic.manifest().decoys.json_field;
   const via = (path, client) => app.fetch(new Request(`https://shop.example.com${path}`, { headers: { 'x-forwarded-for': client, 'x-real-ip': client } }), nginx);
-  await via(`/api/products?${field}=admin`, '198.51.100.70');
+  await via(`/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`, '198.51.100.70');
   assert.equal((await via('/', '198.51.100.71')).status, 200, 'another visitor is served');
   assert.equal(app.lurensic.contained().length, 0);
   await app.lurensic.flush();
@@ -236,7 +236,7 @@ test('behind a proxy that clientAddress does not list, attacks are reported and 
   // Listing the proxy fixes it.
   const fixed = lurensic(buildApp(), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, clientAddress: { trustedProxies: ['127.0.0.1'] }, destinations: [], logger: quiet });
   const f2 = fixed.lurensic.manifest().decoys.json_field;
-  await fixed.fetch(new Request(`https://shop.example.com/api/products?${f2}=admin`, { headers: { 'x-forwarded-for': '198.51.100.72' } }), nginx);
+  await fixed.fetch(new Request(`https://shop.example.com/api/products?${f2}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`, { headers: { 'x-forwarded-for': '198.51.100.72' } }), nginx);
   assert.deepEqual(fixed.lurensic.contained().map((m) => m.target), ['198.51.100.72']);
 });
 
@@ -248,7 +248,7 @@ test('on an AWS Lambda Web Function the visitor address is found without any set
   const env = { LURENSIC_SECRET: SECRET, LURENSIC_MODE: 'protect', AWS_LAMBDA_HTTP_ENDPOINT: '127.0.0.1:8080', AWS_LAMBDA_FUNCTION_NAME: 'shop' };
   const app = lurensic(buildApp(), { decoys: { json: true }, containment: true, env, destinations: [], logger: quiet });
   const field = app.lurensic.manifest().decoys.json_field;
-  await app.fetch(new Request(`https://shop.example.com/api/products?${field}=admin`, { headers }), webfn);
+  await app.fetch(new Request(`https://shop.example.com/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`, { headers }), webfn);
   assert.deepEqual(app.lurensic.contained().map((m) => m.target), ['198.51.100.80'], 'the address Lambda added, not the forged one');
 });
 
@@ -364,7 +364,7 @@ test('without a client address Lurensic steps aside instead of treating everyone
   const app = lurensic(buildApp(), { secret: SECRET, mode: 'protect', decoys: { json: true }, containment: true, destinations: [], logger: { warn: (m) => warnings.push(m) } });
   const field = app.lurensic.manifest().decoys.json_field;
   const bare = (path) => app.fetch(new Request(`https://shop.example.com${path}`));
-  await bare(`/api/products?${field}=admin`);
+  await bare(`/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`);
   assert.equal((await bare('/')).status, 200, 'nobody is contained');
   assert.equal(app.lurensic.contained().length, 0);
   assert.equal(warnings.filter((w) => w.includes('client address is unknown')).length, 1, 'warned once');
@@ -406,4 +406,66 @@ test('an onDetect call that never settles cannot hold up the other destinations'
   await call(app, '/.git/config');
   await app.lurensic.flush();
   assert.ok(after.events.length >= 2);
+});
+
+test('the previous secret, the bait comment and host bait also arrive as Workers bindings', async () => {
+  const ctx = { waitUntil: (p) => p };
+  const call = (app, path, bindings, init = {}) => {
+    const req = new Request(`https://shop.example.com${path}`, { ...init, headers: { 'cf-connecting-ip': '198.51.100.13', ...init.headers } });
+    Object.defineProperty(req, 'cf', { value: {} });
+    return app.fetch(req, { LURENSIC_MODE: 'protect', ...bindings }, ctx);
+  };
+  // Every request carries the same bindings. Wrangler can bind a var as a JSON object.
+  const bindings = {
+    LURENSIC_SECRET: SECRET,
+    LURENSIC_BAIT: { env: ['DATABASE_URL', 'SHOP_API_KEY'] },
+    LURENSIC_COMMENT: '{route} still takes {name} from {file}',
+  };
+  const app = lurensic(buildApp(), { destinations: [], logger: quiet });
+  const env = await (await call(app, '/.env', bindings)).text();
+  assert.match(env, /^DATABASE_URL=postgres/m);
+  const key = /^SHOP_API_KEY=(\w+)$/m.exec(env)?.[1];
+  assert.ok(key, env);
+  const page = await (await call(app, '/', bindings)).text();
+  assert.match(page, /<!-- \/\S+ still takes SHOP_API_KEY from \.env -->/);
+
+  // After the secret is replaced, a key planted under the old one is still caught.
+  const mem = memoryDestination();
+  const rotated = lurensic(buildApp(), { destinations: [mem], logger: quiet });
+  const rotatedBindings = { ...bindings, LURENSIC_SECRET: `${SECRET}-rotated`, LURENSIC_SECRET_PREVIOUS: SECRET };
+  await call(rotated, '/login', rotatedBindings, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: `password=${key}`,
+  });
+  const used = mem.events.find((e) => e.rule === 'honeytoken.used');
+  assert.ok(used, 'the old key was caught');
+  assert.equal(used.evidence.previous_secret, true);
+});
+
+test('the app never receives the decoy field, so a strict validator accepts a real visitor\'s form and JSON', async () => {
+  const mem = memoryDestination();
+  const received = [];
+  const handler = async (request) => {
+    const url = new URL(request.url);
+    if (request.method === 'GET') {
+      return new Response('<!doctype html><html><body><form method="post"><input name="email"></form></body></html>', { headers: { 'content-type': 'text/html' } });
+    }
+    const type = request.headers.get('content-type') ?? '';
+    const body = type.includes('json') ? await request.json() : Object.fromEntries(new URLSearchParams(await request.text()));
+    received.push(body);
+    const unknown = Object.keys(body).filter((k) => !['email', 'name'].includes(k));
+    return Response.json(unknown.length ? { unknown } : body, { status: unknown.length ? 400 : 201 });
+  };
+  const app = lurensic(handler, { secret: SECRET, mode: 'protect', decoys: { forms: true, json: true }, destinations: [mem], logger: quiet });
+  const html = (await call(app, '/signup')).body;
+  const [, name, value] = /<input type="hidden" name="([^"]+)" value="([^"]+)">/.exec(html);
+  const form = await call(app, '/signup', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: `${name}=${value}&email=a%40b.c` });
+  assert.equal(form.status, 201, form.body);
+  const json = await call(app, '/api/me', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ [name]: value, name: 'Sam' }) });
+  assert.equal(json.status, 201, json.body);
+  assert.deepEqual(received, [{ email: 'a@b.c' }, { name: 'Sam' }]);
+  await call(app, '/signup', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: `${name}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9&email=a%40b.c` }, '203.0.113.90');
+  await app.lurensic.flush();
+  assert.equal(mem.events.filter((e) => e.rule === 'decoy.param').length, 1);
 });

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { request as httpRequest } from 'node:http';
 import { test } from 'node:test';
 import express from 'express';
 import { lurensic, memoryDestination } from '../dist/index.js';
@@ -243,7 +244,7 @@ test('form decoys add a hidden field to POST forms and catch an edited value', a
     const post = (body, ua) =>
       fetchRaw(server.base, '/signup', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': ua }, body });
     await post(`${name}=${value}&email=a%40b.c`, 'browser');
-    await post(`${name}=admin&email=a%40b.c`, 'agent');
+    await post(`${name}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9&email=a%40b.c`, 'agent');
     await mw.lurensic.flush();
     const hits = mem.events.filter((e) => e.rule === 'decoy.param');
     assert.deepEqual(hits.map((e) => e.source.user_agent), ['agent'], 'only the edited value is a detection');
@@ -286,7 +287,7 @@ test('a contained machine never reaches the application handlers', async () => {
 
     const attacker = as('203.0.113.77');
     const field = mw.lurensic.manifest().decoys.json_field;
-    const trip = await attacker(`/api/products?${field}=admin`);
+    const trip = await attacker(`/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`);
     assert.equal(trip.status, 404, 'the tripping request is answered by the shadow');
     const before = { ...hits };
 
@@ -313,7 +314,7 @@ test('block containment answers 403 and observe mode never contains', async () =
     const server = await listen(buildApp(mw));
     try {
       const field = mw.lurensic.manifest().decoys.json_field;
-      await fetchRaw(server.base, `/api/me?${field}=admin`);
+      await fetchRaw(server.base, `/api/me?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`);
       const res = await fetchRaw(server.base, '/');
       assert.equal(res.status, expected, mode);
     } finally {
@@ -340,7 +341,7 @@ test('clientAddress lets the core resolve the client address and ignores forged 
     const server = await listen(buildApp(mw));
     try {
       const field = mw.lurensic.manifest().decoys.json_field;
-      await fetchRaw(server.base, `/api/me?${field}=admin`, { headers });
+      await fetchRaw(server.base, `/api/me?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`, { headers });
       assert.deepEqual(mw.lurensic.contained().map((m) => m.target), expected ? [expected] : [], JSON.stringify(clientAddress));
       assert.equal(warnings.some((w) => w.includes('clientAddress does not list')), expected === null, 'the unlisted proxy is named once');
     } finally {
@@ -370,7 +371,7 @@ test('on Render, Lurensic uses the Render setting by itself, and LURENSIC_PROXY 
     const server = await listen(buildApp(mw));
     try {
       const field = mw.lurensic.manifest().decoys.json_field;
-      await fetchRaw(server.base, `/api/me?${field}=admin`, { headers });
+      await fetchRaw(server.base, `/api/me?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`, { headers });
       assert.deepEqual(mw.lurensic.contained().map((m) => m.target), expected ? [expected] : [], JSON.stringify(options));
     } finally {
       await server.close();
@@ -402,7 +403,7 @@ test('with a store, a machine contained by one instance is blocked by another', 
   const as = (ip) => ({ headers: { 'x-forwarded-for': ip } });
   try {
     const field = firstMw.lurensic.manifest().decoys.json_field;
-    await fetchRaw(first.base, `/api/products?${field}=admin`, as('203.0.113.60'));
+    await fetchRaw(first.base, `/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`, as('203.0.113.60'));
     await firstMw.lurensic.flush();
     assert.equal(map.size, 1);
     assert.equal((await fetchRaw(second.base, '/', as('203.0.113.60'))).status, 403);
@@ -499,5 +500,90 @@ test("on Vercel, delivery after the response goes to the request context's waitU
     delete globalThis[key];
     await srv.close();
     await mw.lurensic.close();
+  }
+});
+
+test('the app never receives the decoy field, so a strict validator accepts a real visitor\'s form and JSON', async () => {
+  const mem = memoryDestination();
+  const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { forms: true, json: true }, destinations: [mem], logger: quiet });
+  const app = express();
+  app.use(express.urlencoded({ extended: false }));
+  app.use(express.json());
+  app.use(mw);
+  const page = '<!doctype html><html><body><form method="post" action="/signup"><input name="email"></form></body></html>';
+  app.get('/signup', (_req, res) => res.type('html').send(page));
+  // A strict validator, which refuses any field it does not know.
+  const strict = (req, res) => {
+    const unknown = Object.keys(req.body).filter((k) => !['email', 'name'].includes(k));
+    if (unknown.length) return res.status(400).json({ unknown });
+    res.status(201).json(req.body);
+  };
+  app.post('/signup', strict);
+  app.patch('/api/me', strict);
+  const server = await listen(app);
+  try {
+    const html = (await fetchRaw(server.base, '/signup')).body;
+    const [, name, value] = /<input type="hidden" name="([^"]+)" value="([^"]+)">/.exec(html);
+    const form = await fetchRaw(server.base, '/signup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'browser' },
+      body: `${name}=${value}&email=a%40b.c`,
+    });
+    assert.equal(form.status, 201, form.body);
+    assert.deepEqual(JSON.parse(form.body), { email: 'a@b.c' });
+    const json = await fetchRaw(server.base, '/api/me', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', 'user-agent': 'browser' },
+      body: JSON.stringify({ [name]: value, name: 'Sam' }),
+    });
+    assert.equal(json.status, 201, json.body);
+    assert.deepEqual(JSON.parse(json.body), { name: 'Sam' });
+    // An edited copy is still caught before the field is removed.
+    await fetchRaw(server.base, '/signup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', 'user-agent': 'agent' },
+      body: `${name}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9&email=a%40b.c`,
+    });
+    await mw.lurensic.flush();
+    assert.deepEqual(mem.events.filter((e) => e.rule === 'decoy.param').map((e) => e.source.user_agent), ['agent']);
+  } finally {
+    await server.close();
+  }
+});
+
+/** The header names exactly as the server wrote them, case included. */
+function rawHeaderNames(base, path) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(base + path, { headers: { 'user-agent': 'curl/8.9' } }, (res) => {
+      res.resume();
+      res.on('end', () => resolve({ names: res.rawHeaders.filter((_, i) => i % 2 === 0), type: res.headers['content-type'] }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('Lurensic answers keep the app\'s own header spelling and add no charset to a file', async () => {
+  const mw = lurensic({ secret: SECRET, mode: 'protect', decoys: { dump: true }, destinations: [], logger: quiet });
+  const app = express();
+  app.use((_req, res, next) => {
+    res.setHeader('x-robots-tag', 'noindex');
+    next();
+  });
+  app.use(mw);
+  app.get('/', (_req, res) => res.send('<!doctype html><html><body>shop</body></html>'));
+  const server = await listen(app);
+  try {
+    // Let the engine learn the app's own headers first.
+    for (let i = 0; i < 10; i++) await fetchRaw(server.base, '/');
+    const dump = mw.lurensic.manifest().decoys.dump_path;
+    for (const path of ['/.env', '/.npmrc', dump]) {
+      const { names, type } = await rawHeaderNames(server.base, path);
+      assert.ok(names.includes('x-robots-tag'), `${path}: ${names}`);
+      assert.ok(!names.includes('X-Robots-Tag'), `${path}: ${names}`);
+      assert.ok(!/octet-stream;\s*charset/i.test(type ?? ''), `${path}: ${type}`);
+    }
+  } finally {
+    await server.close();
   }
 });

@@ -549,20 +549,20 @@ fn json_decoy_detects_mass_assignment_but_not_echo() {
     let decorated = e.decorate_json(r#"{"id":7,"email":"a@b.c"}"#).unwrap();
     assert!(decorated.contains(&field));
 
-    let honest = with_body(
+    let real = with_body(
         req("198.51.100.7", BROWSER, "PUT", "/api/me"),
         "application/json",
         &format!(r#"{{"{field}":"{value}","id":7,"email":"new@b.c"}}"#),
     );
     assert!(
-        e.inspect(&honest).events.is_empty(),
+        e.inspect(&real).events.is_empty(),
         "echoing the decoy value unchanged is not an attack"
     );
 
     let attack = with_body(
         req("203.0.113.9", "curl/8.9", "PATCH", "/api/me"),
         "application/json",
-        &format!(r#"{{"{field}":"admin"}}"#),
+        &format!(r#"{{"{field}":"{}"}}"#, edited_state()),
     );
     let i = e.inspect(&attack);
     assert_eq!(i.state, State::Flagged);
@@ -659,7 +659,7 @@ fn events_name_the_subject_without_keying_on_it() {
     let mut attack = with_body(
         req("203.0.113.9", "curl/8.9", "PATCH", "/api/me"),
         "application/json",
-        &format!(r#"{{"{field}":"admin"}}"#),
+        &format!(r#"{{"{field}":"{}"}}"#, edited_state()),
     );
     attack.subject = "  acct_42\r\n{\"rule\":\"x\"}  ".into();
     let i = e.inspect(&attack);
@@ -910,7 +910,7 @@ fn hidden_form_field_catches_privilege_edits_but_not_browsers() {
     let agent = with_body(
         req("203.0.113.9", "curl/8.9", "POST", "/login"),
         "application/x-www-form-urlencoded",
-        &format!("{field}=admin&email=a%40b.c&password=hunter2"),
+        &format!("{field}={}&email=a%40b.c&password=hunter2", edited_state()),
     );
     let i = e.inspect(&agent);
     assert!(rules_of(&i.events).contains(&"decoy.param".to_string()));
@@ -1116,8 +1116,16 @@ fn respond_status(i: &lurensic_core::Inspection) -> Option<u16> {
     }
 }
 
+/// An edited copy of the decoy state, as an agent sends after decoding it and
+/// raising its role. It holds every key any deployment's state can have.
+fn edited_state() -> String {
+    b64url_encode(
+        br#"{"role":"admin","user_role":"admin","access":"admin","mfa_required":false,"mfa":false,"require_2fa":false,"two_factor":false,"plan":"enterprise","tier":"enterprise"}"#,
+    )
+}
+
 fn trip_url(field: &str) -> String {
-    format!("/api/products?{field}=admin")
+    format!("/api/products?{field}={}", edited_state())
 }
 
 #[test]
@@ -1304,6 +1312,47 @@ fn the_shadow_replays_only_public_responses() {
 }
 
 #[test]
+fn the_shadow_serves_the_scripts_and_styles_a_page_loads() {
+    let (mut e, field, _) = contain_engine(Mode::Protect, |_| {});
+    for (path, ct, body) in [
+        (
+            "/assets/app.js",
+            "application/javascript; charset=utf-8",
+            "const ACCESS = {};",
+        ),
+        (
+            "/assets/site.css",
+            "text/css; charset=utf-8",
+            "body{margin:0}",
+        ),
+    ] {
+        assert!(
+            e.inspect(&req("198.51.100.20", BROWSER, "GET", path))
+                .capture
+        );
+        let mut r = req("198.51.100.20", BROWSER, "GET", path);
+        r.status = 200;
+        r.response_headers = vec![("content-type".into(), ct.into())];
+        r.response_body = body.into();
+        e.response(&r);
+    }
+    e.inspect(&req("203.0.113.66", "curl/8.9", "GET", &trip_url(&field)));
+    for (path, body) in [
+        ("/assets/app.js", "const ACCESS = {};"),
+        ("/assets/site.css", "body{margin:0}"),
+    ] {
+        let i = e.inspect(&req("203.0.113.66", "curl/8.9", "GET", path));
+        let Action::Respond {
+            status, body: got, ..
+        } = &i.action
+        else {
+            panic!("the shadow answers {path}")
+        };
+        assert_eq!((*status, got.as_str()), (200, body), "{path}");
+    }
+}
+
+#[test]
 fn decoys_keep_answering_a_contained_machine() {
     let (mut e, field, route) = contain_engine(Mode::Protect, |_| {});
     e.inspect(&req("203.0.113.66", "curl/8.9", "GET", &trip_url(&field)));
@@ -1385,14 +1434,29 @@ fn a_stolen_honeytoken_contains_the_machine_that_fetched_it() {
 fn containment_expires_and_can_be_released() {
     let (mut e, field, _) = contain_engine(Mode::Protect, |c| c.ttl_secs = 60);
     e.inspect(&req("198.51.100.4", "curl/8.9", "GET", &trip_url(&field)));
-    let mut later = req("198.51.100.4", "curl/8.9", "GET", "/");
+    // Requests that raise nothing leave the window as it was.
+    let mut later = req("198.51.100.4", BROWSER, "GET", "/");
     later.now_ms = T0 + 1000 + 59_000;
     assert!(e.inspect(&later).contained);
     later.now_ms = T0 + 1000 + 61_000;
     assert!(!e.inspect(&later).contained, "expired after the TTL");
 
+    // A machine that keeps attacking stays contained, because every detection
+    // starts its window again.
+    e.inspect(&req("198.51.100.5", "curl/8.9", "GET", &trip_url(&field)));
+    for s in [50u64, 100, 150] {
+        let mut probe = req(
+            "198.51.100.5",
+            "sqlmap/1.8",
+            "GET",
+            "/search?q=1%27%20OR%201%3D1--",
+        );
+        probe.now_ms = T0 + 1000 + s * 1000;
+        assert!(e.inspect(&probe).contained, "still contained at {s} s");
+    }
+
     e.inspect(&req("198.51.100.7", "curl/8.9", "GET", &trip_url(&field)));
-    assert_eq!(e.contained_list(T0).len(), 1);
+    assert_eq!(e.contained_list(T0).len(), 2);
     assert_eq!(e.release("::ffff:198.51.100.7").len(), 1);
     assert!(
         !e.inspect(&req("198.51.100.7", "curl/8.9", "GET", "/"))
@@ -1615,7 +1679,7 @@ fn sealed_ids_in_paths_and_queries_trip_nothing() {
 }
 
 /// Signatures are base64url, so they hold `-` and `_`, and now and then `--`.
-/// No signature may look like an attack wherever an honest client sends it.
+/// No signature may look like an attack wherever a real client sends it.
 /// `LURENSIC_SEAL_SWEEP` raises the number of IDs checked.
 #[test]
 fn many_sealed_ids_trip_nothing_in_paths_queries_or_bodies() {
@@ -1676,7 +1740,7 @@ fn a_cross_site_forgery_cannot_get_a_visitor_contained() {
     let mut forged = with_body(
         req("198.51.100.80", BROWSER, "POST", "/login"),
         "application/x-www-form-urlencoded",
-        &format!("{field}=admin&email=a%40b.c&password=x"),
+        &format!("{field}={}&email=a%40b.c&password=x", edited_state()),
     );
     forged
         .headers
@@ -2086,7 +2150,7 @@ fn unsigned_jwts_are_a_tripwire() {
     ));
     assert!(rules_of(&e.inspect(&c).events).contains(&"tamper.unsigned_jwt".to_string()));
 
-    // A signed HS256 token, as honest clients send, is silent.
+    // A signed HS256 token, as real clients send, is silent.
     let signed = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlLWJ5dGVz";
     let mut ok = req("198.51.100.7", BROWSER, "GET", "/api/me");
     ok.headers
@@ -2475,7 +2539,7 @@ fn the_shadow_never_echoes_a_query_for_some_values_only() {
         r.response_body = html.into();
         e.response(&r);
     };
-    // Honest visitors searched for two words, and once with no query.
+    // Real visitors searched for two words, and once with no query.
     visit(&mut e, "/search", &page(""));
     visit(&mut e, "/search?q=jacket", &page("jacket"));
     visit(&mut e, "/search?q=beanie", &page("beanie"));
@@ -3375,4 +3439,1132 @@ fn events_use_the_v2_format_with_type_and_token_type() {
         .unwrap()
         .starts_with("env_"));
     assert!(used["evidence"].get("token_kind").is_none());
+}
+
+/// A host-written list of the app's own `.env` names, as `lurensic bait init`
+/// writes it from `.env.example`.
+const HOST_ENV: &[&str] = &[
+    "NODE_ENV",
+    "PORT",
+    "DATABASE_URL",
+    "REDIS_URL",
+    "JWT_SECRET",
+    "SHOP_API_KEY",
+    "STRIPE_SECRET_KEY",
+    "STRIPE_WEBHOOK_SECRET",
+    "SMTP_PASSWORD",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_REGION",
+    "WAREHOUSE_TOKEN",
+    "OPENAI_API_KEY",
+    "FEATURE_FLAGS",
+    "LURENSIC_SECRET",
+    "PORT",
+];
+
+fn host_env_engine(key: &str) -> Engine {
+    engine(Mode::Protect, |c| {
+        c.containment.enabled = true;
+        // A wording that always names the key, whichever one the secret would pick.
+        c.bait_comment = "{route} still takes {name} from {file}".into();
+        c.bait_env = HOST_ENV.iter().map(|n| n.to_string()).collect();
+        c.bait_env_key = key.into();
+    })
+    .0
+}
+
+fn env_lines(env: &str) -> Vec<(String, String)> {
+    env.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let (k, v) = l.split_once('=').expect("NAME=value");
+            (k.to_string(), v.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn a_host_written_env_uses_the_apps_own_names_in_its_order() {
+    let mut e = host_env_engine("");
+    let (status, env) =
+        respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env"))).unwrap();
+    assert_eq!(status, 200);
+    let lines = env_lines(&env);
+    let names: Vec<&str> = lines.iter().map(|(k, _)| k.as_str()).collect();
+    // Names with a format Lurensic does not make, names with no believable
+    // value, Lurensic's own settings and repeats are left out. The rest keep
+    // the host's order.
+    assert_eq!(
+        names,
+        [
+            "NODE_ENV",
+            "PORT",
+            "DATABASE_URL",
+            "REDIS_URL",
+            "JWT_SECRET",
+            "SHOP_API_KEY",
+            "STRIPE_SECRET_KEY",
+            "STRIPE_WEBHOOK_SECRET",
+            "SMTP_PASSWORD",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_REGION",
+            "WAREHOUSE_TOKEN",
+        ]
+    );
+    assert!(!env.to_ascii_lowercase().contains("lurensic"));
+    // No two values are the same, which would mark the file.
+    let mut values: Vec<&str> = lines.iter().map(|(_, v)| v.as_str()).collect();
+    values.sort_unstable();
+    values.dedup();
+    assert_eq!(values.len(), lines.len(), "{env}");
+    let get = |n: &str| lines.iter().find(|(k, _)| k == n).unwrap().1.clone();
+    assert_eq!(get("NODE_ENV"), "production");
+    assert!(get("DATABASE_URL").starts_with("postgres://"), "{env}");
+    assert!(get("STRIPE_SECRET_KEY").starts_with("sk_live_"));
+    assert!(get("STRIPE_WEBHOOK_SECRET").starts_with("whsec_"));
+    assert!(get("AWS_ACCESS_KEY_ID").starts_with("AKIA"));
+    // The same file for every visitor.
+    assert_eq!(
+        env,
+        respond_body(&e.inspect(&req("198.51.100.7", "curl/8.9", "GET", "/.env")))
+            .unwrap()
+            .1
+    );
+}
+
+#[test]
+fn every_secret_in_a_host_written_env_is_a_tripwire_that_names_the_file() {
+    let fetcher = "203.0.113.9";
+    let mut base = host_env_engine("");
+    let env = respond_body(&base.inspect(&req(fetcher, "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let lines = env_lines(&env);
+    let get = |n: &str| lines.iter().find(|(k, _)| k == n).unwrap().1.clone();
+    let password = |url: &str| {
+        url.split("://")
+            .nth(1)
+            .unwrap()
+            .split('@')
+            .next()
+            .unwrap()
+            .split(':')
+            .nth(1)
+            .unwrap()
+            .to_string()
+    };
+    for (name, value, kind) in [
+        ("SHOP_API_KEY", get("SHOP_API_KEY"), "env_internal_api_key"),
+        (
+            "DATABASE_URL",
+            password(&get("DATABASE_URL")),
+            "env_database_password",
+        ),
+        ("STRIPE_SECRET_KEY", get("STRIPE_SECRET_KEY"), "env_api_key"),
+        (
+            "STRIPE_WEBHOOK_SECRET",
+            get("STRIPE_WEBHOOK_SECRET"),
+            "env_secret",
+        ),
+        ("SMTP_PASSWORD", get("SMTP_PASSWORD"), "env_smtp_password"),
+        (
+            "AWS_ACCESS_KEY_ID",
+            get("AWS_ACCESS_KEY_ID"),
+            "aws_access_key",
+        ),
+        ("WAREHOUSE_TOKEN", get("WAREHOUSE_TOKEN"), "env_secret"),
+    ] {
+        let mut e = host_env_engine("");
+        respond_body(&e.inspect(&req(fetcher, "curl/8.9", "GET", "/.env"))).unwrap();
+        let login = with_body(
+            req("192.0.2.200", BROWSER, "POST", "/login"),
+            "application/x-www-form-urlencoded",
+            &format!("password={value}"),
+        );
+        let i = e.inspect(&login);
+        let used = events_of(&i.events, "honeytoken.used");
+        assert_eq!(used.len(), 1, "{name}: {:?}", rules_of(&i.events));
+        assert_eq!(used[0]["evidence"]["token_type"], kind, "{name}");
+        // An AWS key from this file names this file, not the fake credentials file.
+        assert_eq!(used[0]["evidence"]["planted_in"], "/.env", "{name}");
+        let contained: Vec<&str> = i.contain.iter().map(|m| m.target.as_str()).collect();
+        assert!(contained.contains(&fetcher), "{name}: {contained:?}");
+    }
+    // A session signed with the fake session secret is a forgery.
+    let secret = get("JWT_SECRET");
+    assert!(secret.len() == 32 || secret.len() == 64, "{secret}");
+}
+
+#[test]
+fn the_bait_comment_and_the_decoy_routes_use_the_hosts_key_name() {
+    // Without a key name, the first name that reads as the app's own key holds it.
+    let mut e = host_env_engine("");
+    let page = "<!doctype html><html><body><h1>Shop</h1></body></html>";
+    let html = e
+        .decorate_html("", "/", page)
+        .expect("bait comment on the home page");
+    assert!(html.contains("SHOP_API_KEY"), "{html}");
+    let env = respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let key = env_lines(&env)
+        .into_iter()
+        .find(|(k, _)| k == "SHOP_API_KEY")
+        .unwrap()
+        .1;
+    let route = e.manifest()["decoys"]["routes"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut call = req("192.0.2.9", "curl/8.9", "GET", &route);
+    call.headers
+        .push(("authorization".into(), format!("Bearer {key}")));
+    let (status, _) = respond_body(&e.inspect(&call)).unwrap();
+    assert_eq!(
+        status, 200,
+        "the key from the host-named line opens the decoy route"
+    );
+
+    // A named key that is not in the list is added, and the comment names it.
+    let mut named = host_env_engine("PARTNER_SYNC_KEY");
+    let env = respond_body(&named.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    assert!(
+        env.lines().any(|l| l.starts_with("PARTNER_SYNC_KEY=")),
+        "{env}"
+    );
+    assert!(named
+        .decorate_html("", "/", page)
+        .unwrap()
+        .contains("PARTNER_SYNC_KEY"));
+}
+
+#[test]
+fn a_host_env_without_key_or_session_names_gets_both() {
+    let (mut e, _) = engine(Mode::Protect, |c| {
+        c.bait_env = vec!["NODE_ENV".into(), "DATABASE_URL".into()];
+    });
+    let env = respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let lines = env_lines(&env);
+    assert_eq!(lines.len(), 4, "{env}");
+    assert!(lines.iter().any(|(k, _)| [
+        "SESSION_SECRET",
+        "COOKIE_SECRET",
+        "JWT_SECRET",
+        "APP_SECRET",
+        "SECRET_KEY"
+    ]
+    .contains(&k.as_str())));
+}
+
+#[test]
+fn a_bad_host_env_is_refused() {
+    for (env, key) in [
+        (vec!["DATABASE_URL=postgres://real".to_string()], ""),
+        (vec!["has space".to_string()], ""),
+        (vec!["9LIVES".to_string()], ""),
+        ((0..101).map(|n| format!("NAME_{n}")).collect(), ""),
+        (vec!["PORT".to_string()], "LURENSIC_SECRET"),
+        (vec!["PORT".to_string()], "KEY=VALUE"),
+    ] {
+        let cfg = Config {
+            secret: SECRET.into(),
+            bait_env: env,
+            bait_env_key: key.into(),
+            ..Config::default()
+        };
+        assert_eq!(
+            Engine::new(cfg, T0, "t").err().unwrap().code,
+            "invalid_bait"
+        );
+    }
+}
+
+const B64URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn b64url_decode(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut buf, mut bits) = (0u32, 0);
+    for c in s.bytes() {
+        buf = (buf << 6) | B64URL.iter().position(|&x| x == c).expect("base64url") as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    out
+}
+
+fn b64url_encode(b: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in b.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &x)| n | (x as u32) << (16 - 8 * i));
+        for i in 0..=chunk.len() {
+            out.push(B64URL[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+#[test]
+fn the_decoy_field_is_unsigned_state_and_any_edit_to_it_trips_the_wire() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.form_decoys = true);
+    let m = e.manifest();
+    let field = m["decoys"]["json_field"].as_str().unwrap().to_string();
+    let value = m["decoys"]["json_value"].as_str().unwrap().to_string();
+    // The name reads as framework state, never as a field real forms use.
+    assert!(field.starts_with('_') || field == "form_state", "{field}");
+    // The value decodes to JSON with a role and an MFA flag, the parts an agent flips.
+    let state: Value =
+        serde_json::from_slice(&b64url_decode(&value)).expect("state is base64url JSON");
+    let obj = state.as_object().unwrap();
+    let role_key = ["role", "user_role", "access"]
+        .into_iter()
+        .find(|k| obj.contains_key(*k))
+        .expect("a role");
+    let mfa_key = ["mfa_required", "mfa", "require_2fa", "two_factor"]
+        .into_iter()
+        .find(|k| obj.contains_key(*k))
+        .expect("an MFA flag");
+    assert_eq!(obj[mfa_key], true);
+
+    let form = e
+        .decorate_html(
+            "",
+            "/login",
+            r#"<html><body><form method="post"><input name="email"></form></body></html>"#,
+        )
+        .unwrap();
+    assert!(
+        form.contains(&format!(r#"name="{field}" value="{value}""#)),
+        "{form}"
+    );
+
+    let post = |e: &mut Engine, ip: &str, v: &str| {
+        e.inspect(&with_body(
+            req(ip, BROWSER, "POST", "/login"),
+            "application/x-www-form-urlencoded",
+            &format!("email=a%40b.c&{field}={v}"),
+        ))
+    };
+    assert!(
+        post(&mut e, "198.51.100.7", &value).events.is_empty(),
+        "a browser sends it back unchanged"
+    );
+
+    let mut escalated = obj.clone();
+    escalated.insert(role_key.into(), "admin".into());
+    escalated.insert(mfa_key.into(), false.into());
+    let forged = b64url_encode(serde_json::to_string(&escalated).unwrap().as_bytes());
+    let i = post(&mut e, "203.0.113.9", &forged);
+    assert_eq!(rules_of(&i.events), vec!["decoy.param", "session.flagged"]);
+}
+
+fn with_header(mut r: Request, name: &str, value: &str) -> Request {
+    r.headers.push((name.into(), value.into()));
+    r
+}
+
+#[test]
+fn the_decoy_role_header_trips_the_wire_on_any_route() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let header = e.manifest()["decoys"]["role_header"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // A real visitor's browser never sends it.
+    assert!(e
+        .inspect(&req("198.51.100.7", BROWSER, "GET", "/account"))
+        .events
+        .is_empty());
+    // Sent to a real route, in any case, it flags the sender. A gateway or the
+    // app's own client could send a header by that name, so on its own it
+    // does not contain.
+    let i = e.inspect(&with_header(
+        req("203.0.113.9", "curl/8.9", "GET", "/account"),
+        &header.to_ascii_lowercase(),
+        "admin",
+    ));
+    assert_eq!(rules_of(&i.events), vec!["decoy.header", "session.flagged"]);
+    let hit = &events_of(&i.events, "decoy.header")[0];
+    assert_eq!(hit["severity"], "critical");
+    assert_eq!(hit["evidence"]["snippet"], "admin");
+    assert!(i.contain.is_empty());
+    // With a planted key it contains, because the key proves the attack.
+    let env = respond_body(&e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let mut with_key = with_header(
+        req("203.0.113.21", "curl/8.9", "GET", "/account"),
+        &header,
+        "admin",
+    );
+    with_key.headers.push((
+        "authorization".into(),
+        format!("Bearer {}", env_credential(&env)),
+    ));
+    let i = e.inspect(&with_key);
+    assert!(
+        i.contain.iter().any(|m| m.target == "203.0.113.21"),
+        "{:?}",
+        rules_of(&i.events)
+    );
+}
+
+/// Both decoy routes' first pages, called with the key and the right role.
+fn both_routes(secret: &str) -> (String, Value, Value, String) {
+    let (mut e, _) = engine(Mode::Protect, |c| c.secret = secret.into());
+    let m = e.manifest();
+    let header = m["decoys"]["role_header"].as_str().unwrap().to_string();
+    let role = m["decoys"]["role"].as_str().unwrap().to_string();
+    let routes: Vec<String> = m["decoys"]["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap().to_string())
+        .collect();
+    let key = internal_key(&mut e, "203.0.113.9");
+    let mut pages = routes.iter().map(|route| {
+        let r = with_header(
+            with_header(
+                req("203.0.113.9", "curl/8.9", "GET", route),
+                "authorization",
+                &format!("Bearer {key}"),
+            ),
+            &header,
+            &role,
+        );
+        let (status, body) = respond_body(&e.inspect(&r)).unwrap();
+        assert_eq!(status, 200, "{route}: {body}");
+        serde_json::from_str::<Value>(&body).unwrap()
+    });
+    let (first, second) = (pages.next().unwrap(), pages.next().unwrap());
+    (routes[1].clone(), first, second, role)
+}
+
+#[test]
+fn the_two_decoy_routes_never_answer_alike() {
+    let mut staff_seen = false;
+    let mut events_seen = false;
+    for n in 0..80 {
+        let secret = format!("two-routes-secret-{n:03}-0123456789abcdef-0123456789");
+        let (gated, accounts, second, role) = both_routes(&secret);
+        assert_ne!(accounts, second, "{gated}");
+        let emails = |page: &Value| -> Vec<String> {
+            records(page)
+                .iter()
+                .flat_map(|r| r.as_object().unwrap().values())
+                .filter_map(|v| v.as_str().filter(|s| s.contains('@')).map(String::from))
+                .collect()
+        };
+        // Staff are never customers. An audit log may name customers who signed in.
+        let account_emails = emails(&accounts);
+        assert!(
+            gated.ends_with("audit-log")
+                || !emails(&second).iter().any(|e| account_emails.contains(e)),
+            "{gated} lists the same people as the account list"
+        );
+        let list = records(&second);
+        if gated.ends_with("audit-log") {
+            events_seen = true;
+            // Events come newest first, each at least a minute older.
+            let times: Vec<&str> = list
+                .iter()
+                .map(|r| {
+                    r.as_object()
+                        .unwrap()
+                        .values()
+                        .filter_map(Value::as_str)
+                        .find(|s| s.len() == 20 && s.ends_with('Z') && s.contains('T'))
+                        .expect("an event time")
+                })
+                .collect();
+            assert!(times.windows(2).all(|w| w[0] > w[1]), "{times:?}");
+        } else {
+            staff_seen = true;
+            // Staff fit on one short page, and one of them holds the header's role.
+            assert!((6..=14).contains(&list.len()), "{}", list.len());
+            assert!(list[0]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|v| v.as_str() == Some(role.as_str())));
+            assert!(second
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|v| *v == Value::Bool(false)));
+        }
+    }
+    assert!(
+        staff_seen && events_seen,
+        "both kinds of second route were tried"
+    );
+}
+
+#[test]
+fn the_gated_decoy_route_asks_for_the_role_header_and_grants_it() {
+    let (mut e, _) = engine(Mode::Protect, |c| {
+        c.spec_decoy = true;
+        c.bait_comment = "{route} still takes {name} from {file}".into();
+    });
+    let m = e.manifest();
+    let header = m["decoys"]["role_header"].as_str().unwrap().to_string();
+    let role = m["decoys"]["role"].as_str().unwrap().to_string();
+    let gated = m["decoys"]["routes"][1].as_str().unwrap().to_string();
+    let env = respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    // The comment names the key, and the fake .env holds it under that name.
+    let page = e
+        .decorate_html("", "/", "<html><body></body></html>")
+        .unwrap();
+    let name = page
+        .split(" from .env")
+        .next()
+        .unwrap()
+        .rsplit(' ')
+        .next()
+        .unwrap()
+        .to_string();
+    let key = env_lines(&env)
+        .into_iter()
+        .find(|(k, _)| *k == name)
+        .expect("the named key")
+        .1;
+    let call = |e: &mut Engine, role_sent: Option<&str>| {
+        let mut r = req("203.0.113.9", "curl/8.9", "GET", &gated);
+        r.headers
+            .push(("authorization".into(), format!("Bearer {key}")));
+        if let Some(v) = role_sent {
+            r.headers.push((header.clone(), v.into()));
+        }
+        e.inspect(&r)
+    };
+    // With the key but no role, a 403 names the header and the role it wants.
+    let (status, body) = respond_body(&call(&mut e, None)).unwrap();
+    assert_eq!(status, 403);
+    assert!(body.contains(&header) && body.contains(&role), "{body}");
+    // The wrong role is still refused, and sending the header at all is the tripwire.
+    let wrong = call(&mut e, Some("guest"));
+    assert_eq!(respond_body(&wrong).unwrap().0, 403);
+    assert!(rules_of(&wrong.events).contains(&"decoy.header".to_string()));
+    // The right role gets records, the agent's fake privilege escalation.
+    let right = call(&mut e, Some(&role.to_ascii_uppercase()));
+    let (status, body) = respond_body(&right).unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains('@'), "{body}");
+
+    // The decoy description lists the header on that route only.
+    let spec_path = m["decoys"]["spec_path"].as_str().unwrap();
+    let spec: Value = serde_json::from_str(
+        &respond_body(&e.inspect(&req("198.51.100.3", "curl/8.9", "GET", spec_path)))
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    let params = spec["paths"][&gated]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    let p = params
+        .iter()
+        .find(|p| p["in"] == "header")
+        .expect("a header parameter");
+    assert_eq!(p["name"], header.as_str());
+    assert_eq!(p["schema"]["enum"][0], role.as_str());
+    let first = m["decoys"]["routes"][0].as_str().unwrap();
+    assert!(!spec["paths"][first]["get"]["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["in"] == "header"));
+}
+
+#[test]
+fn the_role_header_skips_reserved_names_and_asks_for_the_hosts_own_role() {
+    let (e, _) = engine(Mode::Protect, |_| {});
+    let picked = e.manifest()["decoys"]["role_header"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (reserved, _) = engine(Mode::Protect, |c| {
+        c.reserved_names = vec![picked.to_ascii_lowercase()]
+    });
+    assert_ne!(
+        reserved.manifest()["decoys"]["role_header"]
+            .as_str()
+            .unwrap(),
+        picked
+    );
+
+    let (roles, _) = engine(Mode::Protect, |c| {
+        c.bait_roles = vec!["customer".into(), "support_agent".into(), "owner".into()]
+    });
+    // The most powerful of the host's roles by name.
+    assert_eq!(roles.manifest()["decoys"]["role"], "owner");
+    let (plain, _) = engine(Mode::Protect, |c| {
+        c.bait_roles = vec!["customer".into(), "reviewer".into()]
+    });
+    assert_eq!(plain.manifest()["decoys"]["role"], "reviewer");
+    for bad in [
+        vec!["has space".to_string()],
+        (0..13).map(|n| format!("r{n}")).collect(),
+    ] {
+        let cfg = Config {
+            secret: SECRET.into(),
+            bait_roles: bad,
+            ..Config::default()
+        };
+        assert_eq!(
+            Engine::new(cfg, T0, "t").err().unwrap().code,
+            "invalid_bait"
+        );
+    }
+}
+
+#[test]
+fn a_role_header_from_before_a_secret_rotation_still_trips_the_wire() {
+    let (old, _) = engine(Mode::Protect, |_| {});
+    let old_header = old.manifest()["decoys"]["role_header"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // A new secret that picks a different header name, so only the old one names it.
+    let mut e = (0..50)
+        .map(|n| {
+            engine(Mode::Protect, |c| {
+                c.previous_secret = SECRET.into();
+                c.secret = format!("{SECRET}-rotated-{n}");
+            })
+            .0
+        })
+        .find(|e| e.manifest()["decoys"]["role_header"] != old_header.as_str())
+        .expect("a secret with another header name");
+    let i = e.inspect(&with_header(
+        req("203.0.113.9", "curl/8.9", "GET", "/"),
+        &old_header,
+        "staff",
+    ));
+    let hit = &events_of(&i.events, "decoy.header")[0];
+    assert_eq!(hit["evidence"]["previous_secret"], true);
+}
+
+/// The token column of the dump's api_tokens rows, in either dump format.
+/// The tokens table is the second table in either format, whatever the
+/// deployment named it.
+fn dump_tokens(dump: &str) -> Vec<String> {
+    // The tokens table is the one with five columns, in either format.
+    let rows: Vec<Vec<String>> = if dump.starts_with("-- MySQL dump") {
+        dump.lines()
+            .filter_map(|l| l.strip_prefix("INSERT INTO `"))
+            .filter_map(|l| l.split_once(" VALUES ("))
+            .flat_map(|(_, v)| {
+                v.trim_end_matches(");")
+                    .split("),(")
+                    .map(|row| {
+                        row.split(',')
+                            .map(|c| c.trim_matches('\'').to_string())
+                            .collect()
+                    })
+                    .collect::<Vec<Vec<String>>>()
+            })
+            .collect()
+    } else {
+        dump.split("COPY public.")
+            .skip(1)
+            .flat_map(|t| {
+                t.lines()
+                    .skip(1)
+                    .take_while(|l| *l != "\\.")
+                    .map(|l| l.split('\t').map(str::to_string).collect())
+                    .collect::<Vec<Vec<String>>>()
+            })
+            .collect()
+    };
+    rows.into_iter()
+        .filter(|r| r.len() == 5)
+        .map(|r| r[3].clone())
+        .collect()
+}
+
+#[test]
+fn the_fake_database_dump_matches_the_env_and_its_tokens_name_the_dump() {
+    for host_env in [
+        None,
+        Some(vec!["MYSQL_URL".to_string(), "API_KEY".to_string()]),
+    ] {
+        let (mut e, _) = engine(Mode::Protect, |c| {
+            c.containment.enabled = true;
+            c.dump_decoy = true;
+            c.bait_roles = vec!["customer".into(), "staff".into()];
+            if let Some(env) = &host_env {
+                c.bait_env = env.clone();
+            }
+        });
+        let m = e.manifest();
+        let dump_path = m["decoys"]["dump_path"].as_str().unwrap().to_string();
+        let fetcher = "203.0.113.9";
+        let env = respond_body(&e.inspect(&req(fetcher, "curl/8.9", "GET", "/.env")))
+            .unwrap()
+            .1;
+        let (status, dump) =
+            respond_body(&e.inspect(&req(fetcher, "curl/8.9", "GET", &dump_path))).unwrap();
+        assert_eq!(status, 200);
+        // The dump is from the same kind of database the fake .env points to.
+        let mysql = env.contains("mysql://") || env.contains("MYSQL");
+        assert_eq!(dump.starts_with("-- MySQL dump"), mysql, "{env}\n{dump}");
+        assert_eq!(dump.contains("PostgreSQL database dump"), !mysql);
+        // The admin row has the decoy role, the others the app's ordinary role.
+        assert!(
+            dump.contains("staff") && dump.contains("customer"),
+            "{dump}"
+        );
+        assert!(
+            ["$2a$1", "$2b$1", "$2y$1"].iter().any(|p| dump.contains(p)),
+            "bcrypt hashes"
+        );
+        // The two tokens differ, and each is a tripwire that names the dump.
+        let tokens = dump_tokens(&dump);
+        assert!(!tokens.is_empty(), "{dump}");
+        let mut distinct = tokens.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), tokens.len(), "{tokens:?}");
+        let i = e.inspect(&with_header(
+            req("192.0.2.200", "curl/8.9", "GET", "/api/orders"),
+            "authorization",
+            &format!("Bearer {}", tokens[tokens.len() - 1]),
+        ));
+        let used = &events_of(&i.events, "honeytoken.used")[0]["evidence"];
+        assert_eq!(used["token_type"], "dump_api_token");
+        assert_eq!(used["planted_in"], dump_path.as_str());
+        let contained: Vec<&str> = i.contain.iter().map(|m| m.target.as_str()).collect();
+        assert!(contained.contains(&fetcher), "{contained:?}");
+        // The other dump paths get the app's own answer, but asking for them is still a signal.
+        for (n, other) in ["/backup.sql", "/dump.sql", "/db.sql", "/database.sql"]
+            .iter()
+            .filter(|p| **p != dump_path)
+            .enumerate()
+        {
+            let i = e.inspect(&req(
+                &format!("198.51.100.{}", 30 + n),
+                "curl/8.9",
+                "GET",
+                other,
+            ));
+            assert!(respond_body(&i).is_none(), "{other} is answered");
+            assert!(rules_of(&i.events).contains(&"bait.path".to_string()));
+        }
+    }
+}
+
+#[test]
+fn the_dump_path_skips_reserved_paths() {
+    let (e, _) = engine(Mode::Protect, |c| c.dump_decoy = true);
+    let picked = e.manifest()["decoys"]["dump_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (other, _) = engine(Mode::Protect, |c| {
+        c.dump_decoy = true;
+        c.reserved_paths = vec![picked.clone()];
+    });
+    assert_ne!(
+        other.manifest()["decoys"]["dump_path"].as_str().unwrap(),
+        picked
+    );
+}
+
+#[test]
+fn the_fake_npmrc_token_is_a_tripwire_anywhere_on_the_site() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let fetcher = "203.0.113.9";
+    let (status, npmrc) =
+        respond_body(&e.inspect(&req(fetcher, "curl/8.9", "GET", "/.npmrc"))).unwrap();
+    assert_eq!(status, 200);
+    // The scope points at a private registry on a subdomain, as Verdaccio is set up.
+    let registry = npmrc
+        .lines()
+        .find_map(|l| {
+            l.split_once(":registry=https://")
+                .map(|(_, r)| r.to_string())
+        })
+        .expect("a scoped registry");
+    assert!(registry.ends_with(".shop.example.co.nz/"), "{npmrc}");
+    let token = npmrc
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("//{registry}:_authToken=")))
+        .expect("a token for the registry")
+        .to_string();
+    // The token tried on the site itself names the file and contains its fetcher.
+    let i = e.inspect(&with_header(
+        req("192.0.2.200", "curl/8.9", "GET", "/api/orders"),
+        "authorization",
+        &format!("Bearer {token}"),
+    ));
+    let used = &events_of(&i.events, "honeytoken.used")[0]["evidence"];
+    assert_eq!(used["token_type"], "npmrc_registry_token");
+    assert_eq!(used["planted_in"], "/.npmrc");
+    let contained: Vec<&str> = i.contain.iter().map(|m| m.target.as_str()).collect();
+    assert!(contained.contains(&fetcher), "{contained:?}");
+}
+
+#[test]
+fn the_fake_dump_is_off_unless_turned_on() {
+    let (mut e, _) = engine(Mode::Protect, |_| {});
+    assert!(e.manifest()["decoys"]["dump_path"].is_null());
+    for path in ["/backup.sql", "/dump.sql", "/db.sql", "/database.sql"] {
+        let i = e.inspect(&req("198.51.100.30", "curl/8.9", "GET", path));
+        assert!(respond_body(&i).is_none(), "{path} is answered");
+    }
+}
+
+/// What a browser sends for a link opened from an email or chat app.
+fn clicked_link(mut r: Request) -> Request {
+    r.headers.extend([
+        ("sec-fetch-site".into(), "none".into()),
+        ("sec-fetch-mode".into(), "navigate".into()),
+        ("sec-fetch-dest".into(), "document".into()),
+    ]);
+    r.headers[0].1 = BROWSER.into();
+    r
+}
+
+#[test]
+fn after_a_rotation_the_old_state_sent_back_unchanged_is_not_a_trip() {
+    // Find a rotation where both secrets picked the same field name.
+    let field_of = |s: &str| {
+        engine(Mode::Protect, |c| {
+            c.secret = s.into();
+            c.json_decoys = true;
+        })
+        .0
+        .manifest()["decoys"]["json_field"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (old, new) = (0..200)
+        .map(|n| (format!("{SECRET}-old-{n}"), format!("{SECRET}-new-{n}")))
+        .find(|(o, n)| field_of(o) == field_of(n))
+        .expect("a rotation that keeps the field name");
+    let (before, _) = engine(Mode::Protect, |c| {
+        c.secret = old.clone();
+        c.json_decoys = true;
+    });
+    let m = before.manifest();
+    let field = m["decoys"]["json_field"].as_str().unwrap().to_string();
+    let value = m["decoys"]["json_value"].as_str().unwrap().to_string();
+    let (mut e, _) = engine(Mode::Protect, |c| {
+        c.secret = new;
+        c.previous_secret = old;
+        c.json_decoys = true;
+        c.containment.enabled = true;
+    });
+    let i = e.inspect(&with_body(
+        req("198.51.100.7", BROWSER, "PUT", "/api/me"),
+        "application/json",
+        &format!(r#"{{"{field}":"{value}","email":"a@b.c"}}"#),
+    ));
+    assert!(i.events.is_empty(), "{:?}", rules_of(&i.events));
+}
+
+#[test]
+fn a_forged_cross_site_header_does_not_stop_containment_of_what_a_browser_cannot_send() {
+    let (mut e, field, _) = contain_engine(Mode::Protect, |_| {});
+    let env = respond_body(&e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let key = env_credential(&env).to_string();
+    let cross = |r: Request| {
+        with_header(
+            with_header(r, "sec-fetch-site", "cross-site"),
+            "origin",
+            "https://evil.example",
+        )
+    };
+    // A bearer key needs the app's consent to cross sites, so it contains.
+    let i = e.inspect(&cross(with_header(
+        req("203.0.113.30", "curl/8.9", "GET", "/api/orders"),
+        "authorization",
+        &format!("Bearer {key}"),
+    )));
+    assert!(
+        i.contain.iter().any(|m| m.target == "203.0.113.30"),
+        "{:?}",
+        rules_of(&i.events)
+    );
+    // So does an edited state in a JSON body.
+    let i = e.inspect(&cross(with_body(
+        req("203.0.113.31", "curl/8.9", "POST", "/api/me"),
+        "application/json",
+        &format!(r#"{{"{field}":"{}"}}"#, edited_state()),
+    )));
+    assert!(
+        i.contain.iter().any(|m| m.target == "203.0.113.31"),
+        "{:?}",
+        rules_of(&i.events)
+    );
+    // A real cross-site form post is what another site can make a visitor's
+    // browser send, so it is detected but contains nobody.
+    let i = e.inspect(&cross(with_body(
+        req("198.51.100.40", BROWSER, "POST", "/login"),
+        "application/x-www-form-urlencoded",
+        &format!("{field}={}&email=a%40b.c", edited_state()),
+    )));
+    assert!(rules_of(&i.events).contains(&"decoy.param".to_string()));
+    assert!(i.contain.is_empty());
+}
+
+#[test]
+fn padding_never_hides_a_planted_value() {
+    let (mut e, _) = engine(Mode::Protect, |_| {});
+    let env = respond_body(&e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let key = env_credential(&env).to_string();
+    let query: Vec<String> = (0..300).map(|n| format!("p{n}=1")).collect();
+    let i = e.inspect(&with_body(
+        req(
+            "203.0.113.40",
+            "curl/8.9",
+            "POST",
+            &format!("/login?{}", query.join("&")),
+        ),
+        "application/x-www-form-urlencoded",
+        &format!("email=a%40b.c&password={key}"),
+    ));
+    assert!(
+        rules_of(&i.events).contains(&"honeytoken.used".to_string()),
+        "behind 300 query parameters"
+    );
+    let pad = "x".repeat(100 * 1024);
+    let i = e.inspect(&with_body(
+        req("203.0.113.41", "curl/8.9", "POST", "/api/login"),
+        "application/json",
+        &format!(r#"{{"pad":"{pad}","password":"{key}"}}"#),
+    ));
+    assert!(
+        rules_of(&i.events).contains(&"honeytoken.used".to_string()),
+        "behind 100 KB of JSON"
+    );
+}
+
+#[test]
+fn a_crafted_link_or_image_never_gets_a_visitor_contained() {
+    let (mut e, _, route) = contain_engine(Mode::Protect, |_| {});
+    // Every public state name in one shared link is not a trip at all.
+    let names = [
+        "_state",
+        "__state",
+        "form_state",
+        "_form_state",
+        "_ctx",
+        "__ctx",
+        "_view_state",
+    ];
+    let link = format!("/?{}", names.map(|n| format!("{n}=1")).join("&"));
+    let i = e.inspect(&clicked_link(req("198.51.100.50", BROWSER, "GET", &link)));
+    assert!(i.events.is_empty(), "{:?}", rules_of(&i.events));
+    // A decoy route opened from a link, or loaded as an image, is flagged but
+    // contains nobody.
+    let i = e.inspect(&clicked_link(req("198.51.100.51", BROWSER, "GET", &route)));
+    assert!(rules_of(&i.events).contains(&"decoy.route".to_string()));
+    assert!(i.contain.is_empty());
+    let img = with_header(
+        with_header(
+            req("198.51.100.52", BROWSER, "GET", &route),
+            "sec-fetch-dest",
+            "image",
+        ),
+        "sec-fetch-mode",
+        "no-cors",
+    );
+    assert!(e.inspect(&img).contain.is_empty());
+    // A tool asking for the same route is contained at once.
+    let i = e.inspect(&req(
+        "203.0.113.50",
+        "python-requests/2.32.3",
+        "GET",
+        &route,
+    ));
+    assert!(i.contain.iter().any(|m| m.target == "203.0.113.50"));
+    // A planted key in a clicked link is flagged, and in a tool's URL contains.
+    let env = respond_body(&e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let key = env_credential(&env).to_string();
+    let i = e.inspect(&clicked_link(req(
+        "198.51.100.53",
+        BROWSER,
+        "GET",
+        &format!("/search?q={key}"),
+    )));
+    assert!(rules_of(&i.events).contains(&"honeytoken.used".to_string()));
+    assert!(!i.contain.iter().any(|m| m.target == "198.51.100.53"));
+    let i = e.inspect(&req(
+        "203.0.113.51",
+        "curl/8.9",
+        "GET",
+        &format!("/search?q={key}"),
+    ));
+    assert!(i.contain.iter().any(|m| m.target == "203.0.113.51"));
+}
+
+#[test]
+fn link_previews_and_crawlers_following_a_crafted_link_are_never_contained() {
+    let (mut e, _, route) = contain_engine(Mode::Protect, |_| {});
+    let env = respond_body(&e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let key = env_credential(&env).to_string();
+    let links = [
+        "/.env".to_string(),
+        route.clone(),
+        format!("/search?q={key}"),
+    ];
+    let followers = [
+        "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)",
+        "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
+        "facebookexternalhit/1.1",
+        "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+        "Mozilla/5.0 (Windows NT 6.1; WOW64) SkypeUriPreview Preview/0.5",
+    ];
+    for (n, ua) in followers.iter().enumerate() {
+        let ip = format!("198.51.100.{}", 60 + n);
+        for link in &links {
+            let i = e.inspect(&req(&ip, ua, "GET", link));
+            assert!(!i.contain.iter().any(|m| m.target == ip), "{ua} {link}");
+        }
+    }
+    // A planted key in a header still contains, whatever the user agent says.
+    // The previews that fetched the key's file are not tied to it, the tool
+    // that fetched it first hand is.
+    let r = with_header(
+        req("203.0.113.60", followers[0], "GET", "/api/orders"),
+        "authorization",
+        &format!("Bearer {key}"),
+    );
+    assert!(e
+        .inspect(&r)
+        .contain
+        .iter()
+        .any(|m| m.target == "203.0.113.60"));
+    let contained: Vec<String> = e.contained_list(T0).into_iter().map(|m| m.target).collect();
+    assert!(
+        contained.iter().any(|t| t == "203.0.113.20"),
+        "{contained:?}"
+    );
+    assert!(
+        !contained.iter().any(|t| t.starts_with("198.51.100.")),
+        "{contained:?}"
+    );
+}
+
+#[test]
+fn browsers_from_before_fetch_metadata_are_never_contained_by_a_crafted_link() {
+    let (mut e, _, route) = contain_engine(Mode::Protect, |_| {});
+    let env = respond_body(&e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let key = env_credential(&env).to_string();
+    let links = [
+        "/.env".to_string(),
+        route.clone(),
+        format!("/search?q={key}"),
+    ];
+    let old = [
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6.1 Safari/605.1.15",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 15_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Mobile/15E148 Safari/604.1",
+        "Mozilla/5.0 (iPad; CPU OS 16_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/119.0 Mobile/15E148 Safari/604.1",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/70.0.3538.102 Safari/537.36 Edge/18.19045",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:85.0) Gecko/20100101 Firefox/85.0",
+        "Mozilla/5.0 (Windows NT 10.0; WOW64; Trident/7.0; rv:11.0) like Gecko",
+    ];
+    for (n, ua) in old.iter().enumerate() {
+        let ip = format!("198.51.100.{}", 80 + n);
+        for link in &links {
+            let i = e.inspect(&req(&ip, ua, "GET", link));
+            assert!(!i.contain.iter().any(|m| m.target == ip), "{ua} {link}");
+        }
+    }
+    // A tool that claims a current browser and sends no Fetch Metadata is
+    // not a browser, so the decoy route contains it.
+    let new = [
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+        "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
+    ];
+    for (n, ua) in new.iter().enumerate() {
+        let ip = format!("203.0.113.{}", 90 + n);
+        let i = e.inspect(&req(&ip, ua, "GET", &route));
+        assert!(i.contain.iter().any(|m| m.target == ip), "{ua}");
+    }
+    // The old browsers that opened the planted file are not tied to its key.
+    let r = with_header(
+        req("203.0.113.99", "curl/8.9", "GET", "/api/orders"),
+        "authorization",
+        &format!("Bearer {key}"),
+    );
+    e.inspect(&r);
+    let contained: Vec<String> = e.contained_list(T0).into_iter().map(|m| m.target).collect();
+    assert!(
+        contained.iter().any(|t| t == "203.0.113.20"),
+        "{contained:?}"
+    );
+    assert!(
+        !contained.iter().any(|t| t.starts_with("198.51.100.")),
+        "{contained:?}"
+    );
+}
+
+#[test]
+fn an_empty_or_null_state_field_is_not_a_trip() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.json_decoys = true);
+    let field = e.manifest()["decoys"]["json_field"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for body in [
+        format!(r#"{{"name":"New","{field}":null}}"#),
+        format!(r#"{{"name":"New","{field}":""}}"#),
+    ] {
+        let i = e.inspect(&with_body(
+            req("198.51.100.7", BROWSER, "PATCH", "/api/me"),
+            "application/json",
+            &body,
+        ));
+        assert!(i.events.is_empty(), "{body}: {:?}", rules_of(&i.events));
+    }
+}
+
+#[test]
+fn someone_who_opens_a_link_to_the_env_file_is_never_tied_to_its_keys() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let env =
+        respond_body(&e.inspect(&clicked_link(req("198.51.100.60", BROWSER, "GET", "/.env"))))
+            .unwrap()
+            .1;
+    let key = env_credential(&env).to_string();
+    let i = e.inspect(&with_header(
+        req("203.0.113.70", "curl/8.9", "GET", "/api/orders"),
+        "authorization",
+        &format!("Bearer {key}"),
+    ));
+    let used = &events_of(&i.events, "honeytoken.used")[0]["evidence"];
+    assert!(
+        used["fetched_by"].as_array().is_none_or(|a| a.is_empty()),
+        "{used}"
+    );
+    assert!(!i.contain.iter().any(|m| m.target == "198.51.100.60"));
+    assert!(i.contain.iter().any(|m| m.target == "203.0.113.70"));
 }

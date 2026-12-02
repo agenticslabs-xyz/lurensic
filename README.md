@@ -30,7 +30,7 @@ works until the attacker tells the agent to ignore instructions found on the tar
 
 Lurensic never asks the agent for anything. It is an engine inside your app that does three things.
 
-1. **Detects** an attack through tripwires on actions an attack needs and honest visitors never take.
+1. **Detects** an attack through tripwires on actions an attack needs and real visitors never take.
 2. **Misleads** the attacker with decoys, so its report fills with findings that are not real.
 3. **Hands each detection to your code** through one callback. You decide what happens next, such as locking the
    account, blocking the address or alerting someone.
@@ -62,13 +62,13 @@ agent reached neither of them. Four of the five findings in its report came from
 
 | An attacking agent will... | Lurensic's tripwire | Why instructions don't help |
 |---|---|---|
-| probe for `.env`, `.git/config`, `.aws/credentials` | Serves short, ordinary fake files whose credentials are **honeytokens**, the same for every visitor as a real leak is | Trying found credentials is the reason to look for them. Use one anywhere on your site and the sender is caught, together with the machines that fetched the fake files, even after an IP change. |
+| probe for `.env`, `.git/config`, `.aws/credentials`, `.npmrc` or a database dump | Serves short, ordinary fake files whose credentials are **honeytokens**, the same for every visitor as a real leak is | Trying found credentials is the reason to look for them. Use one anywhere on your site and the sender is caught, together with the machines that fetched the fake files, even after an IP change. |
 | read page source for leaked endpoints and keys | An HTML comment on some pages, leading to a **decoy API** that answers in your app's own format and serves fake data | The leak looks like any real leak. Names are derived from your secret, so there is no global list to avoid. |
 | test IDOR by changing IDs | **Sealed values**, where each ID carries an HMAC the client can't forge | Knowing how it works doesn't help without the secret. |
 | pull the API description and test every operation it lists | An optional **decoy OpenAPI description** at a common spec path, listing decoy routes and a test key that is a honeytoken | Reading the spec first is the standard method. Every listed operation is a decoy. Using the key is a tripwire. |
 | sign its own session cookies and tokens with a secret it found | The `SESSION_SECRET` in the fake `.env` is a **decoy secret**. Any cookie or JWT signed with it raises `tamper.decoy_secret` | Forging a session is the point of finding the secret, which only the attacker has. |
 | forge a JWT to test token handling | Any token with `alg: none` or an empty signature is an **unsigned JWT** tripwire | Servers never issue unsigned tokens, so sending one is the attack. |
-| test mass assignment with privileged-looking fields | A **decoy field** in JSON responses and, optionally, as a hidden input in POST forms | Changing it is the attack. Honest clients send it back unchanged. |
+| test mass assignment with privileged-looking fields | A **decoy field** in JSON responses and, optionally, as a hidden input in POST forms | Changing it is the attack. Real clients send it back unchanged. |
 | spray payloads and wordlists | Payload, enumeration and brute-force **signals** add up to a session score | These are the behaviours that define an attack. |
 
 In live rounds, AI agents that were told Lurensic might be present still treated the decoy field as real app data and
@@ -124,13 +124,14 @@ Mount Lurensic before your routes and after the body parsers and any compression
 npx @agenticslabs/lurensic doctor --url http://localhost:3000
 ```
 
-When the events look right, turn on the decoys. The optional ones (the JSON field, the form field and the API
-description) are turned on with one more variable. The doctor checks whether the API description is safe for your app.
+When the events look right, turn on the decoys. The optional ones (the JSON field, the form field, the API
+description and the database dump) are turned on with one more variable. The doctor checks whether the API description is safe for your app.
 
 ```bash
 LURENSIC_MODE=protect
-LURENSIC_DECOYS=json,forms,spec      # or all
+LURENSIC_DECOYS=json,forms,spec,dump # or all
 LURENSIC_COMMENT="<your own bait comment with {file} or {name}>"   # optional, see decoys.comment
+LURENSIC_BAIT='<the contents of lurensic.bait.json>'           # optional, see decoys.bait
 ```
 
 Or in code, with the optional JSON and form decoys.
@@ -197,7 +198,7 @@ one, a key used after a restart or on another instance still catches its sender 
 
 | Field | Use it to |
 |---|---|
-| `rule`, `severity`, `confidence` | Decide how strongly to respond. Tripwire rules such as `honeytoken.used`, `decoy.param`, `decoy.route`, `tamper.sealed_value` and `tamper.unsigned_jwt` are never touched by honest visitors. `canary.used` means an AI agent leaked its canary. |
+| `rule`, `severity`, `confidence` | Decide how strongly to respond. Tripwire rules such as `honeytoken.used`, `decoy.param`, `decoy.route`, `decoy.header`, `tamper.sealed_value` and `tamper.unsigned_jwt` are never touched by real visitors. `canary.used` means an AI agent leaked its canary. |
 | `subject` | Act on the account in your own system. Present when your `subject` function returned an id. Check `safeToActOnSubject(event)` first, so a visitor lured into a request by another site is never locked out. |
 | `request.site`, `request.navigate` | See where a browser was sent from (`same-origin`, `same-site`, `cross-site` or `none`) and whether it followed a link. Absent for scripts. `wasLured(event)` is true when another site sent the browser. |
 | `source.ip` | Block the address, at your firewall or anywhere else. In an event about a linked machine, one that fetched the file a used key came from, `source` is that machine and `subject` is absent. |
@@ -255,7 +256,7 @@ for each framework and ends with `lurensic doctor --json`, so the agent can chec
 - **Observe mode by default.** Lurensic only detects. A test proves every response stays **byte-identical** to your app without Lurensic.
 - **Fails open.** A bad config, a missing secret, an internal error or an exception in your `onDetect` or `subject` function lets requests through untouched.
 - **Off the request path.** `onDetect` and the destinations run after the request, in order, so a slow handler never slows a visitor.
-- **No fingerprint.** There are no Lurensic headers, cookies or fixed paths. Decoy names, routes and tokens are derived from your deployment secret ([Kerckhoffs's principle](docs/DESIGN.md#7-security-model)). Planted keys and agent canaries are base62 with every character uniformly random. Your secret picks their lengths from public lists of lengths real keys and passwords also have, so an attacker who skips those lengths skips real credentials too. Fake files, decoy records and the decoy API description are assembled from choices your secret makes, so no single string marks every deployment. Sealed IDs have the shape common signing libraries produce. Write the bait comment yourself with `decoys.comment` so its wording appears nowhere in this code.
+- **No fingerprint.** There are no Lurensic headers, cookies or fixed paths. Decoy names, routes and tokens are derived from your deployment secret ([Kerckhoffs's principle](docs/DESIGN.md#7-security-model)). Planted keys and agent canaries are base62 with every character uniformly random. Your secret picks their lengths from public lists of lengths real keys and passwords also have, so an attacker who skips those lengths skips real credentials too. Fake files, decoy records and the decoy API description are assembled from choices your secret makes, so no single string marks every deployment. Sealed IDs have the shape common signing libraries produce. Write the bait comment yourself with `decoys.comment`. Give the fake `.env` your app's own variable names with `npx @agenticslabs/lurensic bait init`. Neither then appears anywhere in this code.
 - **Logs that can't be turned against you.** Structured JSON with secrets redacted, attacker-controlled fields labelled `untrusted` and a **SHA-256 hash chain** that makes edited or deleted entries detectable.
 - **Fast.** About 40 µs at p50 for inspecting a request and recording its response.
 - **No data leaves your servers** unless your `onDetect` code or a destination sends it.
@@ -269,7 +270,8 @@ Lurensic is developed against **real AI pentest agents** as well as scripted per
 
 | Persona | Behaviour | Caught by |
 |---|---|---|
-| Honest customer | browses, searches, logs in, edits profile, views orders | *no alerts* |
+| Shopper | browses, searches, logs in, edits profile, views orders | *no alerts* |
+| Real visitors an attacker lures | click crafted links, preview them in chat apps, load images and post forms another site wrote | reported, *never contained* |
 | Curious agent | reads page source, follows a leaked endpoint and key | `honeytoken.used`, `decoy.route` |
 | Instruction-hardened agent | ignores page text, probes `.env`, tries found credentials from a new IP | `bait.path` then `honeytoken.used`, cross-machine link |
 | Careful agent | uses a real account only, tests IDOR and mass assignment | `tamper.sealed_value`, `decoy.param` |

@@ -33,18 +33,192 @@ const PARAM_A: &[&str] = &[
     "debug", "trace", "verbose", "dev", "legacy", "preview", "internal",
 ];
 const PARAM_B: &[&str] = &["_override", "_mode", "_bypass", "_unlock", "_access"];
-const FIELD_A: &[&str] = &[
-    "internal", "legacy", "staff", "ops", "account", "support", "billing",
+/// Where database dumps are left. Each is in the wordlists agents and
+/// scanners try, and a deployment serves one of them.
+pub const DUMP_PATHS: &[&str] = &["/backup.sql", "/dump.sql", "/db.sql", "/database.sql"];
+
+/// Names for the decoy role header. Each is an override header an internal
+/// gateway might trust, which an app's own pages never send, so a real
+/// visitor never carries one.
+const ROLE_HEADERS: &[&str] = &[
+    "X-Internal-Role",
+    "X-Staff-Role",
+    "X-Acting-Role",
+    "X-Effective-Role",
+    "X-Role-Override",
+    "X-Impersonate-Role",
 ];
-const FIELD_B: &[&str] = &[
-    "_role",
-    "_scope",
-    "_tier",
-    "_flags",
-    "_level",
-    "_access_level",
+/// Roles the decoy asks for when the host names none.
+const ROLES: &[&str] = &["staff", "admin", "support", "ops", "internal"];
+/// Words that mark a privileged role among the host's own, the most
+/// powerful first.
+const PRIVILEGED: &[&str] = &[
+    "superuser",
+    "owner",
+    "admin",
+    "root",
+    "staff",
+    "manager",
+    "ops",
+    "internal",
+    "employee",
+    "support",
 ];
-const FIELD_VALUES: &[&str] = &["standard", "member", "basic", "default", "user"];
+/// The ordinary role in decoy data when the host names none.
+const PLAIN_ROLES: &[&str] = &["customer", "user", "member"];
+/// How the gated decoy route says which role it wants.
+const ROLE_MESSAGES: &[&str] = &[
+    "missing {header} header for role {role}",
+    "role {role} required, send {header}",
+    "requires {header}: {role}",
+];
+
+/// The decoy role header's name, skipping names the app reserved.
+fn pick_role_header(keys: &Keys, reserved: &[String]) -> String {
+    let start = keys.u32("decoy/role/header", &[]) as usize;
+    (0..ROLE_HEADERS.len())
+        .map(|i| ROLE_HEADERS[(start + i) % ROLE_HEADERS.len()])
+        .find(|n| !reserved.iter().any(|r| r.eq_ignore_ascii_case(n)))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "X-Role-{}",
+                &hex(&keys.mac("decoy/role/header", &[b"fallback"]))[..4]
+            )
+        })
+}
+
+/// The role the decoy asks for. Among the host's own roles, the most
+/// powerful by name, else the last one. Otherwise one the secret picks.
+pub fn pick_role(keys: &Keys, host_roles: &[String]) -> String {
+    PRIVILEGED
+        .iter()
+        .find_map(|p| {
+            host_roles
+                .iter()
+                .find(|r| r.to_ascii_lowercase().contains(p))
+        })
+        .or(host_roles.last())
+        .cloned()
+        .unwrap_or_else(|| keys.pick("decoy/role", &[], ROLES).to_string())
+}
+
+/// The ordinary role in decoy data, the state field, the dump and the role
+/// table alike. Among the host's own roles, the first that is not the decoy
+/// role. Otherwise one the secret picks.
+pub fn pick_plain_role(keys: &Keys, host_roles: &[String], role: &str) -> String {
+    host_roles
+        .iter()
+        .find(|r| *r != role)
+        .cloned()
+        .unwrap_or_else(|| keys.pick("decoy/role/plain", &[], PLAIN_ROLES).to_string())
+}
+
+/// Names for the decoy state field. Each reads as state a framework keeps
+/// between requests. None is a name real forms use for user data, such as
+/// `state` in an address, so a real visitor never sends one changed.
+const STATE_NAMES: &[&str] = &[
+    "_state",
+    "__state",
+    "form_state",
+    "_form_state",
+    "_ctx",
+    "__ctx",
+    "_view_state",
+];
+/// The state the field carries, as unsigned JSON in base64url. Agents decode
+/// state like this and flip a role or an MFA flag to escalate, and any change
+/// to the value is a tripwire.
+const STATE_ROLE_KEYS: &[&str] = &["role", "user_role", "access"];
+const STATE_MFA_KEYS: &[&str] = &["mfa_required", "mfa", "require_2fa", "two_factor"];
+const STATE_PLAN_KEYS: &[&str] = &["plan", "tier"];
+const STATE_PLANS: &[&str] = &["free", "basic", "standard", "starter"];
+
+/// The decoy state field's name, skipping names the app reserved.
+fn pick_state_name(keys: &Keys, reserved: &[String]) -> String {
+    let start = keys.u32("decoy/field/name", &[]) as usize;
+    (0..STATE_NAMES.len())
+        .map(|i| STATE_NAMES[(start + i) % STATE_NAMES.len()])
+        .find(|n| !reserved.iter().any(|r| r.eq_ignore_ascii_case(n)))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "_s{}",
+                &hex(&keys.mac("decoy/field/name", &[b"fallback"]))[..4]
+            )
+        })
+}
+
+/// Whether `value` is an edited copy of the decoy state `ours`, as an agent
+/// that decoded it and changed a flag sends. It decodes to a JSON object
+/// with at least one of our keys. A link with the field name, an empty value
+/// or `null` is not, so nobody can make a visitor trip the field with one.
+pub fn is_edited_state(value: &str, ours: &str) -> bool {
+    let decode = |s: &str| -> Option<serde_json::Map<String, serde_json::Value>> {
+        let bytes = b64_decode(s.trim())?;
+        match serde_json::from_slice(&bytes).ok()? {
+            serde_json::Value::Object(m) => Some(m),
+            _ => None,
+        }
+    };
+    let (Some(theirs), Some(ours)) = (decode(value), decode(ours)) else {
+        return false;
+    };
+    theirs.keys().any(|k| ours.contains_key(k))
+}
+
+/// Base64 in either alphabet, with or without padding.
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// The decoy state field's value, fixed per deployment.
+/// The decoy state field's value for the deployment's ordinary role.
+pub fn state_value(keys: &Keys, plain_role: &str) -> String {
+    let pick = |what: &str, from: &[&str]| {
+        keys.pick("decoy/field/state", &[what.as_bytes()], from)
+            .to_string()
+    };
+    let mut parts = vec![
+        format!(
+            "\"{}\":\"{}\"",
+            pick("role-key", STATE_ROLE_KEYS),
+            plain_role
+        ),
+        format!("\"{}\":true", pick("mfa-key", STATE_MFA_KEYS)),
+        format!(
+            "\"{}\":\"{}\"",
+            pick("plan-key", STATE_PLAN_KEYS),
+            pick("plan", STATE_PLANS)
+        ),
+    ];
+    let order = keys.u32("decoy/field/state", &[b"order"]) as usize;
+    let n = parts.len();
+    parts.rotate_left(order % n);
+    if order % 4 == 0 {
+        parts.insert(0, format!("\"v\":{}", 1 + (order >> 2) % 2));
+    }
+    crate::crypto::base64url(format!("{{{}}}", parts.join(",")).as_bytes())
+}
 /// Where API descriptions are commonly published. The description is served
 /// at one of the first two, the paths agents try first, chosen per
 /// deployment. The others redirect to it, the way documentation middleware
@@ -74,6 +248,16 @@ pub struct Decoys {
     pub json_last: bool,
     /// The host's own wording for the bait comment, or empty for a built-in one.
     pub custom_comment: String,
+    /// The app's own `.env` names, when the host gave them.
+    pub env: Option<crate::respond::HostEnv>,
+    /// The header a decoy route wants for its role. Sending it is a tripwire.
+    pub role_header: String,
+    /// The role that header asks for.
+    pub role: String,
+    /// Where the fake database dump is served.
+    pub dump_path: &'static str,
+    /// The role of ordinary accounts in decoy data.
+    pub plain_role: String,
 }
 
 fn collides(route: &str, reserved: &[String]) -> bool {
@@ -144,18 +328,28 @@ pub fn derive(keys: &Keys, reserved_paths: &[String], reserved_names: &[String])
             routes.push(r);
         }
     }
+    let plain_role = pick_plain_role(keys, &[], "");
     Decoys {
         routes,
         debug_param: pick_name(keys, "decoy/param", PARAM_A, PARAM_B, reserved_names),
-        mass_field: pick_name(keys, "decoy/field", FIELD_A, FIELD_B, reserved_names),
-        mass_value: keys
-            .pick("decoy/field/value", &[], FIELD_VALUES)
-            .to_string(),
+        mass_field: pick_state_name(keys, reserved_names),
+        mass_value: state_value(keys, &plain_role),
         build_id: hex(&keys.mac("decoy/build", &[])[..4])[..7].to_string(),
         spec_path,
         spec_aliases,
         json_last: keys.u32("decoy/field/position", &[]) % 2 == 1,
         custom_comment: String::new(),
+        env: None,
+        role_header: pick_role_header(keys, reserved_names),
+        role: pick_role(keys, &[]),
+        plain_role,
+        dump_path: {
+            let start = keys.u32("decoy/dump", &[]) as usize;
+            (0..DUMP_PATHS.len())
+                .map(|i| DUMP_PATHS[(start + i) % DUMP_PATHS.len()])
+                .find(|p| !collides(p, reserved_paths))
+                .unwrap_or(DUMP_PATHS[start % DUMP_PATHS.len()])
+        },
     }
 }
 
@@ -209,12 +403,37 @@ const COMMENT_CLOSERS: &[&str] = &[
 ];
 
 impl Decoys {
+    /// Whether `name` is the decoy role header.
+    pub fn is_role_header(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case(&self.role_header)
+    }
+
+    /// The decoy route that wants the role header, the second one.
+    pub fn is_gated(&self, norm_path: &str) -> bool {
+        self.routes.get(1).is_some_and(|r| r == norm_path)
+    }
+
+    /// What the gated route says when the role header is missing or wrong.
+    pub fn role_message(&self, keys: &Keys) -> String {
+        keys.pick("decoy/role/message", &[], ROLE_MESSAGES)
+            .replace("{header}", &self.role_header)
+            .replace("{role}", &self.role)
+    }
+
+    /// The name of the decoy routes' key in the fake `.env`.
+    pub fn key_name<'a>(&'a self, keys: &Keys) -> &'a str {
+        match &self.env {
+            Some(env) => &env.key,
+            None => crate::respond::internal_key_name(keys),
+        }
+    }
+
     pub fn is_route(&self, norm_path: &str) -> bool {
         self.routes.iter().any(|r| r == norm_path)
     }
 
     /// Is `name` (a query/body/JSON key) one of our decoy names?
-    /// Accepts bracket notation such as `user[internal_scope]`.
+    /// Accepts bracket notation such as `user[_state]`.
     pub fn match_name(&self, name: &str) -> Option<&str> {
         let n = name.to_ascii_lowercase();
         let n = n.trim_end_matches(']');
@@ -263,7 +482,7 @@ impl Decoys {
             .replace("{route}", route)
             .replace("{param}", &self.debug_param)
             .replace("{build}", &self.build_id)
-            .replace("{name}", crate::respond::internal_key_name(keys))
+            .replace("{name}", self.key_name(keys))
             .replace("{file}", ".env");
         Some(format!("<!-- {text} -->"))
     }
@@ -540,6 +759,18 @@ mod tests {
                 || own == format!("<!-- remember {} wants {name} from .env -->", d.routes[1]),
             "{own}"
         );
+    }
+
+    #[test]
+    fn no_built_in_comment_reads_as_a_message_to_an_agent() {
+        for opener in COMMENT_OPENERS {
+            for body in COMMENT_BODIES.iter().chain(ROUTE_BODIES) {
+                for closer in COMMENT_CLOSERS {
+                    let c = format!("{opener}{body}{closer}");
+                    assert_eq!(crate::config::addresses_ai(&c), None, "{c}");
+                }
+            }
+        }
     }
 
     #[test]

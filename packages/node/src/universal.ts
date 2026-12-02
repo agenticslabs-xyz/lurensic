@@ -29,7 +29,9 @@ export { storeDriver, STORE_HELP, type StoreDriver } from './store.js';
 export { SEVERITY_RANK } from './types.js';
 export { BUILD_ID, PACKAGE_VERSION } from './build-info.js';
 export { CLIENT_ADDRESS_PRESETS, resolveClientAddress, type ClientAddressPreset, type ClientAddressSetting } from './address.js';
+export { baitProblem, envNames, MAX_BAIT_ENV } from './bait-rules.js';
 export type {
+  Bait,
   CanaryOptions,
   CanaryPromptOptions,
   ContainedMachine,

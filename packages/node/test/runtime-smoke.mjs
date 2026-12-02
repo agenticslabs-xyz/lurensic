@@ -37,7 +37,7 @@ try {
   const field = guarded.lurensic.manifest().decoys.json_field;
   const products = await (await fetch(`${base}/api/products`)).json();
   check(field in products, 'adds the decoy JSON field');
-  await fetch(`${base}/api/products?${field}=admin`);
+  await fetch(`${base}/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`);
   const contained = guarded.lurensic.contained().map((m) => m.target);
   check(contained.length === 1 && contained[0] === '127.0.0.1', `contains the real connection address (${contained.join(', ')})`);
   check((await fetch(`${base}/`)).status === 403, 'blocks the contained machine');

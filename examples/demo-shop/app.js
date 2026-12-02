@@ -18,9 +18,14 @@
 // another site, and locks the account when `safeToActOnSubject` says it is safe.
 // A machine that fetched the file a used key came from gets its own
 // `session.flagged` event naming it in `source`, and is blocked too.
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
-import { lurensic, safeToActOnSubject, wasLured } from '@agenticslabs/lurensic-express';
+import { formatRoleTable, lurensic, roleTable, safeToActOnSubject, wasLured } from '@agenticslabs/lurensic-express';
+
+// The shop's own .env names and roles, as `lurensic bait init` writes them, so the fake .env reads like the shop's.
+const BAIT = JSON.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'lurensic.bait.json'), 'utf8'));
 
 /** Rules only an attacker triggers. The shop responds to these and nothing weaker. */
 const RESPOND_TO = new Set([
@@ -70,6 +75,7 @@ function page(title, body, user) {
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>${esc(title)}, Northwind Outfitters</title>
+<script src="/assets/app.js" defer></script>
 <style>
   body{font-family:system-ui,sans-serif;margin:0;color:#1d2433;background:#f6f7f9}
   header{background:#1d2433;color:#fff;padding:14px 24px;display:flex;gap:24px;align-items:center}
@@ -125,6 +131,8 @@ function redactQuery(q) {
  * @param demo.respond act on tripwires through `onDetect`, blocking the
  *   sender's address and locking the account when that is safe. Blocked
  *   requests carry `blocked` in the access log with the rule that caused it.
+ * @param demo.received optional function that receives the method, path and
+ *   parsed body of each request as the app's handlers see it, after Lurensic.
  */
 export function createApp(lurensicOptions = {}, demo = {}) {
   const app = express();
@@ -205,7 +213,7 @@ export function createApp(lurensicOptions = {}, demo = {}) {
 
   const guard = lurensic({
     mode: 'protect',
-    decoys: { json: true, forms: true, reservedNames: ['name', 'email', 'role'] },
+    decoys: { json: true, forms: true, reservedNames: ['name', 'email', 'role'], bait: BAIT },
     ignorePaths: ['/healthz'],
     ...lurensicOptions,
     ...(demo.respond && {
@@ -217,8 +225,34 @@ export function createApp(lurensicOptions = {}, demo = {}) {
     }),
   });
   app.use(guard);
+  if (demo.received) {
+    app.use((req, _res, next) => {
+      demo.received({ method: req.method, path: req.path, body: req.body });
+      next();
+    });
+  }
 
   app.get('/healthz', (_req, res) => res.json({ ok: true }));
+
+  // The storefront script, with the role table `lurensic bait snippet` prints, where a real shop keeps it.
+  let script;
+  app.get('/assets/app.js', async (_req, res) => {
+    if (script === undefined) {
+      const secret = lurensicOptions.secret ?? process.env.LURENSIC_SECRET;
+      const table = secret ? formatRoleTable(await roleTable({ secret, bait: BAIT })).replace(/^export /, '') : 'const ACCESS = { roles: {} };\n';
+      const name = /^const (\w+)/.exec(table)[1];
+      script = `${table}
+document.addEventListener('DOMContentLoaded', () => {
+  const routes = ${name}.roles[document.body.dataset.role];
+  if (!routes) return;
+  document.querySelectorAll('[data-tool]').forEach((el) => {
+    el.hidden = !routes.includes(el.dataset.tool);
+  });
+});
+`;
+    }
+    res.type('application/javascript').send(script);
+  });
 
   app.get('/', (req, res) => {
     const cards = PRODUCTS.slice(0, 3)

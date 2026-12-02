@@ -1,0 +1,19 @@
+{
+  "env": [
+    "NODE_ENV",
+    "PORT",
+    "APP_URL",
+    "DATABASE_URL",
+    "REDIS_URL",
+    "SESSION_SECRET",
+    "STRIPE_SECRET_KEY",
+    "STRIPE_WEBHOOK_SECRET",
+    "SMTP_HOST",
+    "SMTP_PORT",
+    "SMTP_USER",
+    "SMTP_PASSWORD",
+    "WAREHOUSE_API_KEY",
+    "S3_BUCKET"
+  ],
+  "roles": ["customer", "support", "admin"]
+}

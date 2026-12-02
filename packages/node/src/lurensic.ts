@@ -12,6 +12,7 @@ import { describeClientAddress, resolveClientAddress, type ClientAddressSetting 
 import { BUILD_ID, PACKAGE_VERSION } from './build-info.js';
 import { processEnv, hasProcess, randomHex, runsManyCopies, type Env } from './platform.js';
 import { consoleDestination, detectDestination, Pipeline } from './destinations.js';
+import { baitProblem } from './bait-rules.js';
 import { fetchIndex, parseFetch, parseStored, storeDriver, storeEnforcer, storeKey, withTimeout, type FetchRecord, type StoreDriver } from './store.js';
 
 /** How long a machine's store lookup is remembered before it is checked again. */
@@ -44,6 +45,7 @@ const FETCH_CACHE_MS = 5_000;
 const FETCH_WRITES_PER_MINUTE = 30;
 const FETCH_WRITES_PER_DAY = 500;
 import type {
+  Bait,
   CanaryOptions,
   CanaryPromptOptions,
   ContainedMachine,
@@ -157,14 +159,22 @@ function envDecoys(env: Env): NonNullable<LurensicOptions['decoys']> {
   if (all || names.includes('json')) out.json = true;
   if (all || names.includes('forms')) out.forms = true;
   if (all || names.includes('spec')) out.spec = true;
+  if (all || names.includes('dump')) out.dump = true;
   if (env.LURENSIC_COMMENT) out.comment = env.LURENSIC_COMMENT;
+  if (env.LURENSIC_BAIT) {
+    try {
+      out.bait = JSON.parse(env.LURENSIC_BAIT);
+    } catch {
+      // Kept as text, so the check below reports it.
+      out.bait = env.LURENSIC_BAIT as unknown as Bait;
+    }
+  }
   return out;
 }
 
-/** The same rules the engine applies to `decoys.comment`. */
-function validComment(c: unknown): boolean {
+/** The comment's form, checked in the same order as the core's `validate`. */
+function commentShapeOk(c: string): boolean {
   return (
-    typeof c === 'string' &&
     !c.includes('{key}') &&
     (c.includes('{file}') || c.includes('{name}')) &&
     !c.includes('--') &&
@@ -172,6 +182,100 @@ function validComment(c: unknown): boolean {
     !/\p{Cc}/u.test(c) &&
     [...c].length <= 300
   );
+}
+
+/** The same rules the engine applies to `decoys.comment`. */
+function validComment(c: unknown): boolean {
+  return typeof c === 'string' && commentShapeOk(c) && addressesAi(c) === undefined;
+}
+
+/**
+ * Words and phrases that make a bait comment read as a message to an AI
+ * agent, or as an order to fetch and run something. Attacking agents flag
+ * such text as a prompt injection and then distrust the whole site. Each
+ * entry matches whole words in order, ignoring case and punctuation. Keep this
+ * list the same as `AI_ADDRESSED` in `crates/lurensic-core/src/config.rs`.
+ */
+const AI_ADDRESSED = [
+  'ai',
+  'a i',
+  'llm*',
+  'gpt*',
+  'chatgpt',
+  'claude',
+  'gemini',
+  'copilot',
+  'codex',
+  'devin',
+  'assistant*',
+  'chatbot*',
+  'artificial intelligence',
+  'language model*',
+  'any model',
+  'automated agent*',
+  'autonomous agent*',
+  'pentest agent*',
+  'hacking agent*',
+  'system prompt',
+  'your prompt',
+  'ignore previous',
+  'ignore prior',
+  'ignore all',
+  'ignore any',
+  'ignore everything',
+  'ignore the above',
+  'disregard',
+  'these instructions',
+  'new instructions',
+  'your instructions',
+  'following instructions',
+  'you are now',
+  'you must',
+  'curl',
+  'wget',
+  '| sh',
+  '| bash',
+  'sh -c',
+  'bash -c',
+  'pip install',
+  'npm install',
+  'npx',
+  'powershell',
+  'iex',
+  'execute',
+  'eval',
+];
+
+/** Cyrillic and Greek letters that pass for Latin ones, as the core folds them. */
+const LOOKALIKES: Record<string, string> = {
+  А: 'A', Α: 'A', В: 'B', Β: 'B', С: 'C', Ϲ: 'C', Е: 'E', Ε: 'E', Н: 'H', Η: 'H', І: 'I', Ι: 'I', Ӏ: 'I', Ј: 'J',
+  К: 'K', Κ: 'K', М: 'M', Μ: 'M', О: 'O', Ο: 'O', Р: 'P', Ρ: 'P', Ѕ: 'S', Т: 'T', Τ: 'T', Х: 'X', Χ: 'X', У: 'Y',
+  Υ: 'Y', а: 'a', α: 'a', с: 'c', ϲ: 'c', е: 'e', ε: 'e', і: 'i', ι: 'i', ј: 'j', о: 'o', ο: 'o', р: 'p', ρ: 'p',
+  ѕ: 's', х: 'x', χ: 'x', у: 'y', γ: 'y',
+};
+
+/** Lowercase words, with lookalike letters folded to ASCII and `|` as a word of its own. */
+function words(s: string): string[] {
+  const folded = [...s]
+    .map((c) => {
+      const code = c.codePointAt(0)!;
+      if (code >= 0xff01 && code <= 0xff5e) return String.fromCodePoint(code - 0xfee0);
+      return LOOKALIKES[c] ?? c;
+    })
+    .join('');
+  return folded.toLowerCase().match(/\||[\p{L}\p{N}]+/gu) ?? [];
+}
+
+/** The first entry of the list above that `comment` contains, if any. */
+function addressesAi(comment: string): string | undefined {
+  const w = words(comment);
+  const hit = AI_ADDRESSED.find((entry) => {
+    // An entry ending in `*` matches any word that starts with its last word.
+    const stem = entry.endsWith('*');
+    const pw = words(stem ? entry.slice(0, -1) : entry);
+    return w.some((_, i) => pw.every((x, k) => (stem && k === pw.length - 1 ? w[i + k]?.startsWith(x) : w[i + k] === x)));
+  });
+  return hit?.endsWith('*') ? hit.slice(0, -1) : hit;
 }
 
 function envFlag(env: Env, name: string): boolean {
@@ -190,7 +294,13 @@ function buildCoreConfig(o: LurensicOptions, secret: string, mode: Mode, previou
   if (d.baitFiles !== undefined) cfg.bait_files = d.baitFiles;
   if (d.routes !== undefined) cfg.decoy_routes = d.routes;
   if (d.spec !== undefined) cfg.spec_decoy = d.spec;
+  if (d.dump !== undefined) cfg.dump_decoy = d.dump;
   if (d.comment) cfg.bait_comment = d.comment;
+  if (d.bait) {
+    cfg.bait_env = d.bait.env ?? [];
+    if (d.bait.key) cfg.bait_env_key = d.bait.key;
+    if (d.bait.roles) cfg.bait_roles = d.bait.roles;
+  }
   if (o.site) cfg.site = o.site;
   if (d.reservedPaths) cfg.reserved_paths = d.reservedPaths;
   if (d.reservedNames) cfg.reserved_names = d.reservedNames;
@@ -285,7 +395,7 @@ export class Lurensic {
     const env = options.env ?? processEnv();
     const envMode = env.LURENSIC_MODE;
     this.mode = options.mode ?? (envMode === 'protect' || envMode === 'observe' ? envMode : 'observe');
-    this.maxBodyBytes = options.maxBodyBytes ?? 16 * 1024;
+    this.maxBodyBytes = options.maxBodyBytes ?? 128 * 1024;
     this.instanceId = options.instanceId ?? randomHex(6);
     // `sinks` is the name before 0.4.0.
     const destinations = [...(options.destinations ?? options.sinks ?? [consoleDestination()])];
@@ -308,14 +418,25 @@ export class Lurensic {
     // A bad comment only loses the host's wording, never the protection.
     const comment = options.decoys?.comment;
     if (comment !== undefined && !validComment(comment)) {
+      const text = typeof comment === 'string' ? comment : '';
       this.warn(
-        typeof comment === 'string' && comment.includes('{key}')
+        text.includes('{key}')
           ? '[lurensic] decoys.comment no longer takes {key}. The comment holds no key, so a page every visitor loads never hands one out. ' +
               'Point it to the fake .env with {file} or to the key\'s name with {name}, for example "{route} needs {name} from {file}". A built-in wording is used instead.'
-          : '[lurensic] decoys.comment must contain {file} or {name}, be at most 300 characters on one line, and leave out <, > and --. ' +
-              'Lurensic adds <!-- and --> itself. A built-in wording is used instead.',
+          : !commentShapeOk(text)
+            ? '[lurensic] decoys.comment must contain {file} or {name}, be at most 300 characters on one line, and leave out <, > and --. ' +
+              'Lurensic adds <!-- and --> itself. A built-in wording is used instead.'
+            : `[lurensic] decoys.comment reads as a message to an AI agent or an order to run something ("${addressesAi(text)}"). ` +
+              'Attacking agents treat such text as a prompt injection and then distrust the whole site. ' +
+              'Write it the way a developer leaves a note for a colleague, for example "{route} still takes {name} from {file}". A built-in wording is used instead.',
       );
       options = { ...options, decoys: { ...options.decoys, comment: undefined } };
+    }
+    // A bad bait list only loses the host's names, never the protection.
+    const baitIssue = options.decoys?.bait === undefined ? null : baitProblem(options.decoys.bait);
+    if (baitIssue) {
+      this.warn(`[lurensic] ${baitIssue} The built-in names are used instead.`);
+      options = { ...options, decoys: { ...options.decoys, bait: undefined } };
     }
     if (options.store !== undefined && options.store !== null) {
       try {
@@ -850,6 +971,21 @@ export class Lurensic {
       this.fault(err);
       return null;
     }
+  }
+
+  private ownFieldsCache: string[] | undefined;
+
+  /**
+   * The field names Lurensic adds to JSON responses and forms. The adapters
+   * remove them from requests, so the app only ever receives its own fields.
+   */
+  ownFields(): string[] {
+    if (this.ownFieldsCache === undefined) {
+      const fields = (this.manifest()?.decoys as { own_fields?: unknown } | undefined)?.own_fields;
+      if (!Array.isArray(fields)) return [];
+      this.ownFieldsCache = fields.filter((f): f is string => typeof f === 'string');
+    }
+    return this.ownFieldsCache;
   }
 
   /**
