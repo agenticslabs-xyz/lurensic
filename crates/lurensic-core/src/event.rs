@@ -60,6 +60,12 @@ pub struct ReqSummary {
     /// (`Sec-Fetch-Mode: navigate`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub navigate: bool,
+    /// A link, image or form that someone else made could have made a real
+    /// visitor's browser send what this event is about, such as a link in an
+    /// email, a chat or on another site. Never act on the account or the
+    /// address for such an event. Lurensic never contains for one either.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lured: bool,
 }
 
 #[derive(Debug, Clone)]

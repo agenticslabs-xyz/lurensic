@@ -4568,3 +4568,163 @@ fn someone_who_opens_a_link_to_the_env_file_is_never_tied_to_its_keys() {
     assert!(!i.contain.iter().any(|m| m.target == "198.51.100.60"));
     assert!(i.contain.iter().any(|m| m.target == "203.0.113.70"));
 }
+
+/// A browser from before Fetch Metadata, which sends no `Sec-Fetch-*` headers.
+const OLD_SAFARI: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Safari/605.1.15";
+
+fn signed_in(mut r: Request, subject: &str) -> Request {
+    r.subject = subject.into();
+    r
+}
+
+/// `request.lured` of the first event for `rule`, false when absent.
+fn lured(events: &[String], rule: &str) -> bool {
+    let all = events_of(events, rule);
+    let first = all
+        .first()
+        .unwrap_or_else(|| panic!("no {rule} in {:?}", rules_of(events)));
+    first["request"]["lured"].as_bool().unwrap_or(false)
+}
+
+#[test]
+fn a_signed_in_visitor_sent_a_crafted_link_is_marked_lured_and_never_contained() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let env = respond_body(&e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let key = env_credential(&env).to_string();
+    let link = format!("/search?q={key}");
+    let visitors = [
+        (
+            "a link opened from an email or chat app",
+            clicked_link(req("198.51.100.40", BROWSER, "GET", &link)),
+        ),
+        (
+            "a link in a browser from before Fetch Metadata",
+            req("198.51.100.41", OLD_SAFARI, "GET", &link),
+        ),
+        (
+            "a link on another site",
+            with_header(
+                with_header(
+                    req("198.51.100.42", BROWSER, "GET", &link),
+                    "sec-fetch-site",
+                    "cross-site",
+                ),
+                "sec-fetch-mode",
+                "navigate",
+            ),
+        ),
+        (
+            "a form on another site",
+            with_header(
+                with_body(
+                    req("198.51.100.43", BROWSER, "POST", "/login"),
+                    "application/x-www-form-urlencoded",
+                    &format!("email=a%40b.c&password={key}"),
+                ),
+                "sec-fetch-site",
+                "cross-site",
+            ),
+        ),
+    ];
+    for (who, r) in visitors {
+        let ip = r.ip.clone();
+        let i = e.inspect(&signed_in(r, "acct_7"));
+        let used = events_of(&i.events, "honeytoken.used");
+        assert_eq!(used[0]["subject"], "acct_7", "{who}");
+        assert!(
+            lured(&i.events, "honeytoken.used"),
+            "{who} is not marked lured"
+        );
+        if !events_of(&i.events, "session.flagged").is_empty() {
+            assert!(
+                lured(&i.events, "session.flagged"),
+                "{who} flagged without lured"
+            );
+        }
+        // The machine that fetched the fake .env is contained, as it should
+        // be. The visitor is not.
+        assert!(!i.contained, "{who} was contained");
+        assert!(
+            i.contain.iter().all(|m| !m.target.contains(&ip)),
+            "{who} was contained"
+        );
+        assert!(
+            events_of(&i.events, "containment.started")
+                .iter()
+                .all(|c| c["evidence"]["linked"] == true),
+            "{who} started its own containment"
+        );
+    }
+}
+
+#[test]
+fn a_planted_key_a_tool_sends_is_not_marked_lured_and_contains() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let env = respond_body(&e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let key = env_credential(&env).to_string();
+    let sent = [
+        (
+            "in a header",
+            with_header(
+                req("203.0.113.30", "python-httpx/0.27", "GET", "/api/orders"),
+                "authorization",
+                &format!("Bearer {key}"),
+            ),
+        ),
+        (
+            "in the query",
+            req(
+                "203.0.113.31",
+                "python-httpx/0.27",
+                "GET",
+                &format!("/search?q={key}"),
+            ),
+        ),
+        (
+            "in a JSON body",
+            with_body(
+                req("203.0.113.32", "python-httpx/0.27", "POST", "/login"),
+                "application/json",
+                &format!(r#"{{"password":"{key}"}}"#),
+            ),
+        ),
+    ];
+    for (where_, r) in sent {
+        let i = e.inspect(&signed_in(r, "acct_8"));
+        assert!(
+            !lured(&i.events, "honeytoken.used"),
+            "{where_} is marked lured"
+        );
+        assert!(!i.contain.is_empty(), "{where_} did not contain");
+    }
+}
+
+#[test]
+fn an_edited_sealed_value_in_a_crafted_link_contains_nobody() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let forged = e.seal("1043").replace("1043", "1044");
+    let out = e.verify_sealed(
+        &signed_in(
+            clicked_link(req("198.51.100.50", BROWSER, "GET", "/orders")),
+            "acct_9",
+        ),
+        &forged,
+        "order",
+    );
+    assert!(!out.valid);
+    assert!(lured(&out.events, "tamper.sealed_value"));
+    assert!(out.contain.is_empty(), "the visitor was contained");
+    assert!(events_of(&out.events, "containment.started").is_empty());
+
+    let out = e.verify_sealed(
+        &req("203.0.113.50", "python-httpx/0.27", "GET", "/orders"),
+        &forged,
+        "order",
+    );
+    assert!(!lured(&out.events, "tamper.sealed_value"));
+    assert!(!out.contain.is_empty(), "a tool's edit did not contain");
+}

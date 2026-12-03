@@ -36,6 +36,13 @@ export interface LurensicEvent {
     site?: 'same-origin' | 'same-site' | 'cross-site' | 'none';
     /** The browser was following a link or submitting a form. */
     navigate?: boolean;
+    /**
+     * A link, image or form that someone else made could have made a real
+     * visitor's browser send what this event is about, such as a link in an
+     * email, a chat or on another site. Never act on the account or the
+     * address for such an event. `wasLured(event)` reads it for you.
+     */
+    lured?: boolean;
   };
   /**
    * Your app's id for whoever sent the request, such as an account id, as

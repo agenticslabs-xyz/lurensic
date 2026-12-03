@@ -432,6 +432,11 @@ test('safeToActOnSubject only allows first-party requests with an account', asyn
   assert.equal(wasLured({ ...base, request: { ...base.request, site: 'cross-site', navigate: true } }), true);
   assert.equal(wasLured(base), false);
   assert.equal(safeToActOnSubject({ ...base, evidence: { location: 'cookie' } }), false);
+  // A link opened from an email or chat app says `none`, and only the engine knows it could be a lure.
+  const mailLink = { ...base, request: { ...base.request, site: 'none', navigate: true, lured: true }, evidence: { location: 'query' } };
+  assert.equal(wasLured(mailLink), true);
+  assert.equal(safeToActOnSubject(mailLink), false);
+  assert.equal(safeToActOnSubject({ ...base, request: { ...base.request, lured: true } }), false);
 });
 
 test('after an engine trap the rebuilt engine keeps every containment and starts a fresh chain', async () => {

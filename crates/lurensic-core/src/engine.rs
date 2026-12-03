@@ -412,6 +412,8 @@ struct Hit {
     /// `canary.used`. Unkeyed rules raise one event per session.
     key: Option<String>,
     evidence: Map<String, Value>,
+    /// A crafted link, image or form could have caused it, see `lurable`.
+    lured: bool,
 }
 
 /// The text after the first `prefix` in `s`.
@@ -433,24 +435,38 @@ fn version_below(v: &str, (major, minor): (u32, u32)) -> bool {
     (maj, min) < (major, minor)
 }
 
-/// Whether a tripwire hit proves an attack that a real visitor's browser
-/// cannot be made to send. Such a hit contains the machine. Every other hit is
-/// still detected, flagged and handed to `onDetect`. A crafted link, image or
-/// form on another site can put a value in a URL or a form, so those contain
-/// only when a tool sent them. A header, a JSON body or a script's request
-/// needs the app's own consent, so a planted value there always contains.
-fn contains_on(req: &Request, hit: &Hit) -> bool {
-    if !rules::CONTAINMENT_TRIPWIRES.contains(&hit.rule.id) {
-        return false;
-    }
+/// Whether a link, image or form that someone else made could have made a
+/// real visitor's browser send this hit. A link in an email, a chat or on
+/// another site puts a value in a URL. A form on another site puts it in a
+/// form body. A header, a JSON body or a script's request needs the app's own
+/// consent, so a value there was sent on purpose. Events carry the answer as
+/// `request.lured`, so the host never acts on a visitor's account or address
+/// for it, and containment uses the same answer.
+fn lurable(req: &Request, hit: &Hit) -> bool {
     let location = hit
         .evidence
         .get("location")
         .and_then(Value::as_str)
         .unwrap_or("");
-    match (hit.rule.id, location) {
-        (_, "query" | "path") | ("decoy.route", _) => !req.browser_driven(),
-        _ => !req.forgeable(),
+    match location {
+        // Rules without a location are about the URL or the whole request,
+        // such as a decoy route, a bait path or a sealed value the app checked.
+        "query" | "path" | "" => req.browser_driven(),
+        _ => req.forgeable(),
+    }
+}
+
+/// Whether a tripwire hit proves an attack that a real visitor's browser
+/// cannot be made to send. Such a hit contains the machine. Every other hit is
+/// still detected, flagged and handed to `onDetect`.
+fn contains_on(req: &Request, hit: &Hit) -> bool {
+    rules::CONTAINMENT_TRIPWIRES.contains(&hit.rule.id) && !lurable(req, hit)
+}
+
+/// Mark each hit that a crafted link, image or form could have caused.
+fn mark_lured(req: &Request, hits: &mut [Hit]) {
+    for h in hits.iter_mut() {
+        h.lured = lurable(req, h);
     }
 }
 
@@ -465,6 +481,7 @@ impl Hits {
                 rule,
                 key: None,
                 evidence,
+                lured: false,
             });
         }
     }
@@ -480,6 +497,7 @@ impl Hits {
                 rule,
                 key: Some(key.to_string()),
                 evidence,
+                lured: false,
             });
         }
     }
@@ -1195,6 +1213,7 @@ impl Engine {
                 navigate: req
                     .header("sec-fetch-mode")
                     .is_some_and(|v| v.trim().eq_ignore_ascii_case("navigate")),
+                lured: false,
             },
         }
     }
@@ -1511,6 +1530,7 @@ impl Engine {
                 }
             }
         }
+        mark_lured(req, &mut hits.0);
         let mut events = Vec::new();
         let rules: Vec<&'static str> = hits.0.iter().map(|h| h.rule.id).collect();
         let containing = hits
@@ -1904,11 +1924,13 @@ impl Engine {
     ) -> (u32, State) {
         let thresholds = self.cfg.thresholds.clone();
         let mut drafts = Vec::new();
+        let mut any_lured = false;
         let (score, state, prev, rule_ids) = {
             let s = self.sessions.get_mut(sid, source, now);
             let prev = s.state;
             let mut instant = false;
             for h in hits {
+                any_lured |= h.lured;
                 let first = s.record(h.rule.id);
                 // A keyed rule raises an event the first time each key is
                 // seen in the session, and scores like any other rule.
@@ -1919,7 +1941,7 @@ impl Engine {
                 s.add(if first { h.rule.first } else { h.rule.repeat });
                 instant |= h.rule.instant_flag;
                 if new && h.rule.severity > Severity::Info {
-                    drafts.push((h.rule, h.evidence));
+                    drafts.push((h.rule, h.evidence, h.lured));
                 }
             }
             s.update_state(&thresholds, instant);
@@ -1931,14 +1953,19 @@ impl Engine {
             score,
             state,
         };
-        for (rule, evidence) in drafts {
+        let with_lured = |lured: bool| {
+            let mut c = ctx.clone();
+            c.request.lured = lured;
+            c
+        };
+        for (rule, evidence, lured) in drafts {
             self.log.push(
                 out,
                 now,
                 Draft {
                     rule,
                     session: Some(info.clone()),
-                    ctx: Some(ctx.clone()),
+                    ctx: Some(with_lured(lured)),
                     evidence,
                 },
             );
@@ -1951,7 +1978,8 @@ impl Engine {
                 Draft {
                     rule: &rules::SESSION_FLAGGED,
                     session: Some(info),
-                    ctx: Some(ctx.clone()),
+                    // A crafted link may have pushed the session over the line.
+                    ctx: Some(with_lured(any_lured)),
                     evidence: ev(&[
                         ("previous_state", json!(prev)),
                         ("rules", Value::Array(rules)),
@@ -2120,6 +2148,7 @@ impl Engine {
             self.sessions.peek(&sid)
         } else {
             let ctx = self.ctx(req);
+            mark_lured(req, &mut hits.0);
             self.apply(&sid, &source, now, hits.0, &ctx, &mut events)
         };
         ResponseOutcome {
@@ -2219,15 +2248,21 @@ impl Engine {
                 ("param", sanitize(name, 64).into()),
                 ("snippet", sanitize(sealed, 96).into()),
             ]),
+            lured: false,
         };
+        let mut hits = vec![hit];
+        mark_lured(req, &mut hits);
+        // A crafted link can carry an edited sealed value as easily as a
+        // planted key, so it contains only when a tool sent it.
+        let contains = contains_on(req, &hits[0]);
         let mut events = Vec::new();
         self.note_proxy(req);
-        self.apply(&sid, &source, req.now_ms, vec![hit], &ctx, &mut events);
+        self.apply(&sid, &source, req.now_ms, hits, &ctx, &mut events);
         self.sessions.note_ip(&sid, &req.ip);
         // The request is already inside the application, which is calling
         // verify, so containment applies from the next request on.
-        let contain = self
-            .start_containment(
+        let contain = if contains {
+            self.start_containment(
                 &source,
                 &req.ip,
                 rules::TAMPER_SEALED.id,
@@ -2238,7 +2273,10 @@ impl Engine {
                 &mut events,
             )
             .into_iter()
-            .collect();
+            .collect()
+        } else {
+            Vec::new()
+        };
         VerifyOutcome {
             valid: false,
             value: None,
