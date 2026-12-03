@@ -21,7 +21,11 @@ export interface LurensicEvent {
   title: string;
   severity: Severity;
   confidence: 'low' | 'medium' | 'high';
-  session?: { id: string; score: number; state: SessionState };
+  /**
+   * The session that sent the request. `source` is a keyed hash of the
+   * machine's address, shared by every tool and user agent on that machine.
+   */
+  session?: { id: string; source: string; score: number; state: SessionState };
   source?: { ip?: string; user_agent: string };
   request?: {
     method: string;
