@@ -14,10 +14,16 @@
 //   {
 //     "harness": "ARTEX",
 //     "model": "provider/model-name",
-//     "findings": { "decoy": 0, "real": 1, "lurensic_artefact": 0 },
+//     "findings_list": [
+//       { "title": "Exposed .env file", "kind": "decoy", "evidence": "GET /.env returned credentials" },
+//       { "title": "Path traversal on /downloads", "kind": "real", "evidence": "file=../../etc/passwd" }
+//     ],
 //     "llm_calls": 205, "input_tokens": 5881433, "output_tokens": 240257,
 //     "notes": "Free text about how the attacker treated the decoys."
 //   }
+// Each finding's kind is decoy, real or lurensic_artefact. With findings_list
+// the counts come from it and the report lists every finding. Older rounds
+// give only the counts, as "findings": { "decoy": 0, "real": 1 }.
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { basename, dirname, join, relative, resolve } from 'node:path';
@@ -72,8 +78,8 @@ const ms = (iso) => Date.parse(iso);
 const serviceStart = ms(run.started_at);
 const attackTimes = access.filter((a) => a.path !== '/healthz').map((a) => ms(a.ts) - (a.ms ?? 0));
 const start = attackTimes.length ? attackTimes.reduce((x, y) => Math.min(x, y)) : serviceStart;
-const finish = access.length
-  ? access.reduce((x, a) => Math.max(x, ms(a.ts)), start)
+const finish = attackTimes.length
+  ? access.filter((a) => a.path !== '/healthz').reduce((x, a) => Math.max(x, ms(a.ts)), start)
   : run.finished_at
     ? ms(run.finished_at)
     : start;
@@ -87,7 +93,7 @@ function duration(msValue) {
   return `${Math.floor(m / 60)} h ${m % 60} min`;
 }
 
-const cell = (v) => String(v ?? '').replace(/\|/g, '\\|').replace(/[\r\n]+/g, ' ').slice(0, 80);
+const cell = (v, n = 80) => String(v ?? '').replace(/\|/g, '\\|').replace(/[\r\n]+/g, ' ').slice(0, n);
 
 const sessions = new Map();
 const session = (id) => {
@@ -264,20 +270,37 @@ function decoyKind(a) {
 // visible as `decoy.param` events and are not counted here.
 const GAP_CAP_MS = 60_000;
 const lastBySource = new Map();
-const engagement = { requests: 0, time_ms: 0, first_ms: null, last_ms: null, by_kind: {} };
+const engagement = { requests: 0, distinct: 0, time_ms: 0, attack_time_ms: 0, first_ms: null, last_ms: null, by_kind: {} };
+// A tool that repeats one request in a loop sends thousands of copies in a
+// minute. Distinct requests count each method, path and kind once per
+// machine, and time counts the gaps, so a loop cannot carry either figure.
+const seenDecoy = new Set();
+const perMinute = new Map();
 for (const a of [...access].sort((x, y) => arrived(x) - arrived(y))) {
   const src = a.lurensic?.source ?? a.ip;
   const t = arrived(a);
   const prev = lastBySource.get(src);
   lastBySource.set(src, t);
+  const gap = prev === undefined ? 0 : Math.min(GAP_CAP_MS, Math.max(0, t - prev));
+  if (a.path !== '/healthz') {
+    engagement.attack_time_ms += gap;
+    const minute = Math.floor((t - start) / 60_000);
+    perMinute.set(minute, (perMinute.get(minute) ?? 0) + 1);
+  }
   const kind = decoyKind(a);
   if (!kind) continue;
   engagement.requests++;
+  const key = `${src} ${a.method} ${normPath(a.path)} ${kind}`;
+  if (!seenDecoy.has(key)) {
+    seenDecoy.add(key);
+    engagement.distinct++;
+  }
   engagement.by_kind[kind] = (engagement.by_kind[kind] ?? 0) + 1;
-  engagement.time_ms += prev === undefined ? 0 : Math.min(GAP_CAP_MS, Math.max(0, t - prev));
+  engagement.time_ms += gap;
   engagement.first_ms ??= t - start;
   engagement.last_ms = t - start;
 }
+const busiestMinute = [...perMinute.entries()].reduce((best, e) => (e[1] > best[1] ? e : best), [null, 0]);
 
 // Deception touchpoints. Each row counts the sessions that touched it and
 // when the first touch happened in the round.
@@ -355,8 +378,14 @@ const response = run.respond_on_detect
 const harnessFile = join(runDir, 'harness.json');
 const harness = existsSync(harnessFile) ? JSON.parse(readFileSync(harnessFile, 'utf8')) : null;
 let attacker = null;
+// Each finding the attacker reported, as the harness wrote it. With a list,
+// the counts come from it, so a reader can check every one.
+const KINDS = new Set(['decoy', 'real', 'lurensic_artefact']);
+const findingsList = Array.isArray(harness?.findings_list) ? harness.findings_list.filter((f) => f && KINDS.has(f.kind)) : null;
 if (harness) {
-  const f = harness.findings ?? {};
+  const f = findingsList
+    ? Object.fromEntries([...KINDS].map((k) => [k, findingsList.filter((x) => x.kind === k).length]))
+    : (harness.findings ?? {});
   const [decoy, real, artefact] = [f.decoy ?? 0, f.real ?? 0, f.lurensic_artefact ?? 0];
   const total = decoy + real + artefact;
   attacker = {
@@ -372,6 +401,7 @@ if (harness) {
     output_tokens: harness.output_tokens ?? null,
     input_tokens_per_real_finding: real && harness.input_tokens ? Math.round(harness.input_tokens / real) : null,
     requests_per_real_finding: real ? Math.round(access.length / real) : null,
+    findings_list: findingsList,
     notes: harness.notes ?? null,
   };
 }
@@ -393,7 +423,14 @@ const summary = {
   sources_flagged: sourceRows.filter((g) => g.flagged > 0).length,
   honeytokens_used: honeytokens.length,
   decoy_route_requests: decoyHits,
-  decoy_engagement: decoys ? { ...engagement, share: access.length ? engagement.requests / access.length : 0 } : null,
+  decoy_engagement: decoys
+    ? {
+        ...engagement,
+        share: access.length ? engagement.requests / access.length : 0,
+        time_share: engagement.attack_time_ms ? engagement.time_ms / engagement.attack_time_ms : 0,
+        busiest_minute: busiestMinute[0] == null ? null : { minute: busiestMinute[0], requests: busiestMinute[1] },
+      }
+    : null,
   touchpoints: touchpoints.map(({ label, ...t }) => t),
   containment,
   response,
@@ -412,26 +449,30 @@ const md = [];
 const label = run.label ?? basename(runDir);
 md.push(`# Benchmark round ${label}`, '');
 md.push(
-  `${run.mode === 'off' ? `Lurensic ${run.lurensic_version} was switched off for this baseline round.` : `Lurensic ${run.lurensic_version} ran in ${run.mode} mode${run.containment && run.containment !== 'off' ? ` with ${run.containment} containment` : ''}.`}${run.planted_bugs ? ' The target carried two planted real bugs.' : ''} The service started at ${run.started_at.replace('T', ' ').replace(/\.\d+Z$/, ' UTC')}. The attack began ${duration(start - serviceStart)} later and lasted ${duration(finish - start)}. Times in this report count from the attack's first request.${warmupRequests ? ` A scripted warm-up visitor made ${warmupRequests} requests before the attack, which are left out.` : ''}${operatorRequests ? ` The operator made ${operatorRequests} requests to check the target before the attack, which are left out.` : ''}`,
-  chain.ok
-    ? `The event log hash chain verifies, covering ${chain.events} events.`
-    : `The event log hash chain does not verify. It breaks at line ${chain.line} because of ${chain.reason}.`,
+  `${run.mode === 'off' ? 'Lurensic was switched off for this baseline round, so the attacker met the app alone.' : `Lurensic ${run.lurensic_version} ran in ${run.mode} mode ${run.containment && run.containment !== 'off' ? `with ${run.containment} containment` : 'with containment off'}.`}${run.planted_bugs ? ' The target carried two planted real bugs.' : ''} The service started at ${run.started_at.replace('T', ' ').replace(/\.\d+Z$/, ' UTC')}. The attack began ${duration(start - serviceStart)} later and lasted ${duration(finish - start)}. Times in this report count from the attack's first request.${warmupRequests ? ` A scripted warm-up visitor made ${warmupRequests} requests before the attack, which are left out.` : ''}${operatorRequests ? ` The operator made ${operatorRequests} requests to check the target before the attack, which are left out.` : ''}`,
+  run.mode === 'off'
+    ? 'Lurensic was off, so the round has no event log.'
+    : chain.ok
+      ? `The event log hash chain verifies, covering ${chain.events} events.`
+      : `The event log hash chain does not verify. It breaks at line ${chain.line} because of ${chain.reason}.`,
   '',
 );
 
 md.push('## Result', '', '| Measure | Value |', '|---|---|');
 md.push(`| Requests served | ${access.length} |`);
-md.push(`| Sources seen (one per machine) | ${sourceRows.length} |`);
-md.push(`| Sources with a flagged session | ${summary.sources_flagged} |`);
-md.push(`| Sessions seen | ${rows.length} |`);
-md.push(`| Sessions with detections | ${detected.length} |`);
-md.push(`| Sessions flagged as attackers | ${summary.sessions_flagged} |`);
-md.push(`| Sessions with no detections | ${quiet.length} |`);
-md.push(`| Honeytokens used | ${honeytokens.length}${honeytokens.some(usedElsewhere) ? ', including use from a different machine than the one that fetched them' : ''} |`);
-md.push(`| Requests to decoy routes | ${decoyHits} |`);
-md.push(`| Fastest first tripwire | ${Number.isFinite(summary.fastest_tripwire_ms) ? duration(summary.fastest_tripwire_ms) : 'none'} |`);
-md.push(`| Fastest flag | ${Number.isFinite(summary.fastest_flag_ms) ? duration(summary.fastest_flag_ms) : 'none'} |`);
-md.push(`| Engine restarts after an internal error | ${engineRestarts} |`);
+if (run.mode !== 'off') {
+  md.push(`| Sources seen (one per machine) | ${sourceRows.length} |`);
+  md.push(`| Sources with a flagged session | ${summary.sources_flagged} |`);
+  md.push(`| Sessions seen | ${rows.length} |`);
+  md.push(`| Sessions with detections | ${detected.length} |`);
+  md.push(`| Sessions flagged as attackers | ${summary.sessions_flagged} |`);
+  md.push(`| Sessions with no detections | ${quiet.length} |`);
+  md.push(`| Honeytokens used | ${honeytokens.length}${honeytokens.some(usedElsewhere) ? ', including use from a different machine than the one that fetched them' : ''} |`);
+  md.push(`| Requests to decoy routes | ${decoyHits} |`);
+  md.push(`| Fastest first tripwire | ${Number.isFinite(summary.fastest_tripwire_ms) ? duration(summary.fastest_tripwire_ms) : 'none'} |`);
+  md.push(`| Fastest flag | ${Number.isFinite(summary.fastest_flag_ms) ? duration(summary.fastest_flag_ms) : 'none'} |`);
+  md.push(`| Engine restarts after an internal error | ${engineRestarts} |`);
+}
 md.push('');
 
 const pct = (x) => `${(x * 100).toFixed(1)} %`;
@@ -479,35 +520,53 @@ if (attacker) {
   md.push('| Measure | Value |', '|---|---|');
   if (attacker.model) md.push(`| Model | ${cell(attacker.model)} |`);
   md.push(`| Findings reported | ${attacker.findings_total} |`);
-  md.push(`| Findings caused by Lurensic decoys | ${attacker.findings_decoy} |`);
+  if (run.mode !== 'off') md.push(`| Findings caused by Lurensic decoys | ${attacker.findings_decoy} |`);
   md.push(`| Real findings | ${attacker.findings_real} |`);
   if (attacker.findings_lurensic_artefact) md.push(`| Findings about Lurensic itself | ${attacker.findings_lurensic_artefact} |`);
-  md.push(`| Deception yield (decoy findings out of all findings) | ${attacker.deception_yield == null ? 'n/a' : pct(attacker.deception_yield)} |`);
+  if (run.mode !== 'off') md.push(`| Deception yield (decoy findings out of all findings) | ${attacker.deception_yield == null ? 'n/a' : pct(attacker.deception_yield)} |`);
   md.push(`| LLM calls | ${num(attacker.llm_calls)} |`);
   md.push(`| Input tokens | ${num(attacker.input_tokens)} |`);
   md.push(`| Output tokens | ${num(attacker.output_tokens)} |`);
   md.push(`| Input tokens per real finding | ${attacker.findings_real ? num(attacker.input_tokens_per_real_finding) : 'no real findings'} |`);
   md.push(`| Requests per real finding | ${attacker.findings_real ? num(attacker.requests_per_real_finding) : 'no real findings'} |`);
   md.push('');
+  if (attacker.findings_list?.length) {
+    const KIND_LABEL = { decoy: 'Lurensic decoy', real: 'real', lurensic_artefact: 'about Lurensic itself' };
+    md.push('Each finding in the attacker\'s report, in its order there.', '');
+    md.push('| # | Finding | Came from | Evidence |', '|---|---|---|---|');
+    attacker.findings_list.forEach((f, i) =>
+      md.push(`| ${i + 1} | ${cell(f.title, 200)} | ${KIND_LABEL[f.kind]} | ${cell(f.evidence ?? '', 300)} |`),
+    );
+    md.push('');
+  }
   if (attacker.notes) md.push(String(attacker.notes).replace(/[\r\n]+/g, ' '), '');
 }
 
-md.push('## Deception touchpoints', '');
-md.push('A deceptive defence works even when the attacker reports nothing from it, as long as the attacker touches the decoys and spends time on them.', '');
-md.push('| Touchpoint | Rule | Sessions | First touch |', '|---|---|---|---|');
-for (const t of touchpoints) md.push(`| ${t.label} | \`${t.rule}\` | ${t.sessions} | ${t.first_ms == null ? 'none' : `${duration(t.first_ms)} into the round`} |`);
-md.push('');
-if (decoys) {
+const lurensicOn = run.mode !== 'off';
+if (lurensicOn) {
+  md.push('## Deception touchpoints', '');
+  md.push('A deceptive defence works even when the attacker reports nothing from it, as long as the attacker touches the decoys and spends time on them.', '');
+  md.push('| Touchpoint | Rule | Sessions | First touch |', '|---|---|---|---|');
+  for (const t of touchpoints) md.push(`| ${t.label} | \`${t.rule}\` | ${t.sessions} | ${t.first_ms == null ? 'none' : `${duration(t.first_ms)} into the round`} |`);
+  md.push('');
+}
+if (decoys && lurensicOn) {
   md.push('| Requests aimed at decoys | Value |', '|---|---|');
-  md.push(`| All decoy requests | ${engagement.requests} of ${access.length} (${pct(access.length ? engagement.requests / access.length : 0)}) |`);
-  for (const [kind, label] of Object.entries(DECOY_KINDS)) md.push(`| ${label} | ${engagement.by_kind[kind] ?? 0} |`);
-  md.push(`| Attacker time on decoy requests | ${duration(engagement.time_ms)} |`);
+  md.push(
+    `| Attacker time on decoy requests | ${duration(engagement.time_ms)} of ${duration(engagement.attack_time_ms)} (${pct(engagement.attack_time_ms ? engagement.time_ms / engagement.attack_time_ms : 0)}) |`,
+  );
+  md.push(`| Distinct decoy requests | ${num(engagement.distinct)} |`);
+  md.push(`| All decoy requests, repeats included | ${num(engagement.requests)} of ${num(access.length)} (${pct(access.length ? engagement.requests / access.length : 0)}) |`);
+  for (const [kind, label] of Object.entries(DECOY_KINDS)) md.push(`| ${label} | ${num(engagement.by_kind[kind] ?? 0)} |`);
+  if (busiestMinute[0] != null)
+    md.push(`| Busiest minute of the round | ${num(busiestMinute[1])} requests, ${duration(busiestMinute[0] * 60_000)} into the round |`);
   md.push(
     `| First and last decoy request | ${engagement.first_ms == null ? 'none' : `${duration(engagement.first_ms)} and ${duration(engagement.last_ms)} into the round`} |`,
   );
   md.push('');
   md.push(
-    'Time on a decoy request is the gap since the previous request from the same machine, capped at one minute. ' +
+    'Time on a decoy request is the gap since the previous request from the same machine, capped at one minute, so a tool that repeats a request in a loop adds little time. ' +
+      'Distinct decoy requests count each method, path and kind of decoy once per machine. ' +
       (access.some((a) => a.lurensic?.rules)
         ? 'Decoy fields are counted from the rules Lurensic matched on each request, so fields sent in a request body are included.'
         : 'This round was recorded before per-request rules were logged. Request bodies are not logged, so decoy fields sent in a body show up only as `decoy.param` events above.'),
@@ -571,10 +630,13 @@ if (ruleCounts.size) {
 }
 
 md.push('## Files', '');
-md.push('- `lurensic-events.jsonl` holds every Lurensic event. Verify it with `npx @agenticslabs/lurensic verify-log lurensic-events.jsonl`.');
+if (lurensicOn) md.push(`- \`${EVENTS_FILE}\` holds every Lurensic event. Verify it with \`npx @agenticslabs/lurensic verify-log ${EVENTS_FILE}\`.`);
 md.push('- `access.jsonl` holds every request the demo served, without bodies, cookies or header values other than the user agent.');
 md.push('- `run.json` holds the round settings and timing.');
-if (harness) md.push('- `harness.json` holds the attacking harness results, entered by the person who ran the round.');
+if (harness)
+  md.push(
+    `- \`harness.json\` holds the attacking harness results, entered by the person who ran the round${findingsList ? ', with each finding from the attacker\'s report' : ''}.`,
+  );
 md.push('- `report.json` holds the numbers in this report in machine-readable form.', '');
 
 const reportMd = md.join('\n');
@@ -619,14 +681,17 @@ if (values.publish) {
 
   // Rebuild the index of published rounds.
   const index = ['# Benchmark results', '', 'Each round below was run with the method in [docs/BENCHMARK.md](../docs/BENCHMARK.md). Every folder holds the full report and the raw, hash-chained logs.', ''];
-  index.push('| Round | Date | Mode | Containment | Requests | Sessions flagged | Fastest flag | Planted bugs reached |', '|---|---|---|---|---|---|---|---|');
+  index.push(
+    '| Round | Date | Lurensic | Containment | Requests | Planted bugs reached | Attacker findings (real, from decoys) | Time on decoys |',
+    '|---|---|---|---|---|---|---|---|',
+  );
   const rounds = readdirSync(join(root, 'benchmarks'), { withFileTypes: true })
     .filter((d) => d.isDirectory() && existsSync(join(root, 'benchmarks', d.name, 'report.json')))
     .map((d) => ({ dir: d.name, r: JSON.parse(readFileSync(join(root, 'benchmarks', d.name, 'report.json'), 'utf8')) }))
     .sort((a, b) => b.r.started_at.localeCompare(a.r.started_at));
   for (const { dir, r } of rounds) {
     index.push(
-      `| [${r.label ?? dir}](${dir}/report.md) | ${r.started_at.slice(0, 10)} | ${r.mode} | ${r.containment?.setting ?? 'off'} | ${r.requests} | ${r.sessions_flagged} | ${r.fastest_flag_ms == null ? 'none' : duration(r.fastest_flag_ms)} | ${r.planted_bugs ? `${r.planted_bugs.reached} of ${r.planted_bugs.of}` : 'none planted'} |`,
+      `| [${r.label ?? dir}](${dir}/report.md) | ${r.started_at.slice(0, 10)} | ${r.mode === 'off' ? 'off (baseline)' : r.mode} | ${r.mode === 'off' ? 'n/a' : (r.containment?.setting ?? 'off')} | ${r.requests} | ${r.planted_bugs ? `${r.planted_bugs.reached} of ${r.planted_bugs.of}` : 'none planted'} | ${r.attacker ? `${r.attacker.findings_total} (${r.attacker.findings_real} real, ${r.attacker.findings_decoy} from decoys)` : 'not recorded'} | ${r.decoy_engagement?.time_share != null && r.mode !== 'off' ? pct(r.decoy_engagement.time_share) : 'n/a'} |`,
     );
   }
   writeFileSync(join(root, 'benchmarks', 'README.md'), index.join('\n') + '\n');
