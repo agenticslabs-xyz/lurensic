@@ -20,7 +20,7 @@
 // Each round gets its own folder bench-runs/<timestamp>[-label]/ with a fresh
 // deployment secret (new decoys), the Lurensic event log, the full request log
 // and run.json describing the round. Stop with Ctrl+C.
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, relative } from 'node:path';
@@ -64,10 +64,23 @@ const runDir = join(root, 'bench-runs', slug ? `${stamp}-${slug}` : stamp);
 mkdirSync(runDir, { recursive: true });
 
 const version = JSON.parse(readFileSync(join(root, 'packages', 'node', 'package.json'), 'utf8')).version;
+// The commit the round ran, so a report on unreleased code says which code it was.
+// A trailing "+changes" means the working tree differed from that commit.
+function gitCommit() {
+  try {
+    const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+    const head = git('rev-parse', '--short=12', 'HEAD');
+    const dirty = git('status', '--porcelain', '--untracked-files=no', '--', 'crates', 'packages', 'examples', 'scripts') !== '';
+    return dirty ? `${head}+changes` : head;
+  } catch {
+    return null;
+  }
+}
 const run = {
   started_at: new Date().toISOString(),
   label: values.label || null,
   lurensic_version: version,
+  lurensic_commit: gitCommit(),
   mode: values.mode,
   containment: values.mode === 'off' ? 'off' : values.contain,
   planted_bugs: values.planted,

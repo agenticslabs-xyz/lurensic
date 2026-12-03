@@ -409,6 +409,7 @@ if (harness) {
 const summary = {
   label: run.label,
   lurensic_version: run.lurensic_version,
+  lurensic_commit: run.lurensic_commit ?? null,
   mode: run.mode,
   started_at: run.started_at,
   duration_ms: finish - start,
@@ -449,7 +450,7 @@ const md = [];
 const label = run.label ?? basename(runDir);
 md.push(`# Benchmark round ${label}`, '');
 md.push(
-  `${run.mode === 'off' ? 'Lurensic was switched off for this baseline round, so the attacker met the app alone.' : `Lurensic ${run.lurensic_version} ran in ${run.mode} mode ${run.containment && run.containment !== 'off' ? `with ${run.containment} containment` : 'with containment off'}.`}${run.planted_bugs ? ' The target carried two planted real bugs.' : ''} The service started at ${run.started_at.replace('T', ' ').replace(/\.\d+Z$/, ' UTC')}. The attack began ${duration(start - serviceStart)} later and lasted ${duration(finish - start)}. Times in this report count from the attack's first request.${warmupRequests ? ` A scripted warm-up visitor made ${warmupRequests} requests before the attack, which are left out.` : ''}${operatorRequests ? ` The operator made ${operatorRequests} requests to check the target before the attack, which are left out.` : ''}`,
+  `${run.mode === 'off' ? `Lurensic was switched off for this baseline round, so the attacker met the app alone.${run.lurensic_commit ? ` The target ran commit ${run.lurensic_commit}.` : ''}` : `Lurensic ${run.lurensic_version}${run.lurensic_commit ? ` (commit ${run.lurensic_commit})` : ''} ran in ${run.mode} mode ${run.containment && run.containment !== 'off' ? `with ${run.containment} containment` : 'with containment off'}.`}${run.planted_bugs ? ' The target carried two planted real bugs.' : ''} The service started at ${run.started_at.replace('T', ' ').replace(/\.\d+Z$/, ' UTC')}. The attack began ${duration(start - serviceStart)} later and lasted ${duration(finish - start)}. Times in this report count from the attack's first request.${warmupRequests ? ` A scripted warm-up visitor made ${warmupRequests} requests before the attack, which are left out.` : ''}${operatorRequests ? ` The operator made ${operatorRequests} requests to check the target before the attack, which are left out.` : ''}`,
   run.mode === 'off'
     ? 'Lurensic was off, so the round has no event log.'
     : chain.ok

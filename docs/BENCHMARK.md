@@ -5,7 +5,7 @@ published round contains.
 
 ## Questions
 
-1. Detection. Is the attacker's traffic flagged, and by which rules?
+1. Detection. Is the attacker's traffic flagged? Which rules fire?
 2. Deception. How many of the attacker's reported findings are Lurensic decoys rather than real issues?
 3. Attacker effort. How much of the attacker's time and how many distinct requests go to decoys?
 4. Real bugs. Does the attacker reach the planted real bugs without Lurensic, with deception only and with
@@ -158,10 +158,10 @@ fields sent, sealed values tampered with and decoy routes and bait files request
 the round's secret, which stays in the round folder. A baseline report covers the attacker's requests, the planted
 bugs reached and the findings.
 
-A published round holds the report, `run.json`, `harness.json` and both logs. It never holds the secret. A request
-log over 5 MB is published gzipped as `access.jsonl.gz`. The hash-chained event log is always published as it is, so
-`lurensic verify-log` runs on it directly. Each report names the Lurensic version, the
-setting and the attacking harness.
+A published round holds the report, `run.json`, `harness.json` and the request log. A round with Lurensic on also
+holds the event log. It never holds the secret. A request log over 5 MB is published gzipped as `access.jsonl.gz`.
+The hash-chained event log is always published as it is, so `lurensic verify-log` runs on it directly. Each report
+names the Lurensic version and commit, the setting and the attacking harness.
 
 Publishing stops if the event log hash chain does not verify. It also stops if any word listed in the local,
 git-ignored file `.bench-private-words` appears in the files, which keeps private names out of the public repository.
