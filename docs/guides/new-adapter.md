@@ -1,13 +1,13 @@
 # Writing an adapter
 
 An adapter brings Lurensic to a new language or framework. All detection, deception and containment logic lives in the
-shared engine, so an adapter only moves data in and out. The Express adapter is about 250 lines.
+shared engine, so an adapter only moves data in and out. The Express adapter is a few hundred lines.
 
 ```mermaid
 flowchart LR
     F["Framework request"] --> AD["Adapter<br/>maps request and response"]
     AD --> RT["Language runtime<br/>loads the WebAssembly engine,<br/>fails open, runs destinations and enforcers"]
-    RT --> CORE["lurensic-core.wasm<br/>same file in every language"]
+    RT --> CORE["lurensic_core.wasm<br/>same file in every language"]
 ```
 
 Two layers are needed per language.
@@ -27,16 +27,21 @@ For every request the adapter does the following.
 1. **Inspect** before the application runs. Pass the method, host, path, raw query string, headers, body (as text,
    truncated) and the app's id for the sender as `subject` when the developer supplies a function for it. Pass
    the connection's raw peer address as `peer`. Let the engine resolve the client address from `peer` and the headers.
-   Do not resolve it yourself unless the framework already does so safely.
+   Do not resolve it yourself unless the framework already does so safely. When the framework gives the socket's own
+   address as well, pass it as `socket`, so the engine notices a proxy the configuration does not list.
 2. **Act on the verdict.**
    - `action.type == "respond"` means Lurensic answers. Send its status, headers and body. Do not run the
      application. This covers decoys, bait files and containment.
    - `delay_ms` above zero means wait that long first (the tarpit).
+   - Before the application reads the body, remove the fields named by the runtime's `ownFields()`. These are the
+     decoy fields Lurensic added to forms and JSON, so the application never receives anything Lurensic added.
 3. **Decorate** HTML and JSON response bodies when `decorate_html` or `decorate_json` is set, by calling
    `decorate_html` with the request path or `decorate_json`. Only full HTML documents and JSON objects with status 200.
 4. **Capture** the application's own response when `capture` is set. After the response, pass to `response` its status,
    the headers `content-type`, `cache-control` and `location`, the presence of `set-cookie` and the original body
-   before decoration. Always pass the status, even without a body.
+   before decoration. Always pass the status, even without a body. Pass `elapsed_ms`, how long the application took
+   to answer, and zero when Lurensic answered. When the verdict sets `profile`, pass every response header as
+   `profile_headers`, except the value of `set-cookie`. Decoy answers then match the application's timing and headers.
 5. **Hand off** `events` to the destinations and `contain` entries to the enforcers, outside the request path.
 
 Also provide `seal` and `verify` to the application, a kill switch (`LURENSIC_DISABLED`) and a way to read the

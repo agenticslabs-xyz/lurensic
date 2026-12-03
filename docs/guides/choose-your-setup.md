@@ -313,7 +313,7 @@ const redis = new Cluster([{ host: process.env.REDIS_HOST, port: 6379 }], {
   dnsLookup: (address, callback) => callback(null, address),
   redisOptions: { tls: {} },
 });
-app.use(lurensic({ store: redis }));
+app.use(lurensic({ containment: true, store: redis }));
 ```
 
 A function in a VPC reaches the internet only through a NAT gateway, so a webhook destination needs one there.
@@ -515,7 +515,7 @@ for any particular platform.
 
 ```js
 import { Redis } from '@upstash/redis';
-app.use(lurensic({ store: Redis.fromEnv() }));
+app.use(lurensic({ containment: true, store: Redis.fromEnv() }));
 ```
 
 **What it stores.** One entry per contained machine. The key is a keyed hash of the machine's address, so the store's

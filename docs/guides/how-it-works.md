@@ -52,11 +52,13 @@ flowchart TB
 
 | Type | Examples | Effect |
 |---|---|---|
-| Tripwires | a planted credential used, a decoy field changed, a decoy route called, a sealed ID forged | The session is flagged at once. With containment on, the machine is cut off. |
+| Tripwires | a planted credential used, a decoy field changed, a decoy route called, a sealed ID forged | The session is flagged at once. With containment on, these four cut the machine off. |
 | Signals | SQL injection, XSS, traversal and other payloads, scanner user agents, bursts of 404s or failed logins | Points add up to a score. 30 makes a session suspicious, 70 flags it. |
 
 Real visitors cannot touch a tripwire by accident. Each one is an action only an attacker takes, which is why
-tripwires can start containment and signals by default cannot.
+tripwires can start containment and signals by default cannot. An attacker can still send a visitor a crafted link
+that carries a planted key or a decoy route. Lurensic reports that request with `request.lured` and never contains
+for it. The tool that sends a planted value itself is still contained.
 
 ## Deception
 

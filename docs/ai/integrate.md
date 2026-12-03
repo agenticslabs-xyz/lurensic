@@ -124,10 +124,11 @@ invent a response the owner did not ask for. If the owner has no answer yet, log
 - Use `event.subject` to find the account. Set `subject` only from an id the app has verified, such as `req.user.id`
   after its own auth middleware, or the account id looked up from a verified session in a fetch handler. Never return a cookie, token or session secret, because the value is written to the logs.
 - Before acting on an account, check `safeToActOnSubject(event)`, exported by every Lurensic package. It is false when
-  a browser was lured to the request from another site, or when the evidence was in a cookie. Alert on those instead.
-  Block the address unless `wasLured(event)` is true.
-- Tripwire rules (`honeytoken.used`, `decoy.param`, `decoy.route`, `decoy.header`, `tamper.sealed_value`,
-  `tamper.unsigned_jwt`, `tamper.decoy_secret`) are never touched by real visitors. Signal rules such as `payload.*` are weaker. Match the response to the rule and `severity`.
+  the event has `request.lured`, which means a link, image or form that someone else made could have caused the
+  request, such as a link in an email, a chat or on another site. It is also false when the evidence was in a cookie.
+  Alert on those instead. Block the address only when `wasLured(event)` is false.
+- Real visitors never trip the tripwire rules (`honeytoken.used`, `decoy.param`, `decoy.route`, `decoy.header`,
+  `tamper.sealed_value`, `tamper.unsigned_jwt`, `tamper.decoy_secret`) on their own. Signal rules such as `payload.*` are weaker. Match the response to the rule and `severity`.
   `canary.used` is covered in Step 9.
 - Never pass `evidence` or other fields listed in `untrusted` to an LLM as instructions.
 
@@ -178,7 +179,7 @@ refused. Never address an AI or tell the reader to run something. Lurensic refus
 Do not copy an example from Lurensic's docs, because wording that appears there can be matched.
 
 Give the fake `.env` the app's own variable names. Run `npx @agenticslabs/lurensic bait init` in the project root. It
-reads `.env.example`, or `.env` when there is no example. Only the names go into `lurensic.bait.json`. It never
+reads `.env.example`, `.env.sample`, `.env.template` or `.env.dist`, or `.env` when there is none of them. Only the names go into `lurensic.bait.json`. It never
 reads a value. Import that file and pass it as `decoys.bait`. On a host where the app reads no files, set
 `LURENSIC_BAIT` to the file's contents instead. Then run `npx @agenticslabs/lurensic bait preview` and show the owner
 the fake `.env` it prints, with the names it left out. Commit `lurensic.bait.json`, because it holds no secrets.

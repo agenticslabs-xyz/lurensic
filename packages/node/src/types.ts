@@ -311,7 +311,8 @@ export interface LurensicOptions {
     json?: boolean;
     /**
      * The decoy field as a hidden input in POST forms (protect mode). Default false.
-     * Your form handlers then receive one extra field, so enable it only if they ignore unknown fields.
+     * Lurensic removes the field from URL-encoded and JSON bodies before your handlers read them. A multipart
+     * form, or a body parser mounted after Lurensic in Express, still carries it.
      */
     forms?: boolean;
     /** Fake `.env`, `.git/config`, `.aws/credentials`, `.npmrc` and a database dump such as `/backup.sql` (protect mode). Default true. */

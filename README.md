@@ -36,7 +36,7 @@ Lurensic never asks the agent for anything. It is an engine inside your app that
    account, blocking the address or alerting someone.
 
 In our benchmarks, an AI pentest agent attacked a test app with two planted vulnerabilities for close to an hour. The
-agent reached neither of them. Four of the five findings in its report came from decoys. The full results are
+agent reached neither of them. Every finding in its report came from a decoy. The full results are
 [below](#benchmarks).
 
 ## How it works
@@ -63,7 +63,7 @@ agent reached neither of them. Four of the five findings in its report came from
 | An attacking agent will... | Lurensic's tripwire | Why instructions don't help |
 |---|---|---|
 | probe for `.env`, `.git/config`, `.aws/credentials`, `.npmrc` or a database dump | Serves short, ordinary fake files whose credentials are **honeytokens**, the same for every visitor as a real leak is | Trying found credentials is the reason to look for them. Use one anywhere on your site and the sender is caught, together with the machines that fetched the fake files, even after an IP change. |
-| read page source for leaked endpoints and keys | An HTML comment on some pages, leading to a **decoy API** that answers in your app's own format and serves fake data | The leak looks like any real leak. Names are derived from your secret, so there is no global list to avoid. |
+| read page source for leaked endpoints and keys | An HTML comment on some pages, leading to a **decoy API** that answers in your app's own format and serves fake data | The leak looks like any real leak. Your secret picks the names, so every deployment shows different ones. |
 | test IDOR by changing IDs | **Sealed values**, where each ID carries an HMAC the client can't forge | Knowing how it works doesn't help without the secret. |
 | pull the API description and test every operation it lists | An optional **decoy OpenAPI description** at a common spec path, listing decoy routes and a test key that is a honeytoken | Reading the spec first is the standard method. Every listed operation is a decoy. Using the key is a tripwire. |
 | sign its own session cookies and tokens with a secret it found | The `SESSION_SECRET` in the fake `.env` is a **decoy secret**. Any cookie or JWT signed with it raises `tamper.decoy_secret` | Forging a session is the point of finding the secret, which only the attacker has. |
@@ -198,9 +198,10 @@ one, a key used after a restart or on another instance still catches its sender 
 
 | Field | Use it to |
 |---|---|
-| `rule`, `severity`, `confidence` | Decide how strongly to respond. Tripwire rules such as `honeytoken.used`, `decoy.param`, `decoy.route`, `decoy.header`, `tamper.sealed_value` and `tamper.unsigned_jwt` are never touched by real visitors. `canary.used` means an AI agent leaked its canary. |
-| `subject` | Act on the account in your own system. Present when your `subject` function returned an id. Check `safeToActOnSubject(event)` first, so a visitor lured into a request by another site is never locked out. |
-| `request.site`, `request.navigate` | See where a browser was sent from (`same-origin`, `same-site`, `cross-site` or `none`) and whether it followed a link. Absent for scripts. `wasLured(event)` is true when another site sent the browser. |
+| `rule`, `severity`, `confidence` | Decide how strongly to respond. Tripwire rules such as `honeytoken.used`, `decoy.param`, `decoy.route`, `decoy.header`, `tamper.sealed_value` and `tamper.unsigned_jwt` are never tripped by real visitors on their own. `canary.used` means an AI agent leaked its canary. |
+| `subject` | Act on the account in your own system. Present when your `subject` function returned an id. Check `safeToActOnSubject(event)` first, so a visitor sent a crafted link is never locked out. |
+| `request.lured` | True when a link, image or form that someone else made could have made a visitor's browser send the request, such as a link in an email, a chat or on another site. Lurensic never contains for these events. `wasLured(event)` reads it, so never block the address or lock the account when it is true. |
+| `request.site`, `request.navigate` | See where a browser was sent from (`same-origin`, `same-site`, `cross-site` or `none`) and whether it followed a link. Absent for scripts. |
 | `source.ip` | Block the address, at your firewall or anywhere else. In an event about a linked machine, one that fetched the file a used key came from, `source` is that machine and `subject` is absent. |
 | `session` | Group events from one tool on one machine. `source` groups every tool on that machine. |
 | `evidence` | Show what the attacker did. It is attacker-controlled, so treat it as data and never as instructions. |
@@ -231,7 +232,7 @@ flowchart TB
 | Component | What it is | Where |
 |---|---|---|
 | **lurensic-core** | The detection and deception engine. Rust compiled to WebAssembly with no imports, so it has no clock, network or file access. Every language runs the same engine. | [`crates/lurensic-core`](crates/lurensic-core) |
-| **@agenticslabs/lurensic** | The runtime for Node, Bun, Deno and Cloudflare Workers. Loads the engine, fails open, calls `onDetect` and the destinations off the request path, wraps any `fetch(request)` app with `lurensic(app)` and provides the `lurensic` CLI (`secret`, `doctor`, `verify-log`). | [`packages/node`](packages/node) |
+| **@agenticslabs/lurensic** | The runtime for Node, Bun, Deno and Cloudflare Workers. Loads the engine, fails open, calls `onDetect` and the destinations off the request path, wraps any `fetch(request)` app with `lurensic(app)` and provides the `lurensic` CLI (`secret`, `doctor`, `bait`, `verify-log`). | [`packages/node`](packages/node) |
 | **@agenticslabs/lurensic-express** | Express middleware. | [`packages/express`](packages/express) |
 | **@agenticslabs/lurensic-hono** | Hono middleware, for Hono on Node, Bun, Deno, Cloudflare Workers and serverless hosts. | [`packages/hono`](packages/hono) |
 | **Demo shop and benchmarks** | An ordinary web shop used to test Lurensic against live AI pentest agents, optionally with planted real bugs. | [`examples/demo-shop`](examples/demo-shop), [`docs/BENCHMARK.md`](docs/BENCHMARK.md) |
@@ -308,8 +309,10 @@ packages/express         @agenticslabs/lurensic-express, the Express middleware
 packages/hono            @agenticslabs/lurensic-hono, the Hono middleware
 examples/demo-shop       The benchmark target and the attacker persona tests
 examples/hono-app        One small app that runs on Node and on Cloudflare Workers, for testing hosts
+examples/agent-canary    An agent platform with a "Secure my agent" switch, for agent canaries
+benchmarks/              Published benchmark rounds with their raw logs
 docs/                    Guides, design, threat model, benchmark method, AI integration guide
-scripts/                 Benchmark round runner and report generator
+scripts/                 The WebAssembly build, compatibility and Workers checks, releases and benchmark rounds
 ```
 
 ## Development

@@ -8,9 +8,10 @@ npx @agenticslabs/lurensic doctor --url http://localhost:3000 --events lurensic-
 
 Add `--json` for machine-readable output. The doctor exits with status 1 if anything failed.
 
-The doctor never touches a tripwire, so running it never contains your machine. Its only probe of the app is a
-request for `/.env`, sent with the user agent `lurensic-doctor`. That request records one `bait.path` event in protect
-mode, which is expected.
+The doctor never touches a tripwire, so running it never contains your machine. It asks the app for `/` and `/.env`,
+and for the API description paths when the decoy description can be checked. Every request carries the user agent
+`lurensic-doctor`. The `/.env` request records a `bait.path` event and the description check records `decoy.spec`.
+Both are expected.
 
 ## Doctor results
 
@@ -18,7 +19,9 @@ mode, which is expected.
 |---|---|---|
 | `secret` | FAIL or WARN | `LURENSIC_SECRET` is missing or shorter than 32 characters. Without it in production Lurensic switches itself off. Generate one with `npx @agenticslabs/lurensic secret`. |
 | `kill_switch` | WARN | `LURENSIC_DISABLED` is set, so Lurensic does nothing. |
+| `mode` | FAIL | `LURENSIC_MODE` is set to something other than `observe` or `protect`. |
 | `engine` | FAIL | The engine did not load. Reinstall `@agenticslabs/lurensic` and use Node 20 or newer. |
+| `url` | FAIL | The value given to `--url` is not a URL. Pass the app's address, such as `--url http://localhost:3000`. |
 | `reachable` | FAIL | The app did not answer at `--url`. |
 | `bait` | INFO | No host bait was found in `LURENSIC_BAIT` or `lurensic.bait.json`, so the fake `.env` uses names from Lurensic's public lists. Run `npx @agenticslabs/lurensic bait init` and pass the file as `decoys.bait`. |
 | `bait` | WARN | The bait cannot be used. The message names the rule it breaks. Write it again with `bait init --force`. |
@@ -31,6 +34,9 @@ mode, which is expected.
 | `spec` | WARN | Your app publishes its own API description at one of the paths the decoy would use or redirect. Leave `decoys.spec` off, or add the paths the doctor names to `decoys.reservedPaths` so Lurensic leaves them alone. |
 | `spec` | INFO | The decoy description is off or Lurensic is in observe mode. The app has no description at any of those paths, so `LURENSIC_DECOYS=spec` is safe to turn on. |
 | `events` | PASS | The event log holds a `system.started` event, with the mode and features the engine started with. |
+| `events` | FAIL | The file given to `--events` does not exist. Add `fileDestination({ path })` to the destinations, or pass the path it writes to. |
+| `events` | WARN | The event log has no `system.started` event, so the engine has not started with this log. Check that the app writes to this file, then restart it. |
+| `detection` | INFO | The doctor's probes are not in the event log yet. Events are written in the background, so run the doctor again a few seconds later. |
 | `client_address` | WARN | Lurensic saw your requests as coming from a private address. You are behind a proxy that Lurensic does not know about. See [Behind a proxy or CDN](behind-a-proxy.md). |
 | `blocklist` | WARN | The file is not a JSON blocklist. The doctor only checks `blocklistFile({ format: 'json' })` files. |
 
@@ -39,7 +45,7 @@ mode, which is expected.
 When Lurensic starts it logs one line, such as the following.
 
 ```
-[lurensic] Lurensic 0.1.0 (build f4cf99f44aba) started in protect mode. Visitor addresses use the render preset, because RENDER=true. Containment is on and answers with block.
+[lurensic] Lurensic 0.5.0 (build f4cf99f44aba) started in protect mode. Visitor addresses use the render preset, because RENDER=true. Containment is on and answers with block.
 ```
 
 The build id changes whenever the engine or the runtime changes, even when the version number does not. After a

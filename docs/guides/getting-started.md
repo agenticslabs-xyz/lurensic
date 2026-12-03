@@ -22,8 +22,8 @@ The second command prints a random value. Set it as the environment variable `LU
 the same way you set other secrets such as a database password. Keep it out of source control. It is the only
 credential Lurensic needs. It is not an account or an API key. Nothing is sent anywhere.
 
-Every decoy name, honeytoken and seal is derived from this secret. Changing it changes all of them. Honeytokens
-handed out under the old secret stop working as tripwires.
+Every decoy name, honeytoken and seal is derived from this secret. Changing it changes all of them. To keep catching
+the old bait after a change, set the old value as `LURENSIC_SECRET_PREVIOUS` until you no longer expect it back.
 
 ## 2. Observe
 
@@ -74,10 +74,11 @@ app.use(lurensic({
 ```
 
 `safeToActOnSubject(event)` is true only when the event names an account and the request was the account
-holder's own. It is false when a browser was lured to the request from another site, which is how a visitor can be
-tricked into touching a decoy (`wasLured(event)` tells you that case on its own). It is false when the evidence
-was in a cookie, which a sibling subdomain can plant. Those events are still real detections. Alert on them or block
-the address instead of acting on the account.
+holder's own. An attacker can send a visitor a crafted link that carries a planted key, in an email, a chat or on
+another site. When a link, image or form that someone else made could have caused the request, the event has
+`request.lured` and `safeToActOnSubject` is false. `wasLured(event)` tells you that case on its own. It is also false
+when the evidence was in a cookie, which a sibling subdomain can plant. Those events are still real detections.
+Alert on them. Block the address only when `wasLured(event)` is false.
 
 `onDetect` runs after the request, off the request path, so a slow handler never slows a visitor. It receives
 detection and session events at `low` severity and above. `detectSeverity` changes the floor. Text in the fields

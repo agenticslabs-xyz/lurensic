@@ -13,7 +13,9 @@ Instructions for AI coding agents and people changing Lurensic itself. To add Lu
 | `examples/hono-app` | One app that runs on Node and on Cloudflare Workers, for testing hosts |
 | `packages/express` | `@agenticslabs/lurensic-express`, the Express adapter |
 | `examples/demo-shop` | The benchmark target and the attacker persona tests |
-| `scripts` | Benchmark round runner and report generator |
+| `examples/agent-canary` | An agent platform with a "Secure my agent" switch, for agent canaries |
+| `benchmarks` | Published benchmark rounds with their raw logs |
+| `scripts` | The WebAssembly build, compatibility and Workers checks, releases, the benchmark round runner and report generator |
 | `docs` | Guides, design, threat model, benchmark method and the AI integration guide |
 
 ## Commands
@@ -41,8 +43,10 @@ better. Containment, the store and the enforcers are optional extras that stay o
 5. **One implementation.** Decisions live in `lurensic-core`. Adapters and runtimes only move data.
 6. **One package to install.** Users install one package per framework. Do not add components they must install or run separately.
 7. **Tripwires must not be easy to turn against visitors.** New tripwires must be actions real visitors cannot
-   take. A link, form or image tag another site wrote must never contain the visitor who follows it.
-   `examples/demo-shop/test/real-visitors.test.mjs` must keep passing.
+   take. A link, form or image that someone else made, in an email, a chat or on another site, must never contain
+   the visitor who follows it. Its event must carry `request.lured`. The engine decides both in one place,
+   `lurable` in `engine.rs`. `examples/demo-shop/test/real-visitors.test.mjs` and `respond.test.mjs` must keep
+   passing.
 8. **Logs are safe against hostile input.** New fields with attacker text are sanitised and listed in `untrusted`.
 9. **Every fix comes with a regression test**, ideally reproduced from benchmark traffic.
 10. **Plain writing.** Docs, comments and messages use plain, direct sentences without figures of speech.

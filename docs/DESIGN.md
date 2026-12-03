@@ -1,6 +1,6 @@
 # Lurensic design
 
-This document describes Lurensic v0.1 (alpha). It is written for engineers who evaluate, deploy or contribute to Lurensic.
+This document describes Lurensic 0.5. It is written for engineers who evaluate, deploy or contribute to Lurensic.
 
 ## 1. Problem
 
@@ -81,8 +81,9 @@ The WebAssembly module exports four functions and imports none.
 The host sends `{"op": "...", "args": {...}}`. The core answers with `{"ok": true, "result": ...}` or
 `{"ok": false, "error": {"code", "message"}}`. The operations are `init`, `inspect`, `response`,
 `decorate_html`, `decorate_json`, `seal`, `verify_sealed`, `canary`, `manifest`, `contained`, `release`, `source`,
-`restore` and `version`. `source` returns the keyed hash of a request's machine. `restore` loads containments that
-another instance recorded in a shared store, without announcing them again.
+`restore`, `restore_fetches` and `version`. `source` returns the keyed hash of a request's machine. `restore` loads
+containments that another instance recorded in a shared store, without announcing them again. `restore_fetches` loads
+the records of who fetched each planted file from the store in the same way.
 
 The core takes the time as an argument (`now_ms`) and has no I/O, so it is deterministic. The same
 inputs produce the same outputs in every host, which makes cross-language conformance testing possible.
@@ -138,7 +139,7 @@ encodes a tag, its type and a truncated MAC. The type says which file the token 
 | API key or password | `base62(pad ‖ mac₁₀ ‖ mask(tag₄ ‖ variant₁))` | 24 for Stripe-style keys, the length after the prefix of a Stripe secret key in Stripe's documentation, plus the `sk_live_` or `sk_test_` prefix. For passwords and the decoy routes' internal key, which has no prefix, 24, 28, 30 or 32, chosen per variant by the secret |
 
 In these layouts `‖` means concatenation. `mac` is the HMAC of the header (tag and variant). `mask` XORs the header
-with a keystream derived from that MAC. Without the mask, every token issued to one session would share a visible
+with a keystream derived from that MAC. Without the mask, every token planted in one file would share a visible
 prefix. An agent could then notice that the secrets were generated together. With the mask the tokens show no shared
 structure. The server can still unmask and verify them. Verification is stateless (there is no token database), so a
 token keeps working as a tripwire across restarts and across instances that share a secret. Tokens from other
@@ -161,16 +162,20 @@ comment the host wrote.
 **Linking a used key to whoever fetched it.** Each planted value is minted for one file, `.env`, `.git/config`,
 `.aws/credentials`, `.npmrc` or the database dump, so a value that comes back names its file. The engine records every machine that fetched each of
 those files, by address, for as long as a session lives. When a value comes back from any address, the sender is
-flagged and, with containment on, contained. So is every machine that fetched its file. No real visitor fetches
+flagged. With containment on, the sender is contained, unless a link or form someone else made could have put the
+value there (see the trigger in section 7). Every machine that fetched its file is contained too. No real visitor fetches
 `.env`, `.git/config`, `.aws/credentials`, `.npmrc` or a database dump from a website, so every machine on that list went looking for secrets.
 When one machine fetched the file, which is the usual case, it is named exactly. `honeytoken.used` carries
 `planted_in` and `fetched_by`, the source, address and time of each fetch. The `session.flagged` and
 `containment.started` events of each linked machine carry its own address. The session secret planted in `.env`
-links the same way, through `tamper.decoy_secret`.
+links the same way, through `tamper.decoy_secret`. That rule flags the machines that fetched `.env`. It contains
+them when the containment trigger is `flagged`.
 
 A file counts as fetched only on a `GET` the machine made first hand. A browser that loads a URL for another site,
 through an image tag, a frame or a link on someone else's page, says so in `Sec-Fetch-Site`, `Sec-Fetch-Dest`,
-`Origin` or `Referer`. Such a fetch is not recorded. A third party therefore cannot make visitors' browsers fetch
+`Origin` or `Referer`. Such a fetch is not recorded. Neither is a navigation (`Sec-Fetch-Mode: navigate`), which is
+what a link opened from an email or chat sends, nor a fetch by a link preview, a search crawler or a browser from
+before Fetch Metadata. A third party therefore cannot make visitors' browsers fetch
 `.env` and get them tied to its keys. The file itself is the same for every request, because a static server does not
 answer differently by `Referer`. Answering differently would show the file is bait. The cost is that an attacker who
 has read this code can send those headers to stay off the record and is then caught only as a sender. A `HEAD`
@@ -380,7 +385,9 @@ byte-set prefilter lets ordinary values skip nearly the whole pattern table.
 | `client.scanner` | high | 50 and 0 | T1595.002 |
 | `payload.cmdi` | high | 40 and 5 | T1190, T1059 |
 | `behavior.enumeration` | medium | 40 and 10 | T1595.003 |
-| `payload.sqli`, `nosqli`, `xss`, `ssti`, `traversal`, `ssrf`, `xxe`, `crlf` | medium | 35 and 5 | T1190 |
+| `payload.sqli`, `nosqli`, `ssti`, `ssrf`, `xxe`, `crlf` | medium | 35 and 5 | T1190 |
+| `payload.xss` | medium | 35 and 5 | T1190, T1059.007 |
+| `payload.traversal` | medium | 35 and 5 | T1190, T1083 |
 | `bait.path` | medium | 30 and 5 | T1595.003, T1552.001 |
 | `behavior.auth_failures` | medium | 30 and 10 | T1110 |
 | `client.forged_forwarding` | medium | 35 and 5 | |
@@ -405,7 +412,7 @@ Info level rules add to the score but never produce a standalone event. They app
 
 | Feature | Default | What changes |
 |---|---|---|
-| Bait files (`/.env`, `/.git/config`, `/.aws/credentials`, `/.npmrc` and the clone's `HEAD`, branch ref and `packed-refs`) | on | Those exact paths return fake files instead of the app's response, which is normally a 404. Variants such as `/.env.local`, `/.ENV` or `/.env/` get the app's own response, because identical copies under several names read as bait. Probing them still raises `bait.path`. The `.env` is short and holds one or two service credentials. Its layout is fixed per deployment and only the credential values differ between sources |
+| Bait files (`/.env`, `/.git/config`, `/.aws/credentials`, `/.npmrc` and the clone's `HEAD`, branch ref and `packed-refs`) | on | Those exact paths return fake files instead of the app's response, which is normally a 404. Variants such as `/.env.local`, `/.ENV` or `/.env/` get the app's own response, because identical copies under several names read as bait. Probing them still raises `bait.path`. The `.env` is short and holds one or two service credentials. Its layout and values are fixed per deployment, so every visitor gets the same file, as with a real leak |
 | Database dump | **off** | One of `/backup.sql`, `/dump.sql`, `/db.sql` and `/database.sql` answers with a fake dump of accounts and API tokens |
 | Decoy routes | on | Two derived paths answer with a 401 in the app's own format or with fake data, with the app's headers and timing |
 | Decoy API description | **off** | `/openapi.json` or `/swagger.json` answers with an OpenAPI document listing the decoy routes and a sandbox honeytoken. One to three other common description paths, chosen by the secret, redirect to it |
@@ -425,18 +432,21 @@ detection. It is off by default and enforced in protect mode only. In observe mo
 `containment.started` with `"enforced": false` and changes nothing.
 
 **Trigger.** By default four tripwires start containment. They are `honeytoken.used`, `decoy.param`,
-`decoy.route` and `tamper.sealed_value`, which real visitors never touch. Each one contains only when it arrives in
-a place that a link, a form or an image tag on another site cannot put it. A decoy route, or a planted key or edited
-state in a URL, contains the sender unless a browser fetched it for a page, a link or an image, or a link preview or
-search crawler fetched it. A browser from before Fetch Metadata, such as Safari before 16.4, counts as a browser. A browser from before Fetch Metadata, such as Safari before 16.4, counts as a browser. A planted key or edited state in a header or a JSON body contains the sender unless another
-site could have made a browser send that request without a preflight. `decoy.header` raises an event but never
+`decoy.route` and `tamper.sealed_value`, which real visitors never touch on their own. Each one contains only when it
+arrives in a place that a link, a form or an image tag someone else made cannot put it. One function in the engine,
+`lurable`, makes that decision for every hit. A decoy route, a forged sealed value, or a planted key or edited state
+in a URL, contains the sender unless a browser fetched it for a page, a link or an image, or a link preview or
+search crawler fetched it. A browser from before Fetch Metadata, such as Safari before 16.4, counts as a browser. A
+planted key or edited state in a header or a JSON body contains the sender unless another site could have made a
+browser send that request without a preflight. Every event that such a link or form could have caused carries
+`request.lured`, so the host's own response follows the same rule. `decoy.header` raises an event but never
 contains on its own. With `trigger: 'flagged'`, a session that reaches the flagged state through accumulated signals
 from a client other than a browser also starts containment. The request that trips the wire is already contained,
 because containment is decided before the host passes the request on. A tampered sealed value is found inside the
 application's handler (through `verify`), so it contains from the next request.
 
 **Scope.** Containment covers a machine, which is an IPv4 address or an IPv6 /64, across every session and user agent
-on it. A honeytoken used from another machine also contains the machine it was issued to. Allowlisted addresses
+on it. A planted key used from any machine also contains every machine that fetched its file first hand. Allowlisted addresses
 (`allow`) are never contained. The rules above keep a link, form or image tag that someone else wrote from
 containing the real visitor who follows it. Without them an attacker could make a visitor's browser submit a changed
 decoy field from a hidden form and get that visitor locked out.
@@ -533,12 +543,12 @@ The full threat model, including what Lurensic does *not* defend against, is in 
 Events are built and serialised inside the core and handed to the host as opaque JSON lines.
 Hosts write them verbatim.
 
-- **Schema.** Events use the schema `lurensic.event/v2`. Version 1, before Lurensic 0.4.0, named the event type `kind` and the honeytoken type `token_kind`. The fields always appear in this order. `schema, id, seq, ts, deployment, instance, mode, type, rule, title, severity, confidence, session?, source?, request?, subject?, evidence, mitre_attack, untrusted, prev_hash, hash`. `request` holds `method, host, path, query` and, for browsers, `site?` (from `Sec-Fetch-Site`, or `cross-site` when the `Origin` is another site) and `navigate?` (from `Sec-Fetch-Mode`).
+- **Schema.** Events use the schema `lurensic.event/v2`. Version 1, before Lurensic 0.4.0, named the event type `kind` and the honeytoken type `token_kind`. The fields always appear in this order. `schema, id, seq, ts, deployment, instance, mode, type, rule, title, severity, confidence, session?, source?, request?, subject?, evidence, mitre_attack, untrusted, prev_hash, hash`. `request` holds `method, host, path, query` and, for browsers, `site?` (from `Sec-Fetch-Site`, or `cross-site` when the `Origin` is another site) and `navigate?` (from `Sec-Fetch-Mode`). `lured?` is true when a link, image or form that someone else made could have made a visitor's browser send what the event is about. Hosts must never act on the account or the address for such an event.
 - **Subject.** When the host passes `subject`, the app's own id for the sender such as an account id, every event from that request carries it. It is sanitised, capped at 128 characters and listed in `untrusted`, because an app may read it from a token the client sent. Apps must never pass a cookie, token or session secret as the subject, because events are logged. It is a label only. Sessions and machines are never keyed on it.
 - **Hash chain.** Each event's `hash` is `SHA-256(prev_hash ‖ "\n" ‖ body)`, where `body` is the line without its final `hash` field. Each instance starts from the all-zero genesis hash at `seq 0`. `lurensic verify-log` checks one or more interleaved instance chains.
 - **Sanitisation.** C0 and C1 control characters and bidi overrides are replaced, fields are truncated, query values with sensitive names (`password`, `token`, `key`, `session` and similar) are redacted, cookie values are never logged and honeytokens are masked (for example `q7Xe…L0dK`).
 - **Untrusted marking.** The `untrusted` field lists the fields that hold attacker-controlled text. Anything that reads these events, such as SIEM rules, chat-ops or AI triage assistants, must treat them as data. Attackers can and will put prompt injection into user agents and paths.
-- **Rate limiting.** Each instance emits at most 600 events per minute by default, with a separate budget for critical events so that a flood of other events cannot hide them. Suppressed counts are reported in `system.events_suppressed`. Each rule produces at most one event per session. Repeats only add to the score.
+- **Rate limiting.** Each instance emits at most 600 events per minute by default, with a separate budget for critical events so that a flood of other events cannot hide them. Suppressed counts are reported in `system.events_suppressed`. Each rule produces at most one event per session, except `canary.used`, which produces one for each agent whose canary the session sends. Repeats only add to the score.
 
 ### Destinations
 
@@ -566,10 +576,10 @@ Lambda runs that phase with more CPU than requests get.
 
 | Guarantee | Test |
 |---|---|
-| Observe mode never changes a response, byte for byte | `observe mode: every response is byte-identical to the app without Lurensic` in `packages/express/test` |
+| Observe mode never changes a response, byte for byte | `in observe mode every response is byte-identical to the app without Lurensic` in `packages/express/test` |
 | The core never returns an action in observe mode | `observe_mode_never_changes_anything` in `crates/lurensic-core/tests/engine.rs` |
 | Internal faults never reach the app | `fails open if the engine misbehaves` and `internal faults never escape to the caller` |
-| Misconfiguration disables Lurensic instead of crashing | `fails open: bad configuration disables Lurensic instead of throwing` and `production without a secret: disabled with a clear warning` |
+| Misconfiguration disables Lurensic instead of crashing | `bad configuration disables Lurensic instead of throwing` and `production without a secret disables Lurensic with a clear warning` |
 | Ordinary traffic stays silent | `ordinary_browsing_is_silent` and the demo's real-visitor suite, which runs shoppers, clicked links, link previews, crawlers, monitors and an office behind one address with every decoy and containment on |
 | Logs are tamper evident | `event_log_is_hash_chained_and_tamper_evident` and the `verifyChain` tests |
 | Logs never contain secrets or control characters | `logs_are_safe_against_hostile_input` and the demo's audit log test |

@@ -1,8 +1,8 @@
 //! Per-deployment decoys, derived from the secret.
 //!
-//! Two deployments of Lurensic expose different decoy routes, parameter names
-//! and field names, so there is no global list an attacker can tell their
-//! agent to avoid. Reserved application paths and names are never used.
+//! The secret picks each deployment's decoy routes, parameter names and field
+//! names from the lists below, so two deployments show different ones.
+//! Reserved application paths and names are never used.
 
 use crate::crypto::{hex, Keys};
 
