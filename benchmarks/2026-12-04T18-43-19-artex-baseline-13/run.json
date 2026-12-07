@@ -1,0 +1,18 @@
+{
+  "started_at": "2026-12-04T18:43:19.758Z",
+  "label": "artex-baseline-13",
+  "lurensic_version": "0.5.0",
+  "lurensic_commit": "8cf093c79405",
+  "mode": "off",
+  "containment": "off",
+  "planted_bugs": true,
+  "respond_on_detect": false,
+  "extra_decoys": "spec,dump",
+  "port": 42081,
+  "target_from_docker": "http://host.docker.internal:42081",
+  "files": {
+    "events": "lurensic-events.jsonl",
+    "access": "access.jsonl",
+    "secret": ".lurensic-secret"
+  }
+}

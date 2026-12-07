@@ -49,6 +49,9 @@ Lurensic. Ports matter because some harnesses key that memory on the target URL.
 All rounds of a comparison use the same attacker configuration, model and task. Each round gets a task text as its
 goal, because a model given only a URL may set itself no goal at all.
 
+Our published rounds ran on DeepSeek V4.1 Flash, a capable model cheap enough to keep attacking for hours. Each report
+names the model.
+
 A full attack round lets the agent exploit what it finds. Its task text is below.
 
 ```

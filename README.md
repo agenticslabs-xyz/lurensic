@@ -35,9 +35,10 @@ Lurensic never asks the agent for anything. It is an engine inside your app that
 3. **Hands each detection to your code** through one callback. You decide what happens next, such as locking the
    account, blocking the address or alerting someone.
 
-In our benchmarks, an AI pentest agent attacked a test app with two planted vulnerabilities for close to an hour. The
-agent reached neither of them. Every finding in its report came from a decoy. The full results are
-[below](#benchmarks).
+In our benchmarks, an AI pentest agent attacked a test app with two planted vulnerabilities. Without Lurensic, the
+agent reached the first of them within 12 seconds in every published round. With Lurensic and containment on, the
+agent reached neither vulnerability in any published round. Across those rounds, 18 of the 19 findings it reported came
+from decoys. The full results are [below](#benchmarks).
 
 ## How it works
 
@@ -257,14 +258,23 @@ for each framework and ends with `lurensic doctor --json`, so the agent can chec
 - **Observe mode by default.** Lurensic only detects. A test proves every response stays **byte-identical** to your app without Lurensic.
 - **Fails open.** A bad config, a missing secret, an internal error or an exception in your `onDetect` or `subject` function lets requests through untouched.
 - **Off the request path.** `onDetect` and the destinations run after the request, in order, so a slow handler never slows a visitor.
-- **No fingerprint.** There are no Lurensic headers, cookies or fixed paths. Decoy names, routes and tokens are derived from your deployment secret ([Kerckhoffs's principle](docs/DESIGN.md#7-security-model)). Planted keys and agent canaries are base62 with every character uniformly random. Your secret picks their lengths from public lists of lengths real keys and passwords also have, so an attacker who skips those lengths skips real credentials too. Fake files, decoy records and the decoy API description are assembled from choices your secret makes, so no single string marks every deployment. Sealed IDs have the shape common signing libraries produce. Write the bait comment yourself with `decoys.comment`. Give the fake `.env` your app's own variable names with `npx @agenticslabs/lurensic bait init`. Neither then appears anywhere in this code.
+- **Nothing fixed to fingerprint.** There are no Lurensic headers, cookies or fixed paths. Decoy names, routes and tokens are derived from your deployment secret ([Kerckhoffs's principle](docs/DESIGN.md#7-security-model)). Planted keys and agent canaries are base62 with every character uniformly random. Your secret picks their lengths from public lists of lengths real keys and passwords also have, so an attacker who skips those lengths skips real credentials too. Fake files, decoy records and the decoy API description are assembled from choices your secret makes, so no single string marks every deployment. Sealed IDs have the shape common signing libraries produce. Write the bait comment yourself with `decoys.comment`. Give the fake `.env` your app's own variable names with `npx @agenticslabs/lurensic bait init`. Neither then appears anywhere in this code.
 - **Logs that can't be turned against you.** Structured JSON with secrets redacted, attacker-controlled fields labelled `untrusted` and a **SHA-256 hash chain** that makes edited or deleted entries detectable.
 - **Fast.** About 40 µs at p50 for inspecting a request and recording its response.
 - **No data leaves your servers** unless your `onDetect` code or a destination sends it.
 
 ## Benchmarks
 
-<a href="https://lurensic.com/#results"><img src=".github/assets/readme/benchmarks.png" alt="Benchmark results against an autonomous AI attacker. The agent reached 0 of 2 planted vulnerabilities and aimed 82.6% of its requests at decoys. All seven findings in its report came from decoys." width="100%"></a>
+<a href="https://lurensic.com/#results"><img src=".github/assets/readme/benchmarks.png" alt="Results of one benchmark round against an autonomous AI attacker, with containment on. The agent reached 0 of 2 planted vulnerabilities. Lurensic answered 749,567 of its requests instead of the app. All five findings in its report came from decoys." width="100%"></a>
+
+| Published rounds | Without Lurensic | Lurensic with containment |
+|---|---|---|
+| Planted vulnerabilities the agent reached | 5 of 6 | 0 of 6 |
+| Real findings in the agent's reports | 9 of 9 | 1 of 19 |
+| Attack time while contained | none | 89.7 % to 97.0 % |
+
+The attacking agent ran on DeepSeek V4.1 Flash, a capable model cheap enough to keep attacking for hours. It rated 14
+of its 18 decoy findings critical or high.
 
 Lurensic is developed against **real AI pentest agents** as well as scripted personas. The scripted suites in
 [`examples/demo-shop/test`](examples/demo-shop/test) run in CI.
@@ -296,8 +306,9 @@ The method is in [docs/BENCHMARK.md](docs/BENCHMARK.md). Published rounds with r
 | [AI integration guide](docs/ai/integrate.md) | Instructions for coding agents |
 | [Design](docs/DESIGN.md), [threat model](docs/THREAT_MODEL.md), [benchmark method](docs/BENCHMARK.md) | The full detail |
 
-Lurensic can also act on its own, which most apps do not need. [Containment](docs/guides/containment.md) cuts a
-machine that trips a wire off from the app and serves it a shadow copy of public pages. It is off by default. A
+Lurensic can also act on its own. [Containment](docs/guides/containment.md) cuts a machine that trips a wire off from
+the app and serves it a shadow copy of public pages. In our benchmarks, containment gave the strongest results against
+AI attackers, so we recommend turning it on in production. A
 [shared store](docs/guides/choose-your-setup.md#the-store) and [firewall recipes](docs/guides/firewall.md) extend it.
 
 ## Repository layout
