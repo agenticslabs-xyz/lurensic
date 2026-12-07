@@ -45,7 +45,7 @@ Both are expected.
 When Lurensic starts it logs one line, such as the following.
 
 ```
-[lurensic] Lurensic 0.5.0 (build f4cf99f44aba) started in protect mode. Visitor addresses use the render preset, because RENDER=true. Containment is on and answers with block.
+[lurensic] Lurensic 0.6.0 (build f4cf99f44aba) started in protect mode. Visitor addresses use the render preset, because RENDER=true. Containment is on and answers with block.
 ```
 
 The build id changes whenever the engine or the runtime changes, even when the version number does not. After a
