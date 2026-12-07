@@ -733,6 +733,117 @@ fn decoys_are_per_deployment() {
     assert_ne!(a.deployment(), b.deployment());
 }
 
+/// Every planted value in a deployment's fake files, decoy description and
+/// canary: runs of letters and digits of 20 characters or more that hold both.
+/// Words every real file of the kind has, such as repositoryformatversion, hold
+/// no digit and stay out.
+fn every_planted_value(e: &mut Engine) -> Vec<String> {
+    let m = e.manifest();
+    let mut paths: Vec<String> = [
+        "/.env",
+        "/.git/config",
+        "/.aws/credentials",
+        "/.aws/config",
+        "/.npmrc",
+    ]
+    .map(String::from)
+    .to_vec();
+    for k in ["dump_path", "spec_path"] {
+        paths.push(m["decoys"][k].as_str().expect("decoy enabled").to_string());
+    }
+    let mut text = String::new();
+    for p in paths {
+        let (_, body) = respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", &p)))
+            .unwrap_or_else(|| panic!("a fake answer at {p}"));
+        text.push_str(&body);
+        text.push('\n');
+    }
+    text.push_str(&e.canary("agent_1").expect("a canary"));
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| {
+            w.len() >= 20
+                && w.chars().any(|c| c.is_ascii_digit())
+                && w.chars().any(|c| c.is_ascii_alphabetic())
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn deployments_with_different_secrets_share_no_planted_value_and_no_fixed_name() {
+    const N: usize = 40;
+    let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut names: Vec<Value> = Vec::new();
+    let mut envs: Vec<String> = Vec::new();
+    for d in 0..N {
+        let (mut e, _) = engine(Mode::Protect, |c| {
+            c.secret = format!("deployment-{d}-secret-0123456789abcdefghijklmn");
+            c.spec_decoy = true;
+            c.dump_decoy = true;
+        });
+        // No key, password, token, hash or canary turns up in a second deployment.
+        let values = every_planted_value(&mut e);
+        assert!(values.len() >= 8, "deployment {d} planted only {values:?}");
+        for v in values {
+            if let Some(other) = owner.insert(v.clone(), d) {
+                assert_eq!(other, d, "deployments {other} and {d} both plant {v}");
+            }
+        }
+        names.push(e.manifest()["decoys"].clone());
+        envs.push(
+            respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+                .unwrap()
+                .1,
+        );
+    }
+    // No two deployments have the same decoy names or the same fake .env.
+    for a in 0..N {
+        for b in a + 1..N {
+            assert_ne!(
+                names[a], names[b],
+                "deployments {a} and {b} have the same decoys"
+            );
+            assert_ne!(
+                envs[a], envs[b],
+                "deployments {a} and {b} serve the same .env"
+            );
+        }
+    }
+    // No decoy route, field, parameter, header or description path is the
+    // same in every deployment, so none of them marks Lurensic.
+    for key in [
+        "routes",
+        "debug_param",
+        "json_field",
+        "role_header",
+        "spec_path",
+        "dump_path",
+    ] {
+        let distinct: std::collections::BTreeSet<String> =
+            names.iter().map(|n| n[key].to_string()).collect();
+        assert!(distinct.len() > 1, "every deployment uses the same {key}");
+    }
+    let routes: Vec<String> = names
+        .iter()
+        .flat_map(|n| {
+            n["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r.as_str().unwrap().to_string())
+        })
+        .collect();
+    let first = &names[0]["routes"].as_array().unwrap()[0];
+    assert!(
+        routes
+            .iter()
+            .filter(|r| *r == first.as_str().unwrap())
+            .count()
+            < N,
+        "every deployment serves {first}"
+    );
+}
+
 // Regression tests from the first live benchmark round (2026-11-15).
 
 #[test]
