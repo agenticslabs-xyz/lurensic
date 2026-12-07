@@ -21,7 +21,11 @@ export interface LurensicEvent {
   title: string;
   severity: Severity;
   confidence: 'low' | 'medium' | 'high';
-  session?: { id: string; score: number; state: SessionState };
+  /**
+   * The session that sent the request. `source` is a keyed hash of the
+   * machine's address, shared by every tool and user agent on that machine.
+   */
+  session?: { id: string; source: string; score: number; state: SessionState };
   source?: { ip?: string; user_agent: string };
   request?: {
     method: string;
@@ -36,6 +40,13 @@ export interface LurensicEvent {
     site?: 'same-origin' | 'same-site' | 'cross-site' | 'none';
     /** The browser was following a link or submitting a form. */
     navigate?: boolean;
+    /**
+     * A link, image or form that someone else made could have made a real
+     * visitor's browser send what this event is about, such as a link in an
+     * email, a chat or on another site. Never act on the account or the
+     * address for such an event. `wasLured(event)` reads it for you.
+     */
+    lured?: boolean;
   };
   /**
    * Your app's id for whoever sent the request, such as an account id, as
@@ -300,7 +311,8 @@ export interface LurensicOptions {
     json?: boolean;
     /**
      * The decoy field as a hidden input in POST forms (protect mode). Default false.
-     * Your form handlers then receive one extra field, so enable it only if they ignore unknown fields.
+     * Lurensic removes the field from URL-encoded and JSON bodies before your handlers read them. A multipart
+     * form, or a body parser mounted after Lurensic in Express, still carries it.
      */
     forms?: boolean;
     /** Fake `.env`, `.git/config`, `.aws/credentials`, `.npmrc` and a database dump such as `/backup.sql` (protect mode). Default true. */
@@ -330,7 +342,10 @@ export interface LurensicOptions {
   /** Slow down flagged sessions (protect mode). Default off. */
   tarpit?: boolean | { minMs?: number; maxMs?: number };
   thresholds?: { suspicious?: number; flagged?: number };
-  /** Path prefixes skipped entirely, e.g. `['/healthz', '/static']`. */
+  /**
+   * Path prefixes skipped entirely, e.g. `['/healthz', '/static']`. A contained machine
+   * reaches them only with a plain GET or HEAD with no query and no body.
+   */
   ignorePaths?: string[];
   /**
    * Let Lurensic work out the real client address from the connection and the

@@ -141,7 +141,7 @@ person review those. Never act on the agent's owner just because their agent lea
 
 `canary.used` is critical and flags the session at once, so a `session.flagged` event follows. It does not start
 containment, because the sender may be a user pasting a reply. With the containment trigger set to `flagged`, a
-flagged session is still contained.
+flagged session is still contained, unless a browser loading a page or a link sent the canary.
 
 A sender who uses the canaries of several agents raises one event for each agent. Using the same canary again from
 the same session raises no new event.

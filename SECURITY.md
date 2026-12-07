@@ -18,7 +18,7 @@ a disclosure timeline with you. The default is 90 days, or sooner once a fix shi
   (for example, observe mode altering a response, or a request that crashes the host or exhausts memory)
 - Detection bypasses for **tripwires** (honeytokens, seals, decoy parameters and routes), including forgery, attribution errors and verification flaws
 - Ways to fingerprint a Lurensic deployment from the outside
-- Log injection, log tampering that `verify-log` misses, or secrets and personal data reaching events or sinks
+- Log injection, log tampering that `verify-log` misses, or secrets and personal data reaching events or destinations
 - Weaknesses in derivation from the deployment secret
 
 Bypasses of *signature-based* payload rules are welcome as regular issues, since those rules are best effort by design

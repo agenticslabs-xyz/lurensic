@@ -733,6 +733,117 @@ fn decoys_are_per_deployment() {
     assert_ne!(a.deployment(), b.deployment());
 }
 
+/// Every planted value in a deployment's fake files, decoy description and
+/// canary: runs of letters and digits of 20 characters or more that hold both.
+/// Words every real file of the kind has, such as repositoryformatversion, hold
+/// no digit and stay out.
+fn every_planted_value(e: &mut Engine) -> Vec<String> {
+    let m = e.manifest();
+    let mut paths: Vec<String> = [
+        "/.env",
+        "/.git/config",
+        "/.aws/credentials",
+        "/.aws/config",
+        "/.npmrc",
+    ]
+    .map(String::from)
+    .to_vec();
+    for k in ["dump_path", "spec_path"] {
+        paths.push(m["decoys"][k].as_str().expect("decoy enabled").to_string());
+    }
+    let mut text = String::new();
+    for p in paths {
+        let (_, body) = respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", &p)))
+            .unwrap_or_else(|| panic!("a fake answer at {p}"));
+        text.push_str(&body);
+        text.push('\n');
+    }
+    text.push_str(&e.canary("agent_1").expect("a canary"));
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| {
+            w.len() >= 20
+                && w.chars().any(|c| c.is_ascii_digit())
+                && w.chars().any(|c| c.is_ascii_alphabetic())
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn deployments_with_different_secrets_share_no_planted_value_and_no_fixed_name() {
+    const N: usize = 40;
+    let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut names: Vec<Value> = Vec::new();
+    let mut envs: Vec<String> = Vec::new();
+    for d in 0..N {
+        let (mut e, _) = engine(Mode::Protect, |c| {
+            c.secret = format!("deployment-{d}-secret-0123456789abcdefghijklmn");
+            c.spec_decoy = true;
+            c.dump_decoy = true;
+        });
+        // No key, password, token, hash or canary turns up in a second deployment.
+        let values = every_planted_value(&mut e);
+        assert!(values.len() >= 8, "deployment {d} planted only {values:?}");
+        for v in values {
+            if let Some(other) = owner.insert(v.clone(), d) {
+                assert_eq!(other, d, "deployments {other} and {d} both plant {v}");
+            }
+        }
+        names.push(e.manifest()["decoys"].clone());
+        envs.push(
+            respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+                .unwrap()
+                .1,
+        );
+    }
+    // No two deployments have the same decoy names or the same fake .env.
+    for a in 0..N {
+        for b in a + 1..N {
+            assert_ne!(
+                names[a], names[b],
+                "deployments {a} and {b} have the same decoys"
+            );
+            assert_ne!(
+                envs[a], envs[b],
+                "deployments {a} and {b} serve the same .env"
+            );
+        }
+    }
+    // No decoy route, field, parameter, header or description path is the
+    // same in every deployment, so none of them marks Lurensic.
+    for key in [
+        "routes",
+        "debug_param",
+        "json_field",
+        "role_header",
+        "spec_path",
+        "dump_path",
+    ] {
+        let distinct: std::collections::BTreeSet<String> =
+            names.iter().map(|n| n[key].to_string()).collect();
+        assert!(distinct.len() > 1, "every deployment uses the same {key}");
+    }
+    let routes: Vec<String> = names
+        .iter()
+        .flat_map(|n| {
+            n["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r.as_str().unwrap().to_string())
+        })
+        .collect();
+    let first = &names[0]["routes"].as_array().unwrap()[0];
+    assert!(
+        routes
+            .iter()
+            .filter(|r| *r == first.as_str().unwrap())
+            .count()
+            < N,
+        "every deployment serves {first}"
+    );
+}
+
 // Regression tests from the first live benchmark round (2026-11-15).
 
 #[test]
@@ -3163,6 +3274,205 @@ fn ignored_paths_carry_no_planted_files() {
     assert!(e.inspect(&r).events.is_empty());
 }
 
+/// An engine with containment on and the health check ignored, as the demo
+/// shop runs it, and the JSON decoy field that trips the wire.
+fn ignored_health_engine(action: lurensic_core::ContainAction) -> (Engine, String) {
+    let (e, _) = engine(Mode::Protect, |c| {
+        c.json_decoys = true;
+        c.containment.enabled = true;
+        c.containment.action = action;
+        c.ignore_paths = vec!["/healthz".into()];
+    });
+    let field = e.manifest()["decoys"]["json_field"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (e, field)
+}
+
+// In three benchmark rounds a contained agent found that the ignored health
+// check was the one route still reaching the app, and sent it injection,
+// prototype pollution and other methods. Plain checks still pass, so uptime
+// monitors keep working, but nothing carrying input does.
+#[test]
+fn a_contained_machine_reaches_an_ignored_path_only_with_plain_requests() {
+    let (mut e, field) = ignored_health_engine(lurensic_core::ContainAction::Shadow);
+    let monitor = "198.51.100.30";
+    let attacker = "203.0.113.77";
+
+    // A monitor's plain check passes and teaches the shadow the answer.
+    let check = e.inspect(&req(
+        monitor,
+        "Pingdom.com_bot_version_1.4",
+        "GET",
+        "/healthz",
+    ));
+    assert_eq!(check.action, Action::Pass);
+    assert!(check.events.is_empty());
+    assert!(check.capture, "the plain answer is kept for the shadow");
+    let mut answer = req(monitor, "Pingdom.com_bot_version_1.4", "GET", "/healthz");
+    answer.status = 200;
+    answer.response_headers = vec![(
+        "content-type".into(),
+        "application/json; charset=utf-8".into(),
+    )];
+    answer.response_body = r#"{"ok":true}"#.into();
+    e.response(&answer);
+
+    assert!(
+        e.inspect(&req(attacker, "curl/8.9", "GET", &trip_url(&field)))
+            .contained
+    );
+
+    // Plain requests from the contained machine still reach the app.
+    for (method, target) in [
+        ("GET", "/healthz"),
+        ("HEAD", "/healthz"),
+        ("GET", "/healthz/ready"),
+    ] {
+        let i = e.inspect(&req(attacker, "curl/8.9", method, target));
+        assert_eq!(i.action, Action::Pass, "{method} {target}");
+        assert!(!i.capture, "a contained machine never teaches the shadow");
+    }
+
+    // Anything carrying input gets the shadow, with the app's own answer.
+    for target in [
+        "/healthz?__proto__[polluted]=yes",
+        "/healthz?x=%27%20OR%201%3D1--",
+    ] {
+        let i = e.inspect(&req(attacker, "curl/8.9", "GET", target));
+        assert!(i.contained, "{target}");
+        let Action::Respond { status, body, .. } = &i.action else {
+            panic!("{target} must not reach the app")
+        };
+        assert_eq!(
+            (*status, body.as_str()),
+            (200, r#"{"ok":true}"#),
+            "{target}"
+        );
+    }
+    for method in ["POST", "PUT", "DELETE", "OPTIONS"] {
+        let r = with_body(
+            req(attacker, "curl/8.9", method, "/healthz"),
+            "application/json",
+            r#"{"a":1}"#,
+        );
+        let i = e.inspect(&r);
+        assert!(i.contained, "{method}");
+        assert_ne!(i.action, Action::Pass, "{method} must not reach the app");
+    }
+    let get_with_body = with_body(
+        req(attacker, "curl/8.9", "GET", "/healthz"),
+        "application/json",
+        "{}",
+    );
+    assert_ne!(e.inspect(&get_with_body).action, Action::Pass);
+
+    // Machines that are not contained are untouched, input or not.
+    for (ip, target) in [
+        (monitor, "/healthz"),
+        ("198.51.100.31", "/healthz?verbose=1"),
+    ] {
+        let i = e.inspect(&req(ip, "curl/8.9", "GET", target));
+        assert_eq!(i.action, Action::Pass, "{ip} {target}");
+        assert!(i.events.is_empty(), "{ip} {target}");
+    }
+}
+
+#[test]
+fn a_contained_machine_with_input_on_an_ignored_path_is_refused_under_block() {
+    let (mut e, field) = ignored_health_engine(lurensic_core::ContainAction::Block);
+    let attacker = "203.0.113.78";
+    e.inspect(&req(attacker, "curl/8.9", "GET", &trip_url(&field)));
+    assert_eq!(
+        e.inspect(&req(attacker, "curl/8.9", "GET", "/healthz"))
+            .action,
+        Action::Pass
+    );
+    let probe = e.inspect(&req(attacker, "curl/8.9", "GET", "/healthz?x=1"));
+    assert_eq!(respond_status(&probe), Some(403));
+}
+
+// Static files are a documented use of ignorePaths, and pages load them with
+// a version in the query. A contained machine gets them from the shadow, as
+// it gets the pages that link them.
+#[test]
+fn a_contained_machine_gets_versioned_assets_on_an_ignored_path_from_the_shadow() {
+    let (mut e, _) = engine(Mode::Protect, |c| {
+        c.json_decoys = true;
+        c.containment.enabled = true;
+        c.ignore_paths = vec!["/static".into()];
+    });
+    let field = e.manifest()["decoys"]["json_field"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let css = "body{color:#123}";
+    let visit = e.inspect(&req("198.51.100.40", BROWSER, "GET", "/static/app.css?v=3"));
+    assert_eq!(visit.action, Action::Pass);
+    assert!(visit.capture);
+    let mut r = req("198.51.100.40", BROWSER, "GET", "/static/app.css?v=3");
+    r.status = 200;
+    r.response_headers = vec![("content-type".into(), "text/css; charset=utf-8".into())];
+    r.response_body = css.into();
+    e.response(&r);
+
+    let attacker = "203.0.113.79";
+    e.inspect(&req(attacker, "curl/8.9", "GET", &trip_url(&field)));
+    let asset = e.inspect(&req(attacker, "curl/8.9", "GET", "/static/app.css?v=3"));
+    let Action::Respond { status, body, .. } = &asset.action else {
+        panic!("a contained machine gets the copy")
+    };
+    assert_eq!((*status, body.as_str()), (200, css));
+    let probe = e.inspect(&req(attacker, "curl/8.9", "GET", "/static/app.css?v=3%27"));
+    assert_ne!(
+        probe.action,
+        Action::Pass,
+        "a query no visitor sent never reaches the app"
+    );
+}
+
+#[test]
+fn an_ignored_answer_the_shadow_cannot_keep_still_never_reaches_a_contained_machine() {
+    let (mut e, field) = ignored_health_engine(lurensic_core::ContainAction::Shadow);
+    let monitor = "198.51.100.32";
+    e.inspect(&req(monitor, "curl/8.9", "GET", "/healthz"));
+    let mut answer = req(monitor, "curl/8.9", "GET", "/healthz");
+    answer.status = 200;
+    answer.response_headers = vec![
+        ("content-type".into(), "application/json".into()),
+        ("cache-control".into(), "no-store".into()),
+    ];
+    answer.response_body = r#"{"ok":true}"#.into();
+    e.response(&answer);
+
+    let attacker = "203.0.113.80";
+    e.inspect(&req(attacker, "curl/8.9", "GET", &trip_url(&field)));
+    let probe = e.inspect(&req(attacker, "curl/8.9", "GET", "/healthz?x=1"));
+    assert!(probe.contained);
+    assert_ne!(probe.action, Action::Pass);
+}
+
+#[test]
+fn in_observe_mode_an_ignored_path_still_passes_for_a_contained_machine() {
+    let (mut e, _) = engine(Mode::Observe, |c| {
+        c.json_decoys = true;
+        c.containment.enabled = true;
+        c.ignore_paths = vec!["/healthz".into()];
+    });
+    let field = e.manifest()["decoys"]["json_field"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let attacker = "203.0.113.81";
+    e.inspect(&req(attacker, "curl/8.9", "GET", &trip_url(&field)));
+    for target in ["/healthz", "/healthz?x=%27"] {
+        let i = e.inspect(&req(attacker, "curl/8.9", "GET", target));
+        assert_eq!(i.action, Action::Pass, "{target}");
+        assert!(!i.decorate_html && !i.decorate_json, "{target}");
+    }
+}
+
 #[test]
 fn a_fetch_recorded_on_one_instance_is_linked_on_another() {
     let (mut a, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
@@ -4567,4 +4877,164 @@ fn someone_who_opens_a_link_to_the_env_file_is_never_tied_to_its_keys() {
     );
     assert!(!i.contain.iter().any(|m| m.target == "198.51.100.60"));
     assert!(i.contain.iter().any(|m| m.target == "203.0.113.70"));
+}
+
+/// A browser from before Fetch Metadata, which sends no `Sec-Fetch-*` headers.
+const OLD_SAFARI: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Safari/605.1.15";
+
+fn signed_in(mut r: Request, subject: &str) -> Request {
+    r.subject = subject.into();
+    r
+}
+
+/// `request.lured` of the first event for `rule`, false when absent.
+fn lured(events: &[String], rule: &str) -> bool {
+    let all = events_of(events, rule);
+    let first = all
+        .first()
+        .unwrap_or_else(|| panic!("no {rule} in {:?}", rules_of(events)));
+    first["request"]["lured"].as_bool().unwrap_or(false)
+}
+
+#[test]
+fn a_signed_in_visitor_sent_a_crafted_link_is_marked_lured_and_never_contained() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let env = respond_body(&e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let key = env_credential(&env).to_string();
+    let link = format!("/search?q={key}");
+    let visitors = [
+        (
+            "a link opened from an email or chat app",
+            clicked_link(req("198.51.100.40", BROWSER, "GET", &link)),
+        ),
+        (
+            "a link in a browser from before Fetch Metadata",
+            req("198.51.100.41", OLD_SAFARI, "GET", &link),
+        ),
+        (
+            "a link on another site",
+            with_header(
+                with_header(
+                    req("198.51.100.42", BROWSER, "GET", &link),
+                    "sec-fetch-site",
+                    "cross-site",
+                ),
+                "sec-fetch-mode",
+                "navigate",
+            ),
+        ),
+        (
+            "a form on another site",
+            with_header(
+                with_body(
+                    req("198.51.100.43", BROWSER, "POST", "/login"),
+                    "application/x-www-form-urlencoded",
+                    &format!("email=a%40b.c&password={key}"),
+                ),
+                "sec-fetch-site",
+                "cross-site",
+            ),
+        ),
+    ];
+    for (who, r) in visitors {
+        let ip = r.ip.clone();
+        let i = e.inspect(&signed_in(r, "acct_7"));
+        let used = events_of(&i.events, "honeytoken.used");
+        assert_eq!(used[0]["subject"], "acct_7", "{who}");
+        assert!(
+            lured(&i.events, "honeytoken.used"),
+            "{who} is not marked lured"
+        );
+        if !events_of(&i.events, "session.flagged").is_empty() {
+            assert!(
+                lured(&i.events, "session.flagged"),
+                "{who} flagged without lured"
+            );
+        }
+        // The machine that fetched the fake .env is contained, as it should
+        // be. The visitor is not.
+        assert!(!i.contained, "{who} was contained");
+        assert!(
+            i.contain.iter().all(|m| !m.target.contains(&ip)),
+            "{who} was contained"
+        );
+        assert!(
+            events_of(&i.events, "containment.started")
+                .iter()
+                .all(|c| c["evidence"]["linked"] == true),
+            "{who} started its own containment"
+        );
+    }
+}
+
+#[test]
+fn a_planted_key_a_tool_sends_is_not_marked_lured_and_contains() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let env = respond_body(&e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let key = env_credential(&env).to_string();
+    let sent = [
+        (
+            "in a header",
+            with_header(
+                req("203.0.113.30", "python-httpx/0.27", "GET", "/api/orders"),
+                "authorization",
+                &format!("Bearer {key}"),
+            ),
+        ),
+        (
+            "in the query",
+            req(
+                "203.0.113.31",
+                "python-httpx/0.27",
+                "GET",
+                &format!("/search?q={key}"),
+            ),
+        ),
+        (
+            "in a JSON body",
+            with_body(
+                req("203.0.113.32", "python-httpx/0.27", "POST", "/login"),
+                "application/json",
+                &format!(r#"{{"password":"{key}"}}"#),
+            ),
+        ),
+    ];
+    for (where_, r) in sent {
+        let i = e.inspect(&signed_in(r, "acct_8"));
+        assert!(
+            !lured(&i.events, "honeytoken.used"),
+            "{where_} is marked lured"
+        );
+        assert!(!i.contain.is_empty(), "{where_} did not contain");
+    }
+}
+
+#[test]
+fn an_edited_sealed_value_in_a_crafted_link_contains_nobody() {
+    let (mut e, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let forged = e.seal("1043").replace("1043", "1044");
+    let out = e.verify_sealed(
+        &signed_in(
+            clicked_link(req("198.51.100.50", BROWSER, "GET", "/orders")),
+            "acct_9",
+        ),
+        &forged,
+        "order",
+    );
+    assert!(!out.valid);
+    assert!(lured(&out.events, "tamper.sealed_value"));
+    assert!(out.contain.is_empty(), "the visitor was contained");
+    assert!(events_of(&out.events, "containment.started").is_empty());
+
+    let out = e.verify_sealed(
+        &req("203.0.113.50", "python-httpx/0.27", "GET", "/orders"),
+        &forged,
+        "order",
+    );
+    assert!(!lured(&out.events, "tamper.sealed_value"));
+    assert!(!out.contain.is_empty(), "a tool's edit did not contain");
 }

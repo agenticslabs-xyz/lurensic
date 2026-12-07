@@ -1,6 +1,6 @@
 {
   "name": "@agenticslabs/lurensic",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Lurensic runtime for Node, Bun, Deno and Cloudflare Workers, with the engine, onDetect, event destinations, a fetch adapter and the CLI. It detects AI-driven attacks through deception. It also secures AI agents with canaries that report a leaked prompt.",
   "license": "Apache-2.0",
   "author": "Agentics Labs (https://agenticslabs.xyz)",

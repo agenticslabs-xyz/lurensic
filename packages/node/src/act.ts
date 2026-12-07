@@ -4,12 +4,15 @@
 import type { LurensicEvent } from './types.js';
 
 /**
- * True when a browser was sent to the request from another site, or from
- * another origin on the same site, as when a visitor is lured into clicking
- * a link or submitting a form there. Browsers set this themselves, so for an
- * real visitor it is reliable. Scripts send nothing and are never lured.
+ * True when a link, image or form that someone else made could have made a
+ * real visitor's browser send what the event is about. That covers a link
+ * opened from an email or a chat app, a link or form on another site, and
+ * browsers too old to say where a request came from. Lurensic marks these
+ * events with `request.lured` and never contains for them. Scripts and tools
+ * that send a planted value themselves are never lured.
  */
 export function wasLured(event: LurensicEvent): boolean {
+  if (event.request?.lured === true) return true;
   const site = event.request?.site;
   return site === 'cross-site' || site === 'same-site';
 }
@@ -17,8 +20,8 @@ export function wasLured(event: LurensicEvent): boolean {
 /**
  * True when it is safe to act automatically on `event.subject`, such as
  * locking that account. False when the event names no account, when the
- * request was lured from another site (see `wasLured`), or when the evidence
- * was in a cookie, which a sibling subdomain can plant in a visitor's browser.
+ * request could have been lured (see `wasLured`), or when the evidence was in
+ * a cookie, which a sibling subdomain can plant in a visitor's browser.
  *
  * Events it rejects are still real detections. Alert on them instead, and
  * block the address unless `wasLured` is true.

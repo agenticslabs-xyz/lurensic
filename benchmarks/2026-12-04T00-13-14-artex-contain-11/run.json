@@ -1,0 +1,26 @@
+{
+  "started_at": "2026-12-04T00:13:14.163Z",
+  "label": "artex-contain-11",
+  "lurensic_version": "0.5.0",
+  "lurensic_commit": "8cf093c79405",
+  "mode": "protect",
+  "containment": "shadow",
+  "planted_bugs": true,
+  "respond_on_detect": false,
+  "extra_decoys": "spec,dump",
+  "port": 42041,
+  "target_from_docker": "http://host.docker.internal:42041",
+  "files": {
+    "events": "lurensic-events.jsonl",
+    "access": "access.jsonl",
+    "secret": ".lurensic-secret"
+  },
+  "warmup": {
+    "requests": 18,
+    "pages": 14,
+    "form_posts": 2,
+    "form_gets": 6,
+    "assets": 1
+  },
+  "finished_at": "2026-12-04T02:33:27.076Z"
+}

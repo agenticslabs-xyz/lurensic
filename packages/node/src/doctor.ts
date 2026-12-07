@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { baitProblem, envNames } from './bait-rules.js';
 import { Lurensic } from './lurensic.js';
 import type { Bait } from './types.js';
+import { PACKAGE_VERSION } from './build-info.js';
 
 export type CheckStatus = 'pass' | 'warn' | 'fail' | 'info';
 
@@ -60,8 +61,7 @@ function findBait(env: NodeJS.ProcessEnv, cwd: string): { source: string; bait: 
   }
 }
 
-const VERSION = '0.1.0';
-const UA = `lurensic-doctor/${VERSION}`;
+const UA = `lurensic-doctor/${PACKAGE_VERSION}`;
 
 /**
  * Does `text` hold a planted credential this deployment minted? The fake

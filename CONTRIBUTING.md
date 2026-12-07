@@ -39,7 +39,7 @@ with pnpm, which puts out the core before the adapters. It creates a GitHub rele
 publish with plain `npm publish`, which would ship the `workspace:^` ranges as they are.
 
 npm trusts `release.yml` in this repository as the publisher of all three packages, so the workflow needs no
-npm token. Every release carries provenance. Only repository admins can push `v*` tags.
+npm token. Releases from the public repository carry npm provenance. Only repository admins can push `v*` tags.
 
 ## Adding a detection rule
 
@@ -50,11 +50,11 @@ npm token. Every release carries provenance. Only repository admins can push `v*
 ## Adding a language adapter
 
 Follow [Writing an adapter](docs/guides/new-adapter.md). It describes the contract with the engine, the requests a
-framework rejects, the JSON blocklist every adapter writes and the test suites every adapter must pass.
+framework rejects and the test suites every adapter must pass.
 
 ## Adding an enforcer
 
-Lurensic ships only provider-neutral enforcers, in `packages/node/src/enforce.ts`. Integrations with a particular
+Lurensic ships only provider-neutral enforcers, in `packages/node/src/enforce.ts` and `packages/node/src/files.ts`. Integrations with a particular
 firewall, CDN or WAF belong in the recipes in `docs/guides/firewall.md`, not in the package. A new built-in enforcer
 receives contained machines through the `Enforcer` interface, runs off the request path, must never push private
 addresses unless asked and keeps any credentials out of logs and errors. It comes with tests.

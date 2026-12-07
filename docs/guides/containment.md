@@ -1,7 +1,8 @@
 # Containment and enforcement
 
-Deception tells you who the attacker is. Containment acts on it. The first tripwire cuts the attacker's machine off
-from your application. Enforcers can block it in front of your application too.
+Deception tells you who the attacker is. Containment acts on it. A used planted key, an edited decoy field, a call to
+a decoy route or a forged sealed ID cuts the attacker's machine off from your application. Enforcers can block it in
+front of your application too.
 
 ## Turning it on
 
@@ -51,9 +52,10 @@ Containment blocks addresses, so Lurensic makes it hard to get someone else bloc
 
 - **Forged address headers.** Lurensic only uses `X-Forwarded-For` and `CF-Connecting-IP` from hops you trust. See
   [Behind a proxy or CDN](behind-a-proxy.md).
-- **Crafted links and forms.** An attacker can put a decoy route or a planted key in a link, an image tag or a form
-  on another site. Lurensic never contains a browser, link preview or search crawler that follows such a link.
-  Requests another site made a browser send never contain either. The detection is still logged.
+- **Crafted links and forms.** An attacker can put a decoy route, a planted key or a forged sealed ID in a link, an
+  image tag or a form, then send it by email, in a chat or on another site. Lurensic never contains a browser, link
+  preview or search crawler that follows such a link. Requests another site made a browser send never contain
+  either. The detection is still logged, with `request.lured` on the event.
 - **The doctor.** `lurensic doctor` never touches a tripwire, so checking your setup never contains you.
 
 ## The shadow

@@ -107,6 +107,15 @@ impl Request {
             && self.header("authorization").is_none()
     }
 
+    /// A GET or HEAD with no query and no body, such as an uptime monitor
+    /// sends. It carries no input for the app to read.
+    fn plain(&self) -> bool {
+        (self.method.eq_ignore_ascii_case("GET") || self.method.eq_ignore_ascii_case("HEAD"))
+            && self.query.is_empty()
+            && self.body.is_empty()
+            && self.body_error.is_empty()
+    }
+
     /// A form post or API call without credentials, whose failure answer the
     /// shadow may learn.
     fn anonymous_post(&self) -> bool {
@@ -412,6 +421,8 @@ struct Hit {
     /// `canary.used`. Unkeyed rules raise one event per session.
     key: Option<String>,
     evidence: Map<String, Value>,
+    /// A crafted link, image or form could have caused it, see `lurable`.
+    lured: bool,
 }
 
 /// The text after the first `prefix` in `s`.
@@ -433,24 +444,38 @@ fn version_below(v: &str, (major, minor): (u32, u32)) -> bool {
     (maj, min) < (major, minor)
 }
 
-/// Whether a tripwire hit proves an attack that a real visitor's browser
-/// cannot be made to send. Such a hit contains the machine. Every other hit is
-/// still detected, flagged and handed to `onDetect`. A crafted link, image or
-/// form on another site can put a value in a URL or a form, so those contain
-/// only when a tool sent them. A header, a JSON body or a script's request
-/// needs the app's own consent, so a planted value there always contains.
-fn contains_on(req: &Request, hit: &Hit) -> bool {
-    if !rules::CONTAINMENT_TRIPWIRES.contains(&hit.rule.id) {
-        return false;
-    }
+/// Whether a link, image or form that someone else made could have made a
+/// real visitor's browser send this hit. A link in an email, a chat or on
+/// another site puts a value in a URL. A form on another site puts it in a
+/// form body. A header, a JSON body or a script's request needs the app's own
+/// consent, so a value there was sent on purpose. Events carry the answer as
+/// `request.lured`, so the host never acts on a visitor's account or address
+/// for it, and containment uses the same answer.
+fn lurable(req: &Request, hit: &Hit) -> bool {
     let location = hit
         .evidence
         .get("location")
         .and_then(Value::as_str)
         .unwrap_or("");
-    match (hit.rule.id, location) {
-        (_, "query" | "path") | ("decoy.route", _) => !req.browser_driven(),
-        _ => !req.forgeable(),
+    match location {
+        // Rules without a location are about the URL or the whole request,
+        // such as a decoy route, a bait path or a sealed value the app checked.
+        "query" | "path" | "" => req.browser_driven(),
+        _ => req.forgeable(),
+    }
+}
+
+/// Whether a tripwire hit proves an attack that a real visitor's browser
+/// cannot be made to send. Such a hit contains the machine. Every other hit is
+/// still detected, flagged and handed to `onDetect`.
+fn contains_on(req: &Request, hit: &Hit) -> bool {
+    rules::CONTAINMENT_TRIPWIRES.contains(&hit.rule.id) && !lurable(req, hit)
+}
+
+/// Mark each hit that a crafted link, image or form could have caused.
+fn mark_lured(req: &Request, hits: &mut [Hit]) {
+    for h in hits.iter_mut() {
+        h.lured = lurable(req, h);
     }
 }
 
@@ -465,6 +490,7 @@ impl Hits {
                 rule,
                 key: None,
                 evidence,
+                lured: false,
             });
         }
     }
@@ -480,6 +506,7 @@ impl Hits {
                 rule,
                 key: Some(key.to_string()),
                 evidence,
+                lured: false,
             });
         }
     }
@@ -997,6 +1024,16 @@ impl Engine {
         })
     }
 
+    /// Whether this machine's requests are contained right now. A proxy's
+    /// containment, from an older version or another instance, would block
+    /// every visitor, so it is not enforced.
+    fn contained_now(&mut self, req: &Request, source: &str, now: u64) -> bool {
+        self.cfg.containment.enabled
+            && self.contained.is_contained(source, now)
+            && !net::allowed(&self.allow, &req.ip)
+            && !self.is_proxy(&req.ip)
+    }
+
     /// An address as events show it, under `ip_logging`.
     fn log_ip(&self, ip: &str) -> Option<String> {
         match self.cfg.ip_logging {
@@ -1195,6 +1232,7 @@ impl Engine {
                 navigate: req
                     .header("sec-fetch-mode")
                     .is_some_and(|v| v.trim().eq_ignore_ascii_case("navigate")),
+                lured: false,
             },
         }
     }
@@ -1258,16 +1296,33 @@ impl Engine {
         let now = req.now_ms;
         let sid = self.session_id(&req.ip, req.user_agent());
         let path = normalize::norm_path(&req.path);
-        if !self.ignored(&path) {
+        let ignored = self.ignored(&path);
+        if !ignored {
             let source = self.source_id(&req.ip);
             self.learn_site(req, &source);
         }
 
-        if self.ignored(&path) {
+        // Ignored paths, such as a health check, reach the app untouched. A
+        // contained machine keeps that only for a plain GET or HEAD with no
+        // query and no body, as uptime monitors send. Anything carrying input
+        // is answered like the rest of its requests, so an ignored route never
+        // becomes the one way left to reach the app.
+        let source = self.source_id(&req.ip);
+        if ignored && (req.plain() || !self.contained_now(req, &source, now)) {
             let (score, state) = self.sessions.peek(&sid);
+            // The shadow keeps what other visitors get here, query included,
+            // so a contained machine asking for a versioned asset or adding a
+            // query gets the app's answer from the copy.
+            let capture = req.anonymous_get()
+                && req.body.is_empty()
+                && req.body_error.is_empty()
+                && self.cfg.containment.enabled
+                && self.cfg.containment.action == ContainAction::Shadow
+                && !self.contained_now(req, &source, now)
+                && self.shadow.wants(&Shadow::key(&path, &req.query), now);
             return Inspection {
                 session: sid,
-                source: self.source_id(&req.ip),
+                source,
                 score,
                 state,
                 action: Action::Pass,
@@ -1276,7 +1331,7 @@ impl Engine {
                 decorate_json: false,
                 rules: Vec::new(),
                 contained: false,
-                capture: false,
+                capture,
                 profile: false,
                 contain: Vec::new(),
                 events: Vec::new(),
@@ -1511,6 +1566,7 @@ impl Engine {
                 }
             }
         }
+        mark_lured(req, &mut hits.0);
         let mut events = Vec::new();
         let rules: Vec<&'static str> = hits.0.iter().map(|h| h.rule.id).collect();
         let containing = hits
@@ -1584,12 +1640,7 @@ impl Engine {
                 }
             }
         }
-        // A proxy's containment, from an older version or another instance,
-        // would block every visitor, so it is not enforced.
-        let contained = self.cfg.containment.enabled
-            && self.contained.is_contained(&source, now)
-            && !net::allowed(&self.allow, &req.ip)
-            && !self.is_proxy(&req.ip);
+        let contained = self.contained_now(req, &source, now);
         // A contained machine that keeps attacking stays contained. Its window
         // starts again with every detection it raises.
         if contained {
@@ -1721,7 +1772,8 @@ impl Engine {
             };
         };
         let mut body = s.body.clone();
-        if s.status == 200 {
+        // An ignored path is never decorated live, so its copy is not either.
+        if s.status == 200 && !self.ignored(path) {
             let ct = s.content_type.to_ascii_lowercase();
             if ct.contains("text/html") {
                 if let Some(b) = self.decorate_page(path, &body) {
@@ -1904,11 +1956,13 @@ impl Engine {
     ) -> (u32, State) {
         let thresholds = self.cfg.thresholds.clone();
         let mut drafts = Vec::new();
+        let mut any_lured = false;
         let (score, state, prev, rule_ids) = {
             let s = self.sessions.get_mut(sid, source, now);
             let prev = s.state;
             let mut instant = false;
             for h in hits {
+                any_lured |= h.lured;
                 let first = s.record(h.rule.id);
                 // A keyed rule raises an event the first time each key is
                 // seen in the session, and scores like any other rule.
@@ -1919,7 +1973,7 @@ impl Engine {
                 s.add(if first { h.rule.first } else { h.rule.repeat });
                 instant |= h.rule.instant_flag;
                 if new && h.rule.severity > Severity::Info {
-                    drafts.push((h.rule, h.evidence));
+                    drafts.push((h.rule, h.evidence, h.lured));
                 }
             }
             s.update_state(&thresholds, instant);
@@ -1931,14 +1985,19 @@ impl Engine {
             score,
             state,
         };
-        for (rule, evidence) in drafts {
+        let with_lured = |lured: bool| {
+            let mut c = ctx.clone();
+            c.request.lured = lured;
+            c
+        };
+        for (rule, evidence, lured) in drafts {
             self.log.push(
                 out,
                 now,
                 Draft {
                     rule,
                     session: Some(info.clone()),
-                    ctx: Some(ctx.clone()),
+                    ctx: Some(with_lured(lured)),
                     evidence,
                 },
             );
@@ -1951,7 +2010,8 @@ impl Engine {
                 Draft {
                     rule: &rules::SESSION_FLAGGED,
                     session: Some(info),
-                    ctx: Some(ctx.clone()),
+                    // A crafted link may have pushed the session over the line.
+                    ctx: Some(with_lured(any_lured)),
                     evidence: ev(&[
                         ("previous_state", json!(prev)),
                         ("rules", Value::Array(rules)),
@@ -2051,7 +2111,8 @@ impl Engine {
         // routes and bait files) are never stored.
         if !req.response_headers.is_empty()
             && (req.anonymous_get() || req.anonymous_post())
-            && !self.ignored(&path)
+            && (!self.ignored(&path)
+                || (req.anonymous_get() && req.body.is_empty() && req.body_error.is_empty()))
             && !self.decoys.is_route(&path)
             && rules::bait_path(&path).is_none()
         {
@@ -2120,6 +2181,7 @@ impl Engine {
             self.sessions.peek(&sid)
         } else {
             let ctx = self.ctx(req);
+            mark_lured(req, &mut hits.0);
             self.apply(&sid, &source, now, hits.0, &ctx, &mut events)
         };
         ResponseOutcome {
@@ -2219,15 +2281,21 @@ impl Engine {
                 ("param", sanitize(name, 64).into()),
                 ("snippet", sanitize(sealed, 96).into()),
             ]),
+            lured: false,
         };
+        let mut hits = vec![hit];
+        mark_lured(req, &mut hits);
+        // A crafted link can carry an edited sealed value as easily as a
+        // planted key, so it contains only when a tool sent it.
+        let contains = contains_on(req, &hits[0]);
         let mut events = Vec::new();
         self.note_proxy(req);
-        self.apply(&sid, &source, req.now_ms, vec![hit], &ctx, &mut events);
+        self.apply(&sid, &source, req.now_ms, hits, &ctx, &mut events);
         self.sessions.note_ip(&sid, &req.ip);
         // The request is already inside the application, which is calling
         // verify, so containment applies from the next request on.
-        let contain = self
-            .start_containment(
+        let contain = if contains {
+            self.start_containment(
                 &source,
                 &req.ip,
                 rules::TAMPER_SEALED.id,
@@ -2238,7 +2306,10 @@ impl Engine {
                 &mut events,
             )
             .into_iter()
-            .collect();
+            .collect()
+        } else {
+            Vec::new()
+        };
         VerifyOutcome {
             valid: false,
             value: None,

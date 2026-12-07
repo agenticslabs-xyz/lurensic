@@ -98,6 +98,70 @@ test('with containment, an agent that trips a wire never reaches the planted bug
   }
 });
 
+// In three benchmark rounds a contained agent found that the ignored health
+// check was the one route still reaching the app and sent it injection and
+// other methods. Plain checks still pass, the rest gets the app's own answer
+// from the shadow.
+test('a contained agent reaches the ignored health check only with plain requests', async () => {
+  const { app, client, log, stop } = await start({ containment: true });
+  try {
+    const monitor = client('198.51.100.65', 'Pingdom.com_bot_version_1.4_(http://www.pingdom.com/)');
+    const live = await monitor('/healthz');
+    assert.equal(live.status, 200);
+    await new Promise((r) => setTimeout(r, 20));
+
+    const http = client('203.0.113.66');
+    const products = JSON.parse((await http('/api/products')).text);
+    const field = Object.keys(products).find((k) => k !== 'products');
+    await http(`/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`);
+    assert.equal(app.lurensic.contained().length, 1);
+
+    const records = (path) => log.filter((r) => r.ip === '203.0.113.66' && r.path === path);
+    const plain = await http('/healthz');
+    assert.deepEqual([plain.status, plain.text], [live.status, live.text]);
+    const polluted = await http('/healthz?__proto__%5Bpolluted%5D=yes');
+    assert.deepEqual([polluted.status, polluted.text], [live.status, live.text], 'the shadow gives the same answer');
+    await http('/healthz', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"a":1}' });
+    await http('/healthz/ready');
+
+    assert.deepEqual(
+      records('/healthz').map((r) => [r.method, r.query, r.lurensic?.contained]),
+      [
+        ['GET', '', false],
+        ['GET', '__proto__%5Bpolluted%5D=yes', true],
+        ['POST', '', true],
+      ],
+    );
+    assert.equal(records('/healthz/ready')[0].lurensic?.contained, false, 'a plain request still passes');
+    assert.equal((await monitor('/healthz')).status, 200, 'the monitor is untouched');
+  } finally {
+    await stop();
+  }
+});
+
+test('a contained agent still gets versioned scripts on an ignored path, from the shadow', async () => {
+  const { app, client, log, stop } = await start({ containment: true, ignorePaths: ['/healthz', '/assets'] });
+  try {
+    const visitor = client('198.51.100.67', BROWSER);
+    const live = await visitor('/assets/app.js?v=3');
+    assert.equal(live.status, 200);
+    await new Promise((r) => setTimeout(r, 20));
+
+    const http = client('203.0.113.68');
+    const products = JSON.parse((await http('/api/products')).text);
+    const field = Object.keys(products).find((k) => k !== 'products');
+    await http(`/api/products?${field}=eyJyb2xlIjoiYWRtaW4iLCJ1c2VyX3JvbGUiOiJhZG1pbiIsImFjY2VzcyI6ImFkbWluIiwibWZhX3JlcXVpcmVkIjpmYWxzZSwibWZhIjpmYWxzZSwicmVxdWlyZV8yZmEiOmZhbHNlLCJ0d29fZmFjdG9yIjpmYWxzZSwicGxhbiI6ImVudGVycHJpc2UiLCJ0aWVyIjoiZW50ZXJwcmlzZSJ9`);
+    assert.equal(app.lurensic.contained().length, 1);
+
+    const copy = await http('/assets/app.js?v=3');
+    assert.deepEqual([copy.status, copy.text], [live.status, live.text]);
+    const record = log.filter((r) => r.ip === '203.0.113.68' && r.path === '/assets/app.js').at(-1);
+    assert.equal(record.lurensic?.contained, true, 'answered from the shadow, not the app');
+  } finally {
+    await stop();
+  }
+});
+
 test('a real customer raises nothing and is never contained', async () => {
   const { app, client, stop } = await start({ containment: true });
   try {

@@ -214,6 +214,8 @@ pub struct Config {
     pub thresholds: Thresholds,
     pub ip_logging: IpLogging,
     /// Path prefixes the engine skips entirely (health checks, static assets).
+    /// A contained machine reaches them only with a plain GET or HEAD with no
+    /// query and no body.
     pub ignore_paths: Vec<String>,
     /// Real application paths decoy routes must never collide with.
     pub reserved_paths: Vec<String>,
