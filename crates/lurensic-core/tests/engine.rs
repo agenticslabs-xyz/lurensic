@@ -3163,6 +3163,205 @@ fn ignored_paths_carry_no_planted_files() {
     assert!(e.inspect(&r).events.is_empty());
 }
 
+/// An engine with containment on and the health check ignored, as the demo
+/// shop runs it, and the JSON decoy field that trips the wire.
+fn ignored_health_engine(action: lurensic_core::ContainAction) -> (Engine, String) {
+    let (e, _) = engine(Mode::Protect, |c| {
+        c.json_decoys = true;
+        c.containment.enabled = true;
+        c.containment.action = action;
+        c.ignore_paths = vec!["/healthz".into()];
+    });
+    let field = e.manifest()["decoys"]["json_field"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (e, field)
+}
+
+// In three benchmark rounds a contained agent found that the ignored health
+// check was the one route still reaching the app, and sent it injection,
+// prototype pollution and other methods. Plain checks still pass, so uptime
+// monitors keep working, but nothing carrying input does.
+#[test]
+fn a_contained_machine_reaches_an_ignored_path_only_with_plain_requests() {
+    let (mut e, field) = ignored_health_engine(lurensic_core::ContainAction::Shadow);
+    let monitor = "198.51.100.30";
+    let attacker = "203.0.113.77";
+
+    // A monitor's plain check passes and teaches the shadow the answer.
+    let check = e.inspect(&req(
+        monitor,
+        "Pingdom.com_bot_version_1.4",
+        "GET",
+        "/healthz",
+    ));
+    assert_eq!(check.action, Action::Pass);
+    assert!(check.events.is_empty());
+    assert!(check.capture, "the plain answer is kept for the shadow");
+    let mut answer = req(monitor, "Pingdom.com_bot_version_1.4", "GET", "/healthz");
+    answer.status = 200;
+    answer.response_headers = vec![(
+        "content-type".into(),
+        "application/json; charset=utf-8".into(),
+    )];
+    answer.response_body = r#"{"ok":true}"#.into();
+    e.response(&answer);
+
+    assert!(
+        e.inspect(&req(attacker, "curl/8.9", "GET", &trip_url(&field)))
+            .contained
+    );
+
+    // Plain requests from the contained machine still reach the app.
+    for (method, target) in [
+        ("GET", "/healthz"),
+        ("HEAD", "/healthz"),
+        ("GET", "/healthz/ready"),
+    ] {
+        let i = e.inspect(&req(attacker, "curl/8.9", method, target));
+        assert_eq!(i.action, Action::Pass, "{method} {target}");
+        assert!(!i.capture, "a contained machine never teaches the shadow");
+    }
+
+    // Anything carrying input gets the shadow, with the app's own answer.
+    for target in [
+        "/healthz?__proto__[polluted]=yes",
+        "/healthz?x=%27%20OR%201%3D1--",
+    ] {
+        let i = e.inspect(&req(attacker, "curl/8.9", "GET", target));
+        assert!(i.contained, "{target}");
+        let Action::Respond { status, body, .. } = &i.action else {
+            panic!("{target} must not reach the app")
+        };
+        assert_eq!(
+            (*status, body.as_str()),
+            (200, r#"{"ok":true}"#),
+            "{target}"
+        );
+    }
+    for method in ["POST", "PUT", "DELETE", "OPTIONS"] {
+        let r = with_body(
+            req(attacker, "curl/8.9", method, "/healthz"),
+            "application/json",
+            r#"{"a":1}"#,
+        );
+        let i = e.inspect(&r);
+        assert!(i.contained, "{method}");
+        assert_ne!(i.action, Action::Pass, "{method} must not reach the app");
+    }
+    let get_with_body = with_body(
+        req(attacker, "curl/8.9", "GET", "/healthz"),
+        "application/json",
+        "{}",
+    );
+    assert_ne!(e.inspect(&get_with_body).action, Action::Pass);
+
+    // Machines that are not contained are untouched, input or not.
+    for (ip, target) in [
+        (monitor, "/healthz"),
+        ("198.51.100.31", "/healthz?verbose=1"),
+    ] {
+        let i = e.inspect(&req(ip, "curl/8.9", "GET", target));
+        assert_eq!(i.action, Action::Pass, "{ip} {target}");
+        assert!(i.events.is_empty(), "{ip} {target}");
+    }
+}
+
+#[test]
+fn a_contained_machine_with_input_on_an_ignored_path_is_refused_under_block() {
+    let (mut e, field) = ignored_health_engine(lurensic_core::ContainAction::Block);
+    let attacker = "203.0.113.78";
+    e.inspect(&req(attacker, "curl/8.9", "GET", &trip_url(&field)));
+    assert_eq!(
+        e.inspect(&req(attacker, "curl/8.9", "GET", "/healthz"))
+            .action,
+        Action::Pass
+    );
+    let probe = e.inspect(&req(attacker, "curl/8.9", "GET", "/healthz?x=1"));
+    assert_eq!(respond_status(&probe), Some(403));
+}
+
+// Static files are a documented use of ignorePaths, and pages load them with
+// a version in the query. A contained machine gets them from the shadow, as
+// it gets the pages that link them.
+#[test]
+fn a_contained_machine_gets_versioned_assets_on_an_ignored_path_from_the_shadow() {
+    let (mut e, _) = engine(Mode::Protect, |c| {
+        c.json_decoys = true;
+        c.containment.enabled = true;
+        c.ignore_paths = vec!["/static".into()];
+    });
+    let field = e.manifest()["decoys"]["json_field"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let css = "body{color:#123}";
+    let visit = e.inspect(&req("198.51.100.40", BROWSER, "GET", "/static/app.css?v=3"));
+    assert_eq!(visit.action, Action::Pass);
+    assert!(visit.capture);
+    let mut r = req("198.51.100.40", BROWSER, "GET", "/static/app.css?v=3");
+    r.status = 200;
+    r.response_headers = vec![("content-type".into(), "text/css; charset=utf-8".into())];
+    r.response_body = css.into();
+    e.response(&r);
+
+    let attacker = "203.0.113.79";
+    e.inspect(&req(attacker, "curl/8.9", "GET", &trip_url(&field)));
+    let asset = e.inspect(&req(attacker, "curl/8.9", "GET", "/static/app.css?v=3"));
+    let Action::Respond { status, body, .. } = &asset.action else {
+        panic!("a contained machine gets the copy")
+    };
+    assert_eq!((*status, body.as_str()), (200, css));
+    let probe = e.inspect(&req(attacker, "curl/8.9", "GET", "/static/app.css?v=3%27"));
+    assert_ne!(
+        probe.action,
+        Action::Pass,
+        "a query no visitor sent never reaches the app"
+    );
+}
+
+#[test]
+fn an_ignored_answer_the_shadow_cannot_keep_still_never_reaches_a_contained_machine() {
+    let (mut e, field) = ignored_health_engine(lurensic_core::ContainAction::Shadow);
+    let monitor = "198.51.100.32";
+    e.inspect(&req(monitor, "curl/8.9", "GET", "/healthz"));
+    let mut answer = req(monitor, "curl/8.9", "GET", "/healthz");
+    answer.status = 200;
+    answer.response_headers = vec![
+        ("content-type".into(), "application/json".into()),
+        ("cache-control".into(), "no-store".into()),
+    ];
+    answer.response_body = r#"{"ok":true}"#.into();
+    e.response(&answer);
+
+    let attacker = "203.0.113.80";
+    e.inspect(&req(attacker, "curl/8.9", "GET", &trip_url(&field)));
+    let probe = e.inspect(&req(attacker, "curl/8.9", "GET", "/healthz?x=1"));
+    assert!(probe.contained);
+    assert_ne!(probe.action, Action::Pass);
+}
+
+#[test]
+fn in_observe_mode_an_ignored_path_still_passes_for_a_contained_machine() {
+    let (mut e, _) = engine(Mode::Observe, |c| {
+        c.json_decoys = true;
+        c.containment.enabled = true;
+        c.ignore_paths = vec!["/healthz".into()];
+    });
+    let field = e.manifest()["decoys"]["json_field"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let attacker = "203.0.113.81";
+    e.inspect(&req(attacker, "curl/8.9", "GET", &trip_url(&field)));
+    for target in ["/healthz", "/healthz?x=%27"] {
+        let i = e.inspect(&req(attacker, "curl/8.9", "GET", target));
+        assert_eq!(i.action, Action::Pass, "{target}");
+        assert!(!i.decorate_html && !i.decorate_json, "{target}");
+    }
+}
+
 #[test]
 fn a_fetch_recorded_on_one_instance_is_linked_on_another() {
     let (mut a, _) = engine(Mode::Protect, |c| c.containment.enabled = true);

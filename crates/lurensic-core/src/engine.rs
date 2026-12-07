@@ -107,6 +107,15 @@ impl Request {
             && self.header("authorization").is_none()
     }
 
+    /// A GET or HEAD with no query and no body, such as an uptime monitor
+    /// sends. It carries no input for the app to read.
+    fn plain(&self) -> bool {
+        (self.method.eq_ignore_ascii_case("GET") || self.method.eq_ignore_ascii_case("HEAD"))
+            && self.query.is_empty()
+            && self.body.is_empty()
+            && self.body_error.is_empty()
+    }
+
     /// A form post or API call without credentials, whose failure answer the
     /// shadow may learn.
     fn anonymous_post(&self) -> bool {
@@ -1015,6 +1024,16 @@ impl Engine {
         })
     }
 
+    /// Whether this machine's requests are contained right now. A proxy's
+    /// containment, from an older version or another instance, would block
+    /// every visitor, so it is not enforced.
+    fn contained_now(&mut self, req: &Request, source: &str, now: u64) -> bool {
+        self.cfg.containment.enabled
+            && self.contained.is_contained(source, now)
+            && !net::allowed(&self.allow, &req.ip)
+            && !self.is_proxy(&req.ip)
+    }
+
     /// An address as events show it, under `ip_logging`.
     fn log_ip(&self, ip: &str) -> Option<String> {
         match self.cfg.ip_logging {
@@ -1277,16 +1296,33 @@ impl Engine {
         let now = req.now_ms;
         let sid = self.session_id(&req.ip, req.user_agent());
         let path = normalize::norm_path(&req.path);
-        if !self.ignored(&path) {
+        let ignored = self.ignored(&path);
+        if !ignored {
             let source = self.source_id(&req.ip);
             self.learn_site(req, &source);
         }
 
-        if self.ignored(&path) {
+        // Ignored paths, such as a health check, reach the app untouched. A
+        // contained machine keeps that only for a plain GET or HEAD with no
+        // query and no body, as uptime monitors send. Anything carrying input
+        // is answered like the rest of its requests, so an ignored route never
+        // becomes the one way left to reach the app.
+        let source = self.source_id(&req.ip);
+        if ignored && (req.plain() || !self.contained_now(req, &source, now)) {
             let (score, state) = self.sessions.peek(&sid);
+            // The shadow keeps what other visitors get here, query included,
+            // so a contained machine asking for a versioned asset or adding a
+            // query gets the app's answer from the copy.
+            let capture = req.anonymous_get()
+                && req.body.is_empty()
+                && req.body_error.is_empty()
+                && self.cfg.containment.enabled
+                && self.cfg.containment.action == ContainAction::Shadow
+                && !self.contained_now(req, &source, now)
+                && self.shadow.wants(&Shadow::key(&path, &req.query), now);
             return Inspection {
                 session: sid,
-                source: self.source_id(&req.ip),
+                source,
                 score,
                 state,
                 action: Action::Pass,
@@ -1295,7 +1331,7 @@ impl Engine {
                 decorate_json: false,
                 rules: Vec::new(),
                 contained: false,
-                capture: false,
+                capture,
                 profile: false,
                 contain: Vec::new(),
                 events: Vec::new(),
@@ -1604,12 +1640,7 @@ impl Engine {
                 }
             }
         }
-        // A proxy's containment, from an older version or another instance,
-        // would block every visitor, so it is not enforced.
-        let contained = self.cfg.containment.enabled
-            && self.contained.is_contained(&source, now)
-            && !net::allowed(&self.allow, &req.ip)
-            && !self.is_proxy(&req.ip);
+        let contained = self.contained_now(req, &source, now);
         // A contained machine that keeps attacking stays contained. Its window
         // starts again with every detection it raises.
         if contained {
@@ -1741,7 +1772,8 @@ impl Engine {
             };
         };
         let mut body = s.body.clone();
-        if s.status == 200 {
+        // An ignored path is never decorated live, so its copy is not either.
+        if s.status == 200 && !self.ignored(path) {
             let ct = s.content_type.to_ascii_lowercase();
             if ct.contains("text/html") {
                 if let Some(b) = self.decorate_page(path, &body) {
@@ -2079,7 +2111,8 @@ impl Engine {
         // routes and bait files) are never stored.
         if !req.response_headers.is_empty()
             && (req.anonymous_get() || req.anonymous_post())
-            && !self.ignored(&path)
+            && (!self.ignored(&path)
+                || (req.anonymous_get() && req.body.is_empty() && req.body_error.is_empty()))
             && !self.decoys.is_route(&path)
             && rules::bait_path(&path).is_none()
         {

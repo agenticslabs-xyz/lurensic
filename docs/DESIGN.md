@@ -455,7 +455,9 @@ decoy field from a hidden form and get that visitor locked out.
 machine restarts that window. An attacker that keeps going stays contained. An address the attacker shared with
 others is freed an hour after the attacker stops. `lurensic.release(ip)` ends it early. Contained machines are held
 in a bounded table (`max_entries`), which drops the entry closest to expiry first when full. Ignored paths, such as
-health checks, are never contained.
+health checks, still pass a contained machine's plain GET or HEAD with no query and no body, so uptime monitors keep
+working. Anything else it sends to them is answered like the rest of its requests. The shadow keeps the answers other
+visitors got on ignored paths, query included, so a versioned script or style still loads from the copy.
 
 **Action.** With `block`, Lurensic answers `403 Forbidden`. With `shadow`, the default, Lurensic answers from copies of
 public responses and never from the live application.
@@ -629,7 +631,7 @@ The next planned optimisations are a binary envelope and Aho-Corasick matching f
 | `decoys.reservedPaths`, `decoys.reservedNames` | `[]` | Real paths and names that decoys must avoid |
 | `tarpit` | `false` | `true` or `{ minMs, maxMs }` |
 | `thresholds` | `{ suspicious: 30, flagged: 70 }` | |
-| `ignorePaths` | `[]` | Paths skipped entirely, such as health checks and static assets |
+| `ignorePaths` | `[]` | Paths skipped entirely, such as health checks and static assets. Each entry covers the paths under it. A contained machine reaches them only with a plain GET or HEAD with no query and no body |
 | `clientAddress` | `LURENSIC_PROXY`, else `render` when `RENDER=true`, else `lambda-web` when `AWS_LAMBDA_HTTP_ENDPOINT` is set, else none | A preset (`cloudflare`, `render`, `lambda-web` or `none`) or `{ trustedProxies, cloudflare, cloudflareRanges }`. The core resolves the client address from the peer and trusted headers. `none` also says nothing is in front of the app, which turns off the unlisted proxy check. See [Behind a proxy or CDN](guides/behind-a-proxy.md). |
 | `ipLogging` | `raw` | `raw`, `hashed` (keyed per deployment) or `omit` |
 | `destinations` | `[consoleDestination()]` | Called `sinks` before 0.4.0. That name still works |

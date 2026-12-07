@@ -342,7 +342,10 @@ export interface LurensicOptions {
   /** Slow down flagged sessions (protect mode). Default off. */
   tarpit?: boolean | { minMs?: number; maxMs?: number };
   thresholds?: { suspicious?: number; flagged?: number };
-  /** Path prefixes skipped entirely, e.g. `['/healthz', '/static']`. */
+  /**
+   * Path prefixes skipped entirely, e.g. `['/healthz', '/static']`. A contained machine
+   * reaches them only with a plain GET or HEAD with no query and no body.
+   */
   ignorePaths?: string[];
   /**
    * Let Lurensic work out the real client address from the connection and the

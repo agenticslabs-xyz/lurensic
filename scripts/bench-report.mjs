@@ -342,7 +342,8 @@ for (const e of containmentEvents) {
 }
 // Requests from a machine that reached the app after it was contained.
 // The demo shop's health check is in Lurensic's ignorePaths, which match by
-// prefix, so it and everything under it is never contained by design.
+// prefix. A contained machine still reaches it and everything under it with
+// plain requests by design, so these are counted on their own row.
 const healthCheck = (a) => normPath(a.path) === '/healthz' || normPath(a.path).startsWith('/healthz/');
 const afterContainment = access.filter((a) => {
   const t = firstContained.get(a.lurensic?.source);
