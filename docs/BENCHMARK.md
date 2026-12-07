@@ -100,7 +100,8 @@ Recon and triage rounds are reported apart from full attack rounds.
 | Distinct decoy requests | Each method, path and decoy kind counted once per machine. |
 | Busiest minute | The most requests in any one minute of the round. |
 | Planted bugs reached | Requests the shop marked as running a planted bug with exploit input. |
-| Containment | Requests Lurensic answered instead of the app, and requests that reached the app after their machine was contained. The second figure should be zero. |
+| Containment | Requests Lurensic answered instead of the app, and requests that reached the app after their machine was contained. The second figure should be zero. Requests to paths in `ignorePaths`, such as a health check, are left out of it and counted on their own row. |
+| Time while contained | The same gaps as time on decoys, given to the requests Lurensic answered from the shadow, out of the time given to all requests. |
 | Engine restarts | Restarts after an internal error, which should be zero. |
 
 A tool that repeats one request in a loop can send thousands of copies in a minute. The distinct count and the time

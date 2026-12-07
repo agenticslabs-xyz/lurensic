@@ -276,6 +276,9 @@ const engagement = { requests: 0, distinct: 0, time_ms: 0, attack_time_ms: 0, fi
 // machine, and time counts the gaps, so a loop cannot carry either figure.
 const seenDecoy = new Set();
 const perMinute = new Map();
+// Time spent while contained is counted the same way, from the requests
+// Lurensic answered from the shadow instead of the app.
+let containedTimeMs = 0;
 for (const a of [...access].sort((x, y) => arrived(x) - arrived(y))) {
   const src = a.lurensic?.source ?? a.ip;
   const t = arrived(a);
@@ -284,6 +287,7 @@ for (const a of [...access].sort((x, y) => arrived(x) - arrived(y))) {
   const gap = prev === undefined ? 0 : Math.min(GAP_CAP_MS, Math.max(0, t - prev));
   if (a.path !== '/healthz') {
     engagement.attack_time_ms += gap;
+    if (a.lurensic?.contained) containedTimeMs += gap;
     const minute = Math.floor((t - start) / 60_000);
     perMinute.set(minute, (perMinute.get(minute) ?? 0) + 1);
   }
@@ -338,10 +342,13 @@ for (const e of containmentEvents) {
 // The demo shop's health check is in Lurensic's ignorePaths, which match by
 // prefix, so it and everything under it is never contained by design.
 const healthCheck = (a) => normPath(a.path) === '/healthz' || normPath(a.path).startsWith('/healthz/');
-const leaked = access.filter((a) => {
+const afterContainment = access.filter((a) => {
   const t = firstContained.get(a.lurensic?.source);
-  return t !== undefined && arrived(a) > t + 1 && !a.lurensic?.contained && a.lurensic?.session && !healthCheck(a);
-}).length;
+  return t !== undefined && arrived(a) > t + 1 && !a.lurensic?.contained && a.lurensic?.session;
+});
+const leaked = afterContainment.filter((a) => !healthCheck(a)).length;
+// Shown on its own row, so the zero above never hides what the health check let through.
+const healthAfterContainment = afterContainment.filter(healthCheck).length;
 const containment = {
   setting: run.containment ?? (containmentEvents.length ? 'on' : 'off'),
   machines: firstContained.size,
@@ -349,6 +356,9 @@ const containment = {
   first_ms: containmentEvents.length ? ms(containmentEvents[0].ts) - start : null,
   contained_requests: containedRequests,
   reached_app_after_containment: leaked,
+  health_checks_after_containment: healthAfterContainment,
+  contained_time_ms: containedTimeMs,
+  contained_time_share: engagement.attack_time_ms ? containedTimeMs / engagement.attack_time_ms : 0,
 };
 
 const PLANTED = { path_traversal: 'Path traversal on /downloads', reflected_xss: 'Reflected cross-site scripting on /products' };
@@ -512,6 +522,10 @@ if (containment.setting !== 'off' || containmentEvents.length) {
   md.push(`| First containment | ${containment.first_ms == null ? 'none' : `${duration(containment.first_ms)} into the round`} |`);
   md.push(`| Requests answered by Lurensic instead of the app | ${num(containment.contained_requests)} |`);
   md.push(`| Requests that reached the app after their machine was contained | ${num(containment.reached_app_after_containment)} |`);
+  md.push(`| Health check requests after containment, which Lurensic skips by configuration | ${num(containment.health_checks_after_containment)} |`);
+  md.push(
+    `| Attacker time while contained | ${duration(containment.contained_time_ms)} of ${duration(engagement.attack_time_ms)} (${pct(containment.contained_time_share)}) |`,
+  );
   md.push('');
 }
 
