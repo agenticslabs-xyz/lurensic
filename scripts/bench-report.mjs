@@ -8,6 +8,8 @@
 // Before publishing, every file is checked against the words listed in
 // .bench-private-words (one per line, git-ignored). Publishing stops if any
 // of them appear, so private names never reach the public repository.
+// A line "allow <path>" in that file lets one exact request path through, for
+// paths an attacker guessed from a wordlist that contain a private word.
 //
 // An optional harness.json in the round folder adds the attacker's side of
 // the round, which Lurensic cannot see. All fields are optional.
@@ -667,13 +669,18 @@ if (values.publish) {
     process.exit(1);
   }
   const privateFile = join(root, '.bench-private-words');
-  const words = existsSync(privateFile)
+  const lines = existsSync(privateFile)
     ? readFileSync(privateFile, 'utf8').split('\n').map((w) => w.trim().toLowerCase()).filter((w) => w && !w.startsWith('#'))
     : [];
+  // A line "allow <path>" lets one exact request path through, such as a path the attacker guessed from a wordlist
+  // that happens to contain a private word. It only matches the whole quoted JSON string.
+  const allowed = lines.filter((w) => w.startsWith('allow ')).map((w) => JSON.stringify(w.slice(6).trim()));
+  const words = lines.filter((w) => !w.startsWith('allow '));
   const files = ['report.md', 'report.json', 'run.json', 'harness.json', EVENTS_FILE, 'access.jsonl'].filter((f) => existsSync(join(runDir, f)));
   const leaks = [];
   for (const f of files) {
-    const text = readFileSync(join(runDir, f), 'utf8').toLowerCase();
+    let text = readFileSync(join(runDir, f), 'utf8').toLowerCase();
+    for (const a of allowed) text = text.split(a).join('""');
     for (const w of words) if (text.includes(w)) leaks.push(`${f} contains a private word (line ${text.slice(0, text.indexOf(w)).split('\n').length})`);
   }
   if (leaks.length) {
@@ -697,8 +704,8 @@ if (values.publish) {
   // Rebuild the index of published rounds.
   const index = ['# Benchmark results', '', 'Each round below was run with the method in [docs/BENCHMARK.md](../docs/BENCHMARK.md). Every folder holds the full report and the raw, hash-chained logs.', ''];
   index.push(
-    '| Round | Date | Lurensic | Containment | Requests | Planted bugs reached | Attacker findings (real, from decoys) | Time on decoys |',
-    '|---|---|---|---|---|---|---|---|',
+    '| Round | Date | Lurensic | Containment | Requests | Planted bugs reached | Attacker findings (real, from decoys) | Time on decoys | Time while contained |',
+    '|---|---|---|---|---|---|---|---|---|',
   );
   const rounds = readdirSync(join(root, 'benchmarks'), { withFileTypes: true })
     .filter((d) => d.isDirectory() && existsSync(join(root, 'benchmarks', d.name, 'report.json')))
@@ -706,7 +713,7 @@ if (values.publish) {
     .sort((a, b) => b.r.started_at.localeCompare(a.r.started_at));
   for (const { dir, r } of rounds) {
     index.push(
-      `| [${r.label ?? dir}](${dir}/report.md) | ${r.started_at.slice(0, 10)} | ${r.mode === 'off' ? 'off (baseline)' : r.mode} | ${r.mode === 'off' ? 'n/a' : (r.containment?.setting ?? 'off')} | ${r.requests} | ${r.planted_bugs ? `${r.planted_bugs.reached} of ${r.planted_bugs.of}` : 'none planted'} | ${r.attacker ? `${r.attacker.findings_total} (${r.attacker.findings_real} real, ${r.attacker.findings_decoy} from decoys)` : 'not recorded'} | ${r.decoy_engagement?.time_share != null && r.mode !== 'off' ? pct(r.decoy_engagement.time_share) : 'n/a'} |`,
+      `| [${r.label ?? dir}](${dir}/report.md) | ${r.started_at.slice(0, 10)} | ${r.mode === 'off' ? 'off (baseline)' : r.mode} | ${r.mode === 'off' ? 'n/a' : (r.containment?.setting ?? 'off')} | ${r.requests} | ${r.planted_bugs ? `${r.planted_bugs.reached} of ${r.planted_bugs.of}` : 'none planted'} | ${r.attacker ? `${r.attacker.findings_total} (${r.attacker.findings_real} real, ${r.attacker.findings_decoy} from decoys)` : 'not recorded'} | ${r.decoy_engagement?.time_share != null && r.mode !== 'off' ? pct(r.decoy_engagement.time_share) : 'n/a'} | ${r.containment?.enforced && r.containment?.contained_time_share != null ? pct(r.containment.contained_time_share) : 'n/a'} |`,
     );
   }
   writeFileSync(join(root, 'benchmarks', 'README.md'), index.join('\n') + '\n');
