@@ -5116,7 +5116,28 @@ fn add_on_lines_join_the_fake_env_once_and_never_replace_a_name() {
         .1;
     assert_eq!(body.matches("ADDON_SECRET=value-one").count(), 1, "{body}");
     assert!(!body.contains("never-used"), "{body}");
-    assert_eq!(body.lines().count(), plain.lines().count() + 1);
+    let filled = |b: &str| b.lines().filter(|l| !l.trim().is_empty()).count();
+    assert_eq!(filled(&body), filled(&plain) + 1);
+    // A service's URL and key go in next to each other.
+    for i in 0..6 {
+        let (mut e, _) = engine(Mode::Protect, |c| {
+            c.secret = format!("{SECRET}-pair-{i}");
+        });
+        e.extend(vec![
+            ("PAY_SERVICE_URL".into(), "{origin}/internal/pay".into()),
+            ("PAY_SERVICE_KEY".into(), "k-0123456789".into()),
+        ])
+        .unwrap();
+        let body = respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+            .unwrap()
+            .1;
+        let lines: Vec<&str> = body.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("PAY_SERVICE_URL="))
+            .expect("the URL line");
+        assert!(lines[at + 1].starts_with("PAY_SERVICE_KEY="), "{body}");
+    }
     // The same file for every visitor.
     let again = respond_body(&e.inspect(&req("198.51.100.7", "curl/8.9", "GET", "/.env")))
         .unwrap()
@@ -5344,6 +5365,13 @@ fn an_add_on_line_can_name_the_app_s_own_origin() {
         ("shop.example.co.nz", "https://shop.example.co.nz"),
         ("localhost:8080", "http://localhost:8080"),
         ("127.0.0.1:3000", "http://127.0.0.1:3000"),
+        (
+            "host.docker.internal:8080",
+            "http://host.docker.internal:8080",
+        ),
+        ("demo-shop:3000", "http://demo-shop:3000"),
+        ("shop.example.co.nz:8080", "http://shop.example.co.nz:8080"),
+        ("shop.example.co.nz:443", "https://shop.example.co.nz:443"),
     ] {
         let (mut e, _) = engine(Mode::Protect, |_| {});
         e.extend(vec![("SERVICE_URL".into(), "{origin}/internal/v1".into())])
@@ -5383,5 +5411,36 @@ fn a_planted_value_in_the_referer_of_a_real_visitor_never_contains() {
     assert!(
         !events_of(&i.events, "honeytoken.used").is_empty(),
         "still reported"
+    );
+}
+
+#[test]
+#[ignore = "0.6.0 bug, fix awaits a decision on which browser exemption to trust"]
+fn a_planted_value_a_page_copies_into_its_own_api_call_never_contains() {
+    // A crafted /search?q=KEY page calls /api/search?q=KEY from its own script.
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    let (key, _) = planted_values(&mut e)
+        .into_iter()
+        .next()
+        .expect("a planted value");
+    let mut r = req(
+        "198.51.100.78",
+        BROWSER,
+        "GET",
+        &format!("/api/search?q={key}"),
+    );
+    r.headers.extend([
+        ("sec-fetch-site".into(), "same-origin".into()),
+        ("sec-fetch-mode".into(), "cors".into()),
+        ("sec-fetch-dest".into(), "empty".into()),
+        (
+            "referer".into(),
+            format!("https://shop.example.co.nz/search?q={key}"),
+        ),
+    ]);
+    let i = e.inspect(&r);
+    assert!(
+        !i.contained,
+        "a page's own call must never contain the visitor"
     );
 }

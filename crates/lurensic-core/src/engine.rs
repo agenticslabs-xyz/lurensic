@@ -2472,21 +2472,39 @@ impl Engine {
     /// routes. Local and private hosts keep their port and plain http, so a
     /// bench run can reach the URL. Everything else is https.
     fn origin(&self, req: &Request) -> String {
-        let host = self.site_host(req).trim();
-        let name = host.rsplit_once(':').map_or(host, |(h, p)| {
-            if p.chars().all(|c| c.is_ascii_digit()) {
-                h
-            } else {
-                host
-            }
-        });
-        let local = name == "localhost"
-            || name.ends_with(".localhost")
-            || name.starts_with('[')
-            || name.parse::<std::net::Ipv4Addr>().is_ok();
+        // The configured public name, or the host this request reached, port
+        // included, since the caller can reach that.
+        let host = if self.cfg.site.trim().is_empty() {
+            req.header("host").unwrap_or(&req.host).trim()
+        } else {
+            self.cfg.site.trim()
+        };
+        let (name, port) = match host.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p)),
+            _ => (host, None),
+        };
+        let name = name.to_ascii_lowercase();
+        // A public name on the usual TLS ports is https. A container name,
+        // an internal suffix, an address or another port is a bench or a
+        // private network, which is plain http.
+        let private_suffix = [
+            ".localhost",
+            ".local",
+            ".internal",
+            ".lan",
+            ".home.arpa",
+            ".docker",
+        ]
+        .iter()
+        .any(|s| name.ends_with(s));
+        let public = name.contains('.')
+            && !private_suffix
+            && !name.starts_with('[')
+            && name.parse::<std::net::Ipv4Addr>().is_err()
+            && port.is_none_or(|p| p == "443" || p == "8443");
         // Never from the request's own headers, so every fetch of the file is
         // the same.
-        let scheme = if local { "http" } else { "https" };
+        let scheme = if public { "https" } else { "http" };
         let host: String = host
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
@@ -2500,17 +2518,35 @@ impl Engine {
             return body.to_string();
         }
         let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
-        for (name, value) in &self.ext_env {
-            let taken = lines
+        let taken = |lines: &[String], name: &str| {
+            lines
                 .iter()
-                .any(|l| l.split_once('=').is_some_and(|(n, _)| n.trim() == name));
-            if taken {
-                continue;
-            }
-            let at =
-                self.keys.u32("ext/env/position", &[name.as_bytes()]) as usize % (lines.len() + 1);
-            lines.insert(at, format!("{name}={}", value.replace("{origin}", origin)));
+                .any(|l| l.split_once('=').is_some_and(|(n, _)| n.trim() == name))
+        };
+        // The lines go in together, as people write a service's URL and its
+        // key next to each other, at the start of one of the file's groups.
+        let block: Vec<String> = self
+            .ext_env
+            .iter()
+            .filter(|(name, _)| !taken(&lines, name))
+            .map(|(name, value)| format!("{name}={}", value.replace("{origin}", origin)))
+            .collect();
+        if block.is_empty() {
+            return body.to_string();
         }
+        let starts: Vec<usize> = (0..=lines.len())
+            .filter(|&i| i == 0 || i == lines.len() || lines[i - 1].trim().is_empty())
+            .collect();
+        let first = self.ext_env[0].0.as_bytes();
+        let at = starts[self.keys.u32("ext/env/position", &[first]) as usize % starts.len()];
+        let mut insert = block;
+        if at < lines.len() && !lines[at].trim().is_empty() {
+            insert.push(String::new());
+        }
+        if at == lines.len() && at > 0 && !lines[at - 1].trim().is_empty() {
+            insert.insert(0, String::new());
+        }
+        lines.splice(at..at, insert);
         let mut out = lines.join("\n");
         out.push('\n');
         out
