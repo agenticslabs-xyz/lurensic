@@ -213,9 +213,7 @@ impl Runtime {
             }
             "extend" => {
                 let a: ExtendArgs = parse(env.args)?;
-                engine
-                    .extend(a.env)
-                    .map_err(|m| err("invalid_args", m))?;
+                engine.extend(a.env).map_err(|m| err("invalid_args", m))?;
                 json!({"extended": true})
             }
             "report" => {

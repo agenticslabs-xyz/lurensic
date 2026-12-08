@@ -5081,24 +5081,41 @@ fn derive_is_stable_per_secret_and_keeps_the_previous_secret() {
 #[test]
 fn add_on_lines_join_the_fake_env_once_and_never_replace_a_name() {
     let (mut e, _) = engine(Mode::Protect, |_| {});
-    let plain = respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env"))).unwrap().1;
-    let taken = plain.lines().next().unwrap().split_once('=').unwrap().0.to_string();
+    let plain = respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let taken = plain
+        .lines()
+        .next()
+        .unwrap()
+        .split_once('=')
+        .unwrap()
+        .0
+        .to_string();
     e.extend(vec![
         ("ADDON_SECRET".into(), "value-one".into()),
         (taken.clone(), "never-used".into()),
     ])
     .unwrap();
-    let body = respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env"))).unwrap().1;
+    let body = respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
     assert_eq!(body.matches("ADDON_SECRET=value-one").count(), 1, "{body}");
     assert!(!body.contains("never-used"), "{body}");
     assert_eq!(body.lines().count(), plain.lines().count() + 1);
     // The same file for every visitor.
-    let again = respond_body(&e.inspect(&req("198.51.100.7", "curl/8.9", "GET", "/.env"))).unwrap().1;
+    let again = respond_body(&e.inspect(&req("198.51.100.7", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
     assert_eq!(body, again);
     // Bad lines are refused.
     assert!(e.extend(vec![("BAD NAME".into(), "x".into())]).is_err());
-    assert!(e.extend(vec![("NAME".into(), "two\nlines".into())]).is_err());
-    assert!(e.extend((0..17).map(|i| (format!("N{i}"), "v".into())).collect()).is_err());
+    assert!(e
+        .extend(vec![("NAME".into(), "two\nlines".into())])
+        .is_err());
+    assert!(e
+        .extend((0..17).map(|i| (format!("N{i}"), "v".into())).collect())
+        .is_err());
 }
 
 #[test]
@@ -5111,12 +5128,18 @@ fn a_report_with_proof_contains_the_sender_and_the_fetchers() {
     let out = report(&mut e, Some(r), Some("/.env"), true, 0);
     assert!(out.contained);
     let targets: Vec<&str> = out.contain.iter().map(|m| m.target.as_str()).collect();
-    assert!(targets.contains(&"198.51.100.4") && targets.contains(&"203.0.113.20"), "{targets:?}");
+    assert!(
+        targets.contains(&"198.51.100.4") && targets.contains(&"203.0.113.20"),
+        "{targets:?}"
+    );
     let used = events_of(&out.events, "honeytoken.used");
     assert_eq!(used.len(), 1);
     assert_eq!(used[0]["evidence"]["extension"], "test-addon");
     assert_eq!(used[0]["evidence"]["planted_in"], "/.env");
-    assert_eq!(used[0]["evidence"]["fetched_by"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        used[0]["evidence"]["fetched_by"].as_array().unwrap().len(),
+        1
+    );
 }
 
 #[test]
@@ -5159,7 +5182,10 @@ fn a_report_with_no_request_names_the_fetchers_and_contains_only_recent_ones() {
     let used = events_of(&out.events, "honeytoken.used");
     assert_eq!(used.len(), 1);
     assert!(used[0].get("session").is_none());
-    assert_eq!(used[0]["evidence"]["fetched_by"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        used[0]["evidence"]["fetched_by"].as_array().unwrap().len(),
+        1
+    );
     assert!(out.contain.iter().any(|m| m.target == "203.0.113.20"));
 
     // Used five hours later, past the containment window: named, not contained.
@@ -5167,7 +5193,10 @@ fn a_report_with_no_request_names_the_fetchers_and_contains_only_recent_ones() {
     e.inspect(&fetch);
     let out = report(&mut e, None, Some("/.env"), true, T0 + 5 * 3_600_000);
     let used = events_of(&out.events, "honeytoken.used");
-    assert_eq!(used[0]["evidence"]["fetched_by"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        used[0]["evidence"]["fetched_by"].as_array().unwrap().len(),
+        1
+    );
     assert!(out.contain.is_empty());
     assert!(!events_of(&out.events, "session.flagged").is_empty());
 }

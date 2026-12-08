@@ -2302,7 +2302,10 @@ impl Engine {
     /// every label Lurensic uses itself.
     pub fn derive(&self, label: &str) -> (String, Option<String>) {
         let mac = |k: &Keys| hex(&k.mac("ext/derive", &[label.as_bytes()]));
-        (mac(&self.keys), self.previous.as_ref().map(|p| mac(&p.keys)))
+        (
+            mac(&self.keys),
+            self.previous.as_ref().map(|p| mac(&p.keys)),
+        )
     }
 
     /// Set the lines add-ons put in the fake `.env`, replacing any set
@@ -2318,10 +2321,18 @@ impl Engine {
                 && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
                 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
             if !name_ok {
-                return Err(format!("`{}` is not a .env variable name", sanitize(name, 64)));
+                return Err(format!(
+                    "`{}` is not a .env variable name",
+                    sanitize(name, 64)
+                ));
             }
-            if value.is_empty() || value.len() > 512 || !value.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
-                return Err(format!("the value of {name} must be 1 to 512 printable characters"));
+            if value.is_empty()
+                || value.len() > 512
+                || !value.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+            {
+                return Err(format!(
+                    "the value of {name} must be 1 to 512 printable characters"
+                ));
             }
         }
         self.ext_env = env;
@@ -2342,7 +2353,8 @@ impl Engine {
             if taken {
                 continue;
             }
-            let at = self.keys.u32("ext/env/position", &[name.as_bytes()]) as usize % (lines.len() + 1);
+            let at =
+                self.keys.u32("ext/env/position", &[name.as_bytes()]) as usize % (lines.len() + 1);
             lines.insert(at, format!("{name}={value}"));
         }
         let mut out = lines.join("\n");
@@ -2370,12 +2382,17 @@ impl Engine {
             evidence.insert(sanitize(&k, 32), v);
         }
         evidence.insert("extension".into(), sanitize(&r.extension, 64).into());
-        let planted = r.planted_in.as_deref().and_then(|p| Planted::at(p, self.dump_path()));
+        let planted = r
+            .planted_in
+            .as_deref()
+            .and_then(|p| Planted::at(p, self.dump_path()));
         let mut events = Vec::new();
         let mut contain = Vec::new();
         let Some(req) = r.request else {
             let now = r.now_ms;
-            let fetches = planted.map(|f| self.fetchers(f, "", now)).unwrap_or_default();
+            let fetches = planted
+                .map(|f| self.fetchers(f, "", now))
+                .unwrap_or_default();
             if let Some(file) = planted {
                 evidence.insert("planted_in".into(), file.path().into());
                 evidence.insert("fetched_by".into(), self.fetched_by(&fetches));
@@ -2397,17 +2414,30 @@ impl Engine {
                 let recent = now.saturating_sub(fetch.at) <= window;
                 if r.contain && recent && rules::CONTAINMENT_TRIPWIRES.contains(&rule.id) {
                     contain.extend(self.start_containment(
-                        &fetch.source, &fetch.ip, rule.id, "", true, now, &c, &mut events,
+                        &fetch.source,
+                        &fetch.ip,
+                        rule.id,
+                        "",
+                        true,
+                        now,
+                        &c,
+                        &mut events,
                     ));
                 }
             }
-            return Ok(ReportOutcome { contained: false, contain, events });
+            return Ok(ReportOutcome {
+                contained: false,
+                contain,
+                events,
+            });
         };
         let now = req.now_ms;
         let sid = self.session_id(&req.ip, req.user_agent());
         let source = self.source_id(&req.ip);
         let ctx = self.ctx(&req);
-        let fetches = planted.map(|f| self.fetchers(f, &source, now)).unwrap_or_default();
+        let fetches = planted
+            .map(|f| self.fetchers(f, &source, now))
+            .unwrap_or_default();
         if let Some(file) = planted {
             evidence.insert("planted_in".into(), file.path().into());
             evidence.insert("fetched_by".into(), self.fetched_by(&fetches));
@@ -2448,11 +2478,25 @@ impl Engine {
         }
         if contains {
             contain.extend(self.start_containment(
-                &source, &req.ip, rule.id, &sid, false, now, &ctx, &mut events,
+                &source,
+                &req.ip,
+                rule.id,
+                &sid,
+                false,
+                now,
+                &ctx,
+                &mut events,
             ));
             for (fetch, c) in &linked {
                 contain.extend(self.start_containment(
-                    &fetch.source, &fetch.ip, rule.id, &sid, true, now, c, &mut events,
+                    &fetch.source,
+                    &fetch.ip,
+                    rule.id,
+                    &sid,
+                    true,
+                    now,
+                    c,
+                    &mut events,
                 ));
             }
         }
