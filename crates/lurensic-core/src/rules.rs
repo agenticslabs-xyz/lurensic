@@ -448,6 +448,21 @@ pub const CONTAINMENT_TRIPWIRES: &[&str] = &[
     "decoy.route",
     "tamper.sealed_value",
 ];
+
+/// The rules an add-on may report through `Engine::report`. Add-ons plant
+/// their own values and decoys, so a detection of theirs is one of these, and
+/// a host's `onDetect` handles it like Lurensic's own.
+pub const REPORTABLE: &[&str] = &["honeytoken.used", "decoy.route", "decoy.param"];
+
+/// The rule an add-on reports, if it may report it.
+pub fn reportable(id: &str) -> Option<&'static RuleDef> {
+    match id {
+        "honeytoken.used" => Some(&HONEYTOKEN_USED),
+        "decoy.route" => Some(&DECOY_ROUTE),
+        "decoy.param" => Some(&DECOY_PARAM),
+        _ => None,
+    }
+}
 rule!(
     SYSTEM_STARTED,
     "system.started",

@@ -85,6 +85,17 @@ struct RestoreArgs {
 }
 
 #[derive(Deserialize)]
+struct DeriveArgs {
+    label: String,
+}
+
+#[derive(Deserialize)]
+struct ExtendArgs {
+    #[serde(default)]
+    env: Vec<(String, String)>,
+}
+
+#[derive(Deserialize)]
 struct ReleaseArgs {
     /// An address, an IPv6 /64, or a source id.
     key: String,
@@ -191,6 +202,28 @@ impl Runtime {
             "restore" => {
                 let a: RestoreArgs = parse(env.args)?;
                 json!({"restored": engine.restore(&a.entries, a.now_ms)})
+            }
+            "derive" => {
+                let a: DeriveArgs = parse(env.args)?;
+                if a.label.is_empty() || a.label.len() > 128 {
+                    return Err(err("invalid_args", "a label must be 1 to 128 bytes"));
+                }
+                let (value, previous) = engine.derive(&a.label);
+                json!({"value": value, "previous": previous})
+            }
+            "extend" => {
+                let a: ExtendArgs = parse(env.args)?;
+                engine
+                    .extend(a.env)
+                    .map_err(|m| err("invalid_args", m))?;
+                json!({"extended": true})
+            }
+            "report" => {
+                let mut a: crate::engine::Report = parse(env.args)?;
+                if let Some(r) = a.request.as_mut() {
+                    engine.resolve_client_ip(r);
+                }
+                json!(engine.report(a).map_err(|m| err("invalid_args", m))?)
             }
             "release" => {
                 let a: ReleaseArgs = parse(env.args)?;

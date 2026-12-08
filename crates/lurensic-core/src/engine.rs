@@ -406,6 +406,38 @@ pub struct ResponseOutcome {
     pub events: Vec<String>,
 }
 
+/// A detection an add-on reports, see `Engine::report`.
+#[derive(Debug, Deserialize)]
+pub struct Report {
+    /// The request it was made on, or none for a detection made elsewhere.
+    #[serde(default)]
+    pub request: Option<Request>,
+    pub rule: String,
+    /// The add-on's name, as events show it.
+    pub extension: String,
+    #[serde(default)]
+    pub evidence: Map<String, Value>,
+    /// The fake file the value was planted in, such as `/.env`.
+    #[serde(default)]
+    pub planted_in: Option<String>,
+    /// The add-on has proof only an attacker holds, such as a planted key or
+    /// a signature made with one. Only then may the detection contain.
+    #[serde(default)]
+    pub contain: bool,
+    /// The time of a detection with no request.
+    #[serde(default)]
+    pub now_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReportOutcome {
+    /// The sender is contained now.
+    pub contained: bool,
+    /// Machines contained because of it, for enforcers.
+    pub contain: Vec<Entry>,
+    pub events: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifyOutcome {
     pub valid: bool,
@@ -670,6 +702,8 @@ pub struct Engine {
     latency: mimic::Latency,
     /// The headers on the app's real JSON answers, for decoy answers.
     profile: mimic::HeaderProfile,
+    /// Lines add-ons put in the fake `.env`, see `extend`.
+    ext_env: Vec<(String, String)>,
 }
 
 /// The part of a user agent that identifies a session. Scanners such as
@@ -851,6 +885,7 @@ impl Engine {
                 proxies: Vec::new(),
                 latency: mimic::Latency::default(),
                 profile: mimic::HeaderProfile::default(),
+                ext_env: Vec::new(),
             },
             out,
         ))
@@ -1877,6 +1912,12 @@ impl Engine {
                     plain_role: &self.decoys.plain_role,
                 }),
             )
+            .map(|mut reply| {
+                if file == "/.env" {
+                    reply.body = self.with_ext_env(&reply.body);
+                }
+                reply
+            })
         } else {
             None
         };
@@ -2253,6 +2294,194 @@ impl Engine {
     /// a host writes, so deployments do not share one sentence.
     pub fn canary_style(&self) -> u32 {
         self.keys.u32("canary/prompt", &[])
+    }
+
+    /// A value an add-on derives from the secret under its own label, with the
+    /// previous secret's value for the same label, so what an add-on plants
+    /// survives a rotation as Lurensic's own values do. Labels live apart from
+    /// every label Lurensic uses itself.
+    pub fn derive(&self, label: &str) -> (String, Option<String>) {
+        let mac = |k: &Keys| hex(&k.mac("ext/derive", &[label.as_bytes()]));
+        (mac(&self.keys), self.previous.as_ref().map(|p| mac(&p.keys)))
+    }
+
+    /// Set the lines add-ons put in the fake `.env`, replacing any set
+    /// before. Each line goes at a place the secret picks, so the lines do not
+    /// always end the file.
+    pub fn extend(&mut self, env: Vec<(String, String)>) -> Result<(), String> {
+        if env.len() > 16 {
+            return Err("at most 16 .env lines".into());
+        }
+        for (name, value) in &env {
+            let name_ok = !name.is_empty()
+                && name.len() <= 64
+                && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !name_ok {
+                return Err(format!("`{}` is not a .env variable name", sanitize(name, 64)));
+            }
+            if value.is_empty() || value.len() > 512 || !value.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+                return Err(format!("the value of {name} must be 1 to 512 printable characters"));
+            }
+        }
+        self.ext_env = env;
+        Ok(())
+    }
+
+    /// The fake `.env` with the add-ons' lines in it. A name the file
+    /// already has keeps Lurensic's value.
+    fn with_ext_env(&self, body: &str) -> String {
+        if self.ext_env.is_empty() {
+            return body.to_string();
+        }
+        let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
+        for (name, value) in &self.ext_env {
+            let taken = lines
+                .iter()
+                .any(|l| l.split_once('=').is_some_and(|(n, _)| n.trim() == name));
+            if taken {
+                continue;
+            }
+            let at = self.keys.u32("ext/env/position", &[name.as_bytes()]) as usize % (lines.len() + 1);
+            lines.insert(at, format!("{name}={value}"));
+        }
+        let mut out = lines.join("\n");
+        out.push('\n');
+        out
+    }
+
+    /// A detection an add-on made, run through the same steps as Lurensic's
+    /// own: the event and its hash chain, the session score, the crafted-link
+    /// check, the machines that fetched the file the value was planted in,
+    /// and containment. With no request, such as a planted value used
+    /// somewhere else entirely, the event stands alone. The fetchers are then
+    /// named and flagged, and contained only if they fetched the file within
+    /// the containment window, since an address can change hands.
+    pub fn report(&mut self, r: Report) -> Result<ReportOutcome, String> {
+        let rule = rules::reportable(&r.rule)
+            .ok_or_else(|| format!("add-ons can report {}", rules::REPORTABLE.join(", ")))?;
+        let mut evidence = Map::new();
+        for (k, v) in r.evidence.into_iter().take(16) {
+            let v = match v {
+                Value::String(s) => sanitize(&s, 256).into(),
+                Value::Number(_) | Value::Bool(_) => v,
+                _ => continue,
+            };
+            evidence.insert(sanitize(&k, 32), v);
+        }
+        evidence.insert("extension".into(), sanitize(&r.extension, 64).into());
+        let planted = r.planted_in.as_deref().and_then(|p| Planted::at(p, self.dump_path()));
+        let mut events = Vec::new();
+        let mut contain = Vec::new();
+        let Some(req) = r.request else {
+            let now = r.now_ms;
+            let fetches = planted.map(|f| self.fetchers(f, "", now)).unwrap_or_default();
+            if let Some(file) = planted {
+                evidence.insert("planted_in".into(), file.path().into());
+                evidence.insert("fetched_by".into(), self.fetched_by(&fetches));
+            }
+            self.log.push(
+                &mut events,
+                now,
+                Draft {
+                    rule,
+                    session: None,
+                    ctx: None,
+                    evidence,
+                },
+            );
+            let window = self.cfg.containment.ttl_secs * 1000;
+            for fetch in &fetches {
+                let c = self.fetch_ctx(fetch);
+                self.flag_linked(fetch, rule, "", now, &c, &mut events);
+                let recent = now.saturating_sub(fetch.at) <= window;
+                if r.contain && recent && rules::CONTAINMENT_TRIPWIRES.contains(&rule.id) {
+                    contain.extend(self.start_containment(
+                        &fetch.source, &fetch.ip, rule.id, "", true, now, &c, &mut events,
+                    ));
+                }
+            }
+            return Ok(ReportOutcome { contained: false, contain, events });
+        };
+        let now = req.now_ms;
+        let sid = self.session_id(&req.ip, req.user_agent());
+        let source = self.source_id(&req.ip);
+        let ctx = self.ctx(&req);
+        let fetches = planted.map(|f| self.fetchers(f, &source, now)).unwrap_or_default();
+        if let Some(file) = planted {
+            evidence.insert("planted_in".into(), file.path().into());
+            evidence.insert("fetched_by".into(), self.fetched_by(&fetches));
+        }
+        let mut hits = vec![Hit {
+            rule,
+            key: None,
+            evidence,
+            lured: false,
+        }];
+        mark_lured(&req, &mut hits);
+        let lured = hits[0].lured;
+        // Only proof an add-on vouches for contains, such as a planted key or
+        // a signature only its holder could make, and never for a request a
+        // crafted link could cause.
+        let contains = r.contain && contains_on(&req, &hits[0]);
+        self.note_proxy(&req);
+        self.apply(&sid, &source, now, hits, &ctx, &mut events);
+        self.sessions.note_ip(&sid, &req.ip);
+        let linked: Vec<(Fetch, EventCtx)> = fetches
+            .into_iter()
+            .map(|f| {
+                let c = EventCtx {
+                    subject: None,
+                    source: Source {
+                        ip: self.log_ip(&f.ip),
+                        user_agent: f.user_agent.clone(),
+                    },
+                    request: ctx.request.clone(),
+                };
+                (f, c)
+            })
+            .collect();
+        if !lured {
+            for (fetch, c) in &linked {
+                self.flag_linked(fetch, rule, &sid, now, c, &mut events);
+            }
+        }
+        if contains {
+            contain.extend(self.start_containment(
+                &source, &req.ip, rule.id, &sid, false, now, &ctx, &mut events,
+            ));
+            for (fetch, c) in &linked {
+                contain.extend(self.start_containment(
+                    &fetch.source, &fetch.ip, rule.id, &sid, true, now, c, &mut events,
+                ));
+            }
+        }
+        Ok(ReportOutcome {
+            contained: self.contained_now(&req, &source, now),
+            contain,
+            events,
+        })
+    }
+
+    /// How events name a machine that fetched a planted file, for a
+    /// detection that has no request of its own.
+    fn fetch_ctx(&self, fetch: &Fetch) -> EventCtx {
+        EventCtx {
+            subject: None,
+            source: Source {
+                ip: self.log_ip(&fetch.ip),
+                user_agent: fetch.user_agent.clone(),
+            },
+            request: ReqSummary {
+                method: "GET".into(),
+                host: self.site.clone().unwrap_or_default(),
+                path: fetch.file.path().into(),
+                query: String::new(),
+                site: None,
+                navigate: false,
+                lured: false,
+            },
+        }
     }
 
     /// Verify a sealed value from a request. Invalid seals are tampering.
