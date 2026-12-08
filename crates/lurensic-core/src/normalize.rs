@@ -22,6 +22,9 @@ pub enum Loc {
     Body,
     Cookie,
     Header,
+    /// The `Referer` header. A browser fills it in with the page the visitor
+    /// came from, which may be a crafted link.
+    Referer,
 }
 
 impl Loc {
@@ -32,6 +35,7 @@ impl Loc {
             Loc::Body => "body",
             Loc::Cookie => "cookie",
             Loc::Header => "header",
+            Loc::Referer => "referer",
         }
     }
 }
@@ -285,7 +289,11 @@ pub fn extract(req: &Request) -> Vec<Param> {
             continue;
         }
         cookies_and_headers.push(Param {
-            loc: Loc::Header,
+            loc: if lk == "referer" {
+                Loc::Referer
+            } else {
+                Loc::Header
+            },
             name: lk,
             value: cap(val.clone(), MAX_VALUE),
         });

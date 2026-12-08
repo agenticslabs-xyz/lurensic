@@ -904,9 +904,11 @@ pub fn payload_rules(p: &Param) -> Vec<&'static RuleDef> {
     if any_word(&m, &set, NOSQLI_VALUES) && !hits.iter().any(|r| r.id == PAYLOAD_NOSQLI.id) {
         hits.push(&PAYLOAD_NOSQLI);
     }
-    if matches!(p.loc, Loc::Query | Loc::Path | Loc::Header) {
+    if matches!(p.loc, Loc::Query | Loc::Path | Loc::Header | Loc::Referer) {
         let decoded = crate::normalize::deep_decode(&p.value);
-        if decoded.contains("\r\n") || (decoded.contains('\n') && p.loc != Loc::Header) {
+        if decoded.contains("\r\n")
+            || (decoded.contains('\n') && !matches!(p.loc, Loc::Header | Loc::Referer))
+        {
             hits.push(&PAYLOAD_CRLF);
         }
     }

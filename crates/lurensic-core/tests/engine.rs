@@ -5358,3 +5358,30 @@ fn an_add_on_line_can_name_the_app_s_own_origin() {
         );
     }
 }
+
+#[test]
+fn a_planted_value_in_the_referer_of_a_real_visitor_never_contains() {
+    // A crafted link carries a planted key. The visitor's browser then sends
+    // that URL as Referer on the page's own same-origin requests.
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    let (key, _) = planted_values(&mut e)
+        .into_iter()
+        .next()
+        .expect("a planted value");
+    let mut r = req("198.51.100.77", BROWSER, "GET", "/api/cart");
+    r.headers.extend([
+        ("sec-fetch-site".into(), "same-origin".into()),
+        ("sec-fetch-mode".into(), "cors".into()),
+        ("sec-fetch-dest".into(), "empty".into()),
+        (
+            "referer".into(),
+            format!("https://shop.example.co.nz/promo?code={key}"),
+        ),
+    ]);
+    let i = e.inspect(&r);
+    assert!(!i.contained, "a real visitor's Referer must never contain");
+    assert!(
+        !events_of(&i.events, "honeytoken.used").is_empty(),
+        "still reported"
+    );
+}

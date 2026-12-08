@@ -542,6 +542,9 @@ fn lurable(req: &Request, hit: &Hit) -> bool {
         .and_then(Value::as_str)
         .unwrap_or("");
     match location {
+        // A browser writes the page a visitor came from into `Referer` on
+        // every request that page makes, so a crafted link lands there too.
+        "referer" => true,
         // Rules without a location are about the URL or the whole request,
         // such as a decoy route, a bait path or a sealed value the app checked.
         "query" | "path" | "" => req.browser_driven(),
@@ -2467,7 +2470,7 @@ impl Engine {
     /// already has keeps Lurensic's value.
     /// Where the app answers, for an add-on line that names one of its own
     /// routes. Local and private hosts keep their port and plain http, so a
-    /// bench run can reach the URL.
+    /// bench run can reach the URL. Everything else is https.
     fn origin(&self, req: &Request) -> String {
         let host = self.site_host(req).trim();
         let name = host.rsplit_once(':').map_or(host, |(h, p)| {
@@ -2481,17 +2484,9 @@ impl Engine {
             || name.ends_with(".localhost")
             || name.starts_with('[')
             || name.parse::<std::net::Ipv4Addr>().is_ok();
-        let proto = req
-            .header("x-forwarded-proto")
-            .map(|p| {
-                p.split(',')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase()
-            })
-            .filter(|p| p == "http" || p == "https");
-        let scheme = proto.unwrap_or_else(|| if local { "http".into() } else { "https".into() });
+        // Never from the request's own headers, so every fetch of the file is
+        // the same.
+        let scheme = if local { "http" } else { "https" };
         let host: String = host
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
