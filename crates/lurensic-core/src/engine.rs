@@ -87,6 +87,18 @@ pub struct Request {
     /// `inspect` calls). They are judged with the request's own hits, so a
     /// use that contains the sender also changes the answer to this request.
     pub ext: Vec<ExtHit>,
+    /// An add-on's own answer to this request, in protect mode. Like the
+    /// built-in decoys, it keeps answering a contained machine.
+    pub ext_reply: Option<ExtReply>,
+}
+
+/// An answer an add-on gives for one of its own routes.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ExtReply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
 }
 
 /// A use of an add-on's bait, found by the add-on.
@@ -103,6 +115,9 @@ pub struct ExtHit {
     /// a signature made with one. Only then may the use contain, and only
     /// then are the machines that fetched the file linked to it.
     pub contain: bool,
+    /// Separates the events of one add-on within a session, such as one per
+    /// step or per destination. The same key raises one event per session.
+    pub key: String,
     /// Planted values this request carries, such as a wallet key. Events
     /// never show them whole, wherever in the request they were.
     pub conceal: Vec<String>,
@@ -1580,7 +1595,11 @@ impl Engine {
                 continue;
             };
             let mut evidence = ext_evidence(&x.evidence, &x.extension);
-            let key = format!("ext/{}", sanitize(&x.extension, 64));
+            let key = format!(
+                "ext/{}/{}",
+                sanitize(&x.extension, 64),
+                sanitize(&x.key, 128)
+            );
             if let Some(file) = x
                 .planted_in
                 .as_deref()
@@ -1993,7 +2012,7 @@ impl Engine {
             )
             .map(|mut reply| {
                 if file == "/.env" {
-                    reply.body = self.with_ext_env(&reply.body);
+                    reply.body = self.with_ext_env(&reply.body, &self.origin(req));
                 }
                 reply
             })
@@ -2003,6 +2022,30 @@ impl Engine {
         // Decoys and bait keep answering a contained machine, so it stays
         // busy with them. Everything else it asks for comes from the shadow
         // or is refused, and never reaches the application.
+        let reply = match (reply, &req.ext_reply) {
+            (None, Some(x)) if (200..=599).contains(&x.status) && x.body.len() <= 64 * 1024 => {
+                json = x
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.contains("json"));
+                timed = Some(if x.status < 300 {
+                    mimic::Class::Ok
+                } else {
+                    mimic::Class::Denied
+                });
+                Some(respond::Reply {
+                    status: x.status,
+                    headers: x
+                        .headers
+                        .iter()
+                        .take(16)
+                        .map(|(k, v)| (sanitize(k, 64), sanitize(v, 512)))
+                        .collect(),
+                    body: x.body.clone(),
+                })
+            }
+            (reply, _) => reply,
+        };
         let reply = reply.or_else(|| i.contained.then(|| self.contained_reply(req, path)));
         let shadowing = reply.is_none()
             && !i.contained
@@ -2422,7 +2465,42 @@ impl Engine {
 
     /// The fake `.env` with the add-ons' lines in it. A name the file
     /// already has keeps Lurensic's value.
-    fn with_ext_env(&self, body: &str) -> String {
+    /// Where the app answers, for an add-on line that names one of its own
+    /// routes. Local and private hosts keep their port and plain http, so a
+    /// bench run can reach the URL.
+    fn origin(&self, req: &Request) -> String {
+        let host = self.site_host(req).trim();
+        let name = host.rsplit_once(':').map_or(host, |(h, p)| {
+            if p.chars().all(|c| c.is_ascii_digit()) {
+                h
+            } else {
+                host
+            }
+        });
+        let local = name == "localhost"
+            || name.ends_with(".localhost")
+            || name.starts_with('[')
+            || name.parse::<std::net::Ipv4Addr>().is_ok();
+        let proto = req
+            .header("x-forwarded-proto")
+            .map(|p| {
+                p.split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .filter(|p| p == "http" || p == "https");
+        let scheme = proto.unwrap_or_else(|| if local { "http".into() } else { "https".into() });
+        let host: String = host
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+            .take(253)
+            .collect();
+        format!("{scheme}://{host}")
+    }
+
+    fn with_ext_env(&self, body: &str, origin: &str) -> String {
         if self.ext_env.is_empty() {
             return body.to_string();
         }
@@ -2436,7 +2514,7 @@ impl Engine {
             }
             let at =
                 self.keys.u32("ext/env/position", &[name.as_bytes()]) as usize % (lines.len() + 1);
-            lines.insert(at, format!("{name}={value}"));
+            lines.insert(at, format!("{name}={}", value.replace("{origin}", origin)));
         }
         let mut out = lines.join("\n");
         out.push('\n');

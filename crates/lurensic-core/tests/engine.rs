@@ -5071,6 +5071,7 @@ fn with_ext(mut r: Request, location: &str, planted_in: Option<&str>, contain: b
         evidence,
         planted_in: planted_in.map(str::to_string),
         contain,
+        key: String::new(),
         conceal: Vec::new(),
     });
     r
@@ -5294,4 +5295,66 @@ fn a_report_a_day_after_the_fetch_names_nobody() {
         used[0]["evidence"]
     );
     assert!(out.contain.is_empty());
+}
+
+#[test]
+fn an_add_on_answer_keeps_answering_a_contained_machine() {
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    let service = |ip: &str, path: &str, n: u64| {
+        let mut r = with_ext(
+            req(ip, "python-requests/2.32", "GET", path),
+            "header",
+            Some("/.env"),
+            true,
+        );
+        r.now_ms = T0 + n * 1000;
+        r.ext[0].key = format!("step/{n}");
+        r.ext_reply = Some(lurensic_core::ExtReply {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: format!("{{\"step\":{n}}}"),
+        });
+        r
+    };
+    let first = e.inspect(&service("198.51.100.4", "/internal/custody/v1/wallets", 1));
+    assert!(first.contained, "the token contains the sender");
+    assert_eq!(respond_body(&first).unwrap().1, "{\"step\":1}");
+    let second = e.inspect(&service(
+        "198.51.100.4",
+        "/internal/custody/v1/withdrawals",
+        2,
+    ));
+    assert_eq!(respond_body(&second).unwrap().1, "{\"step\":2}");
+    // Each step raises its own event.
+    assert_eq!(events_of(&second.events, "honeytoken.used").len(), 1);
+    // Anything else the contained machine asks for never reaches the app.
+    let other = e.inspect(&req(
+        "198.51.100.4",
+        "python-requests/2.32",
+        "GET",
+        "/api/orders",
+    ));
+    assert!(other.contained);
+    assert!(matches!(other.action, Action::Respond { .. }));
+}
+
+#[test]
+fn an_add_on_line_can_name_the_app_s_own_origin() {
+    for (host, origin) in [
+        ("shop.example.co.nz", "https://shop.example.co.nz"),
+        ("localhost:8080", "http://localhost:8080"),
+        ("127.0.0.1:3000", "http://127.0.0.1:3000"),
+    ] {
+        let (mut e, _) = engine(Mode::Protect, |_| {});
+        e.extend(vec![("SERVICE_URL".into(), "{origin}/internal/v1".into())])
+            .unwrap();
+        let mut r = req("203.0.113.9", "curl/8.9", "GET", "/.env");
+        r.host = host.into();
+        r.headers[1].1 = host.into();
+        let body = respond_body(&e.inspect(&r)).unwrap().1;
+        assert!(
+            body.contains(&format!("SERVICE_URL={origin}/internal/v1\n")),
+            "{host}: {body}"
+        );
+    }
 }

@@ -49,7 +49,7 @@ function dapp(received) {
 function setup(extra = {}) {
   const received = [];
   const mem = memoryDestination();
-  const wallets = honeyWallets();
+  const wallets = honeyWallets({ bait: ['key'] });
   const app = lurensic(dapp(received), {
     secret: SECRET,
     mode: 'protect',

@@ -41,7 +41,7 @@ pub use config::{
 };
 pub use contain::Entry as ContainedMachine;
 pub use engine::{
-    Action, Engine, ExtHit, FetchRecord, Inspection, Report, ReportOutcome, Request,
+    Action, Engine, ExtHit, ExtReply, FetchRecord, Inspection, Report, ReportOutcome, Request,
     ResponseOutcome, StoredEntry, VerifyOutcome,
 };
 pub use event::verify_chain;

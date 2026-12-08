@@ -244,6 +244,8 @@ export interface ExtensionDetection {
    * never contains on it. Leave it out for a use the request as a whole made.
    */
   location?: 'query' | 'path' | 'header' | 'cookie' | 'body';
+  /** Separates this add-on's events within a session, such as one per step. The same key is reported once per session. */
+  key?: string;
   /** Planted values the request carries, such as a key. Events never show them whole. At most 4. */
   conceal?: string[];
   /**
@@ -284,7 +286,12 @@ export interface LurensicExtension {
   setup?(ctx: ExtensionContext): { env?: Array<[string, string]> } | void;
   /** Looks at each request for a use of the add-on's bait. */
   inspect?(req: HttpRequest): ExtensionDetection | null | undefined;
-  /** Answers a request itself, in protect mode, when the engine let it pass. */
+  /**
+   * Answers one of the add-on's own routes, in protect mode. The answer also
+   * goes to a contained machine, as Lurensic's own decoys do. Answer only
+   * requests that carry something only an attacker has, so a real route on
+   * the same path keeps working for real visitors.
+   */
   respond?(req: HttpRequest): ExtensionResponse | null | undefined;
 }
 

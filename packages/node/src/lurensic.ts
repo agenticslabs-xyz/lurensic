@@ -631,8 +631,25 @@ export class Lurensic {
       evidence: d.location ? { ...d.evidence, location: d.location } : (d.evidence ?? {}),
       planted_in: d.plantedIn ?? null,
       contain: d.contain === true,
+      key: typeof d.key === 'string' ? d.key.slice(0, 128) : '',
       conceal: Array.isArray(d.conceal) ? d.conceal.slice(0, 4).map(String) : [],
     };
+  }
+
+  /** The first add-on answer for a request, sent with it to the engine. */
+  private extRespond(req: HttpRequest): Record<string, unknown> | null {
+    for (const ext of this.extensions) {
+      try {
+        const a = ext.respond?.(req);
+        if (a && Number.isInteger(a.status) && a.status >= 200 && a.status <= 599) {
+          const headers = (a.headers ?? []).slice(0, 16).map(([k, v]) => [String(k), String(v)]);
+          return { status: a.status, headers, body: String(a.body ?? '') };
+        }
+      } catch (err) {
+        this.extWarn(ext, `It failed on a request, which passed on. ${(err as Error)?.message ?? err}`);
+      }
+    }
+    return null;
   }
 
   /** Each add-on's look at a request, sent with it to the engine. */
@@ -881,40 +898,30 @@ export class Lurensic {
     const core = this.live();
     if (!core) return { session: '', source: '', ...PASS };
     try {
-      const ext = this.extensions.length ? this.extInspect(req) : [];
-      const r = core.call<CoreInspection>('inspect', this.wire(req, ext.length ? { ext } : {}));
+      const extra: Record<string, unknown> = {};
+      if (this.extensions.length) {
+        const ext = this.extInspect(req);
+        if (ext.length) extra.ext = ext;
+        const reply = this.mode === 'protect' ? this.extRespond(req) : null;
+        if (reply) extra.ext_reply = reply;
+      }
+      const r = core.call<CoreInspection>('inspect', this.wire(req, extra));
       if (r.events.length) this.pipeline.push(r.events);
       if (r.fetched) this.shareFetch(r.fetched);
       if (r.unlisted_proxy) this.unlistedProxy(r.unlisted_proxy);
       const containment = (r.contain ?? []).map(machine);
       this.contain(containment);
-      const contained = r.contained ?? false;
-      let action = r.action;
-      if (this.mode === 'protect' && action.type === 'pass' && !contained) {
-        for (const ext of this.extensions) {
-          let answer;
-          try {
-            answer = ext.respond?.(req);
-          } catch (err) {
-            this.extWarn(ext, `It failed on a request, which passed on. ${(err as Error)?.message ?? err}`);
-          }
-          if (answer && Number.isInteger(answer.status) && answer.status >= 200 && answer.status <= 599) {
-            action = { type: 'respond', status: answer.status, headers: answer.headers ?? [], body: String(answer.body ?? '') };
-            break;
-          }
-        }
-      }
       return {
         session: r.session,
         source: r.source,
         score: r.score,
         state: r.state,
-        action,
+        action: r.action,
         delayMs: r.delay_ms,
         decorateHtml: r.decorate_html,
         decorateJson: r.decorate_json,
         rules: r.rules ?? [],
-        contained,
+        contained: r.contained ?? false,
         capture: r.capture ?? false,
         profile: r.profile ?? false,
         containment,

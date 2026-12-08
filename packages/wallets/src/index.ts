@@ -10,6 +10,9 @@ import type { ExtensionContext, ExtensionDetection, HttpRequest, LurensicExtensi
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { hexToBytes } from '@noble/hashes/utils.js';
 import { base58, base64 } from '@scure/base';
+import { serviceAnswer, serviceEnv, serviceUse, walletService, type WalletService } from './service.js';
+
+export { walletService, type WalletService } from './service.js';
 
 export type Chain = 'solana';
 
@@ -21,6 +24,12 @@ export interface HoneyWalletsOptions {
    * public, for example after funding it.
    */
   generation?: number;
+  /**
+   * What the fake `.env` plants. `service` (default) names an internal wallet
+   * service and its token, so every step towards the key is a request Lurensic
+   * sees. `key` plants the wallet key itself.
+   */
+  bait?: Array<'service' | 'key'>;
 }
 
 /** A planted Solana wallet, as the add-on knows it. */
@@ -301,28 +310,36 @@ export function solanaWallets(ctx: Pick<ExtensionContext, 'derive'>, generation 
  * new Lurensic({ extensions: [honeyWallets()] });
  * ```
  */
-export function honeyWallets(options: HoneyWalletsOptions = {}): LurensicExtension & { wallets(): SolanaWallet[] } {
+export function honeyWallets(options: HoneyWalletsOptions = {}): LurensicExtension & { wallets(): SolanaWallet[]; service(): WalletService | null } {
   const chains = options.chains ?? ['solana'];
   const generation = options.generation ?? 0;
+  const bait = options.bait ?? ['service'];
   let wallets: SolanaWallet[] = [];
+  let service: WalletService | null = null;
   return {
     name: 'wallets',
     wallets: () => wallets,
+    service: () => service,
     setup(ctx) {
       if (!chains.includes('solana')) return { env: [] };
       wallets = solanaWallets(ctx, generation);
-      const n = names(hexToBytes(ctx.derive(`wallets/solana/${generation}/names`).value));
-      const current = wallets[0]!;
-      return {
-        env: [
-          [n.address, current.address],
-          [n.key, current.secretKey],
-        ],
-      };
+      const env: Array<[string, string]> = [];
+      if (bait.includes('service')) {
+        service = walletService(ctx, generation);
+        env.push(...serviceEnv(service));
+      }
+      if (bait.includes('key')) {
+        const n = names(hexToBytes(ctx.derive(`wallets/solana/${generation}/names`).value));
+        env.push([n.address, wallets[0]!.address], [n.key, wallets[0]!.secretKey]);
+      }
+      return { env };
     },
     inspect(req) {
-      return wallets.length ? findUse(req, wallets) : null;
+      if (!wallets.length) return null;
+      return (service && serviceUse(req, service, wallets[0]!)) || findUse(req, wallets);
+    },
+    respond(req) {
+      return service && wallets.length ? serviceAnswer(req, service, wallets[0]!) : null;
     },
   };
 }
-
