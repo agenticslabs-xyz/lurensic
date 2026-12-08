@@ -1,0 +1,309 @@
+/**
+ * Honey wallets for Lurensic. A wallet key is planted in the fake `.env`.
+ * Only someone who read that file holds it, so a request that carries the
+ * key, or a signature or transaction made with it, proves an attacker.
+ *
+ * The keys come from LURENSIC_SECRET, so every instance of the app plants the
+ * same wallet and no state is stored. No real visitor ever holds the key.
+ */
+import type { ExtensionContext, ExtensionDetection, HttpRequest, LurensicExtension } from '@agenticslabs/lurensic';
+import { ed25519 } from '@noble/curves/ed25519.js';
+import { hexToBytes } from '@noble/hashes/utils.js';
+import { base58, base64 } from '@scure/base';
+
+export type Chain = 'solana';
+
+export interface HoneyWalletsOptions {
+  /** Chains to plant a wallet for. Default `['solana']`. */
+  chains?: Chain[];
+  /**
+   * Starts a new set of wallets. Raise it if a wallet's address was ever made
+   * public, for example after funding it.
+   */
+  generation?: number;
+}
+
+/** A planted Solana wallet, as the add-on knows it. */
+export interface SolanaWallet {
+  address: string;
+  /** The key as written in the fake `.env`, base58 of the 64-byte secret key. */
+  secretKey: string;
+  publicKey: Uint8Array;
+  /** The wallet of the previous LURENSIC_SECRET. */
+  previous: boolean;
+}
+
+/** `.env` names, picked per deployment, so no name is the same everywhere. */
+const PREFIXES = ['SOLANA', 'SOL_WALLET', 'TREASURY', 'HOT_WALLET', 'FEE_PAYER', 'PAYER', 'DEPLOYER', 'SIGNER'];
+const KEY_SUFFIXES = ['PRIVATE_KEY', 'SECRET_KEY'];
+const ADDRESS_SUFFIXES = ['ADDRESS', 'PUBLIC_KEY', 'PUBKEY'];
+
+/** At most this many signatures and messages are tried on one request. */
+const MAX_SIGNATURES = 6;
+const MAX_MESSAGES = 8;
+const MAX_TRANSACTIONS = 4;
+
+function solanaWallet(seedHex: string, previous: boolean): SolanaWallet {
+  const seed = hexToBytes(seedHex);
+  if (seed.length !== 32) throw new Error('a derived seed must be 32 bytes');
+  const publicKey = ed25519.getPublicKey(seed);
+  const secret = new Uint8Array(64);
+  secret.set(seed, 0);
+  secret.set(publicKey, 32);
+  return { address: base58.encode(publicKey), secretKey: base58.encode(secret), publicKey, previous };
+}
+
+const mask = (s: string) => (s.length > 10 ? `${s.slice(0, 4)}...${s.slice(-4)}` : '...');
+
+function tryDecode(s: string): Uint8Array | null {
+  try {
+    if (/^[0-9a-fA-F]+$/.test(s) && s.length % 2 === 0) return hexToBytes(s);
+    if (/^[1-9A-HJ-NP-Za-km-z]+$/.test(s)) return base58.decode(s);
+    if (/^[A-Za-z0-9+/]+={0,2}$/.test(s) && s.length % 4 === 0) return base64.decode(s);
+  } catch {
+    /* not this encoding */
+  }
+  return null;
+}
+
+/** Every string and byte array in a JSON value, depth first, up to a limit. */
+function walk(value: unknown, strings: string[], arrays: Uint8Array[], depth = 0): void {
+  if (depth > 6 || strings.length + arrays.length > 64) return;
+  if (typeof value === 'string') {
+    strings.push(value);
+  } else if (Array.isArray(value)) {
+    if (value.length > 0 && value.length <= 4096 && value.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+      arrays.push(Uint8Array.from(value as number[]));
+    } else {
+      for (const v of value) walk(v, strings, arrays, depth + 1);
+    }
+  } else if (value && typeof value === 'object') {
+    // A Node Buffer as JSON: { type: 'Buffer', data: [...] }.
+    for (const v of Object.values(value)) walk(v, strings, arrays, depth + 1);
+  }
+}
+
+interface Part {
+  location: NonNullable<ExtensionDetection['location']>;
+  text: string;
+}
+
+function parts(req: HttpRequest): Part[] {
+  const out: Part[] = [
+    { location: 'path', text: req.path },
+    { location: 'query', text: req.query },
+  ];
+  for (const [k, v] of req.headers) out.push({ location: k.toLowerCase() === 'cookie' ? 'cookie' : 'header', text: v });
+  if (req.body) out.push({ location: 'body', text: req.body });
+  return out;
+}
+
+/** The strings and byte arrays a request carries, decoded from JSON, a form or a query. */
+function values(req: HttpRequest): { strings: string[]; arrays: Uint8Array[] } {
+  const strings: string[] = [];
+  const arrays: Uint8Array[] = [];
+  const body = req.body ?? '';
+  const trimmed = body.trimStart();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      walk(JSON.parse(body), strings, arrays);
+    } catch {
+      /* not JSON */
+    }
+  } else if (body) {
+    try {
+      for (const v of new URLSearchParams(body).values()) strings.push(v);
+    } catch {
+      /* not a form */
+    }
+  }
+  try {
+    for (const v of new URLSearchParams(req.query).values()) strings.push(v);
+  } catch {
+    /* no query */
+  }
+  for (const [, v] of req.headers) strings.push(v.replace(/^(Bearer|Signature)\s+/i, ''));
+  return { strings, arrays };
+}
+
+function verify(sig: Uint8Array, msg: Uint8Array, key: Uint8Array): boolean {
+  try {
+    return ed25519.verify(sig, msg, key);
+  } catch {
+    return false;
+  }
+}
+
+/** Reads a compact-u16 length, as Solana writes it. */
+function compactU16(b: Uint8Array, at: number): [number, number] | null {
+  let value = 0;
+  for (let i = 0; i < 3; i++) {
+    const byte = b[at + i];
+    if (byte === undefined) return null;
+    value |= (byte & 0x7f) << (7 * i);
+    if ((byte & 0x80) === 0) return [value, at + i + 1];
+  }
+  return null;
+}
+
+/**
+ * A serialized Solana transaction signed by the wallet. Returns true only
+ * when the wallet is one of its signers and its signature is valid.
+ */
+function signedTransaction(tx: Uint8Array, wallet: SolanaWallet): boolean {
+  const count = compactU16(tx, 0);
+  if (!count) return false;
+  const [sigs, start] = count;
+  if (sigs < 1 || sigs > 16) return false;
+  const msgAt = start + sigs * 64;
+  if (tx.length < msgAt + 4) return false;
+  const message = tx.subarray(msgAt);
+  let at = (message[0]! & 0x80) !== 0 ? 1 : 0; // a versioned message starts with its version
+  const required = message[at];
+  if (required === undefined || required !== sigs) return false;
+  at += 3;
+  const keys = compactU16(message, at);
+  if (!keys) return false;
+  const [n, keysAt] = keys;
+  for (let i = 0; i < Math.min(n, sigs); i++) {
+    const key = message.subarray(keysAt + i * 32, keysAt + (i + 1) * 32);
+    if (key.length === 32 && equal(key, wallet.publicKey)) {
+      return verify(tx.subarray(start + i * 64, start + (i + 1) * 64), message, wallet.publicKey);
+    }
+  }
+  return false;
+}
+
+function equal(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function includes(hay: Uint8Array, needle: Uint8Array): boolean {
+  outer: for (let i = 0; i + needle.length <= hay.length; i++) {
+    for (let j = 0; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
+    return true;
+  }
+  return false;
+}
+
+/** Long base64 or base58 runs, the forms a serialized transaction takes. */
+const LONG_RUN = /[A-Za-z0-9+/]{120,}={0,2}/g;
+
+/** Finds a use of a wallet in a request. Exported for tests. */
+export function findUse(req: HttpRequest, wallets: SolanaWallet[]): ExtensionDetection | null {
+  const all = parts(req);
+  const evidence = (w: SolanaWallet, kind: string): Record<string, string | boolean> => ({
+    chain: 'solana',
+    kind,
+    address: mask(w.address),
+    ...(w.previous && { previous_secret: true }),
+  });
+
+  // The key itself, as planted.
+  for (const w of wallets) {
+    const hit = all.find((p) => p.text.includes(w.secretKey));
+    if (hit) return { rule: 'honeytoken.used', evidence: evidence(w, 'secret_key'), plantedIn: '/.env', location: hit.location, contain: true };
+  }
+
+  // A transaction the wallet signed, sent to an RPC proxy or a payment route.
+  const body = req.body ?? '';
+  if (body.length >= 120) {
+    const runs = body.match(LONG_RUN)?.slice(0, MAX_TRANSACTIONS) ?? [];
+    for (const run of runs) {
+      const tx = tryDecode(run);
+      if (!tx) continue;
+      for (const w of wallets) {
+        if (includes(tx, w.publicKey) && signedTransaction(tx, w)) {
+          return { rule: 'honeytoken.used', evidence: evidence(w, 'transaction'), plantedIn: '/.env', location: 'body', contain: true };
+        }
+      }
+    }
+  }
+
+  // The address. A sign-in with a valid signature proves the key; the
+  // address alone is public once the wallet is used, so it never contains.
+  const named = wallets.filter((w) => all.some((p) => p.text.includes(w.address)));
+  if (!named.length) return null;
+  const { strings, arrays } = values(req);
+  const signatures: Uint8Array[] = [];
+  const messages: Uint8Array[] = [];
+  const encoder = new TextEncoder();
+  for (const s of strings) {
+    const decoded = s.length >= 64 && s.length <= 200 ? tryDecode(s) : null;
+    if (decoded?.length === 64 && signatures.length < MAX_SIGNATURES) signatures.push(decoded);
+    else if (s.length > 0 && s.length <= 4096 && messages.length < MAX_MESSAGES) {
+      messages.push(encoder.encode(s));
+      if (decoded && decoded.length !== 32 && messages.length < MAX_MESSAGES) messages.push(decoded);
+    }
+  }
+  for (const a of arrays) {
+    if (a.length === 64 && signatures.length < MAX_SIGNATURES) signatures.push(a);
+    else if (messages.length < MAX_MESSAGES) messages.push(a);
+  }
+  for (const w of named) {
+    for (const sig of signatures) {
+      for (const msg of messages) {
+        if (verify(sig, msg, w.publicKey)) {
+          return { rule: 'honeytoken.used', evidence: evidence(w, 'signature'), plantedIn: '/.env', location: 'body', contain: true };
+        }
+      }
+    }
+  }
+  const w = named[0]!;
+  const hit = all.find((p) => p.text.includes(w.address))!;
+  return { rule: 'honeytoken.used', evidence: evidence(w, 'address'), plantedIn: '/.env', location: hit.location, contain: false };
+}
+
+/** The `.env` names for one deployment, picked with a derived value. */
+function names(pick: Uint8Array): { key: string; address: string } {
+  const prefix = PREFIXES[pick[0]! % PREFIXES.length]!;
+  return {
+    key: `${prefix}_${KEY_SUFFIXES[pick[1]! % KEY_SUFFIXES.length]}`,
+    address: `${prefix}_${ADDRESS_SUFFIXES[pick[2]! % ADDRESS_SUFFIXES.length]}`,
+  };
+}
+
+/** The wallets for this deployment, the current one first. Exported for tests and tooling. */
+export function solanaWallets(ctx: Pick<ExtensionContext, 'derive'>, generation = 0): SolanaWallet[] {
+  const seed = ctx.derive(`wallets/solana/${generation}`);
+  const out = [solanaWallet(seed.value, false)];
+  if (seed.previous) out.push(solanaWallet(seed.previous, true));
+  return out;
+}
+
+/**
+ * Honey wallets, as a Lurensic add-on.
+ *
+ * ```ts
+ * import { Lurensic } from '@agenticslabs/lurensic';
+ * import { honeyWallets } from '@agenticslabs/lurensic-wallets';
+ * new Lurensic({ extensions: [honeyWallets()] });
+ * ```
+ */
+export function honeyWallets(options: HoneyWalletsOptions = {}): LurensicExtension & { wallets(): SolanaWallet[] } {
+  const chains = options.chains ?? ['solana'];
+  const generation = options.generation ?? 0;
+  let wallets: SolanaWallet[] = [];
+  return {
+    name: 'wallets',
+    wallets: () => wallets,
+    setup(ctx) {
+      if (!chains.includes('solana')) return { env: [] };
+      wallets = solanaWallets(ctx, generation);
+      const n = names(hexToBytes(ctx.derive(`wallets/solana/${generation}/names`).value));
+      const current = wallets[0]!;
+      return {
+        env: [
+          [n.address, current.address],
+          [n.key, current.secretKey],
+        ],
+      };
+    },
+    inspect(req) {
+      return wallets.length ? findUse(req, wallets) : null;
+    },
+  };
+}
+
