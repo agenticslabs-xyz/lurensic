@@ -202,6 +202,34 @@ test('a crafted link carrying the key is reported but contains no real visitor',
   assert.ok(received.includes('POST /api/rpc'), 'the visitor still reaches the app');
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(used(mem).length, 1);
+  assert.ok(!JSON.stringify(mem.events).includes(secret), 'the key never reaches an event whole');
+});
+
+test('a signed sign-in in a link a real visitor opens is reported but contains nobody', async () => {
+  const { call, mem, received } = setup();
+  const { keypair } = await stealKey(call, '8.8.8.8');
+  const message = 'dapp.example.com wants you to sign in.';
+  const signature = base58.encode(ed25519.sign(new TextEncoder().encode(message), keypair.secretKey.slice(0, 32)));
+  const query = new URLSearchParams({ address: keypair.publicKey.toBase58(), message, signature }).toString();
+  const browser = { 'sec-fetch-site': 'none', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document', 'user-agent': 'Mozilla/5.0' };
+  await call('1.1.1.1', `/auth/callback?${query}`, { headers: browser });
+  await call('1.1.1.1', '/api/rpc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' });
+  assert.ok(received.includes('POST /api/rpc'), 'the visitor still reaches the app');
+  await new Promise((r) => setTimeout(r, 10));
+  const [event] = used(mem);
+  assert.equal(event?.evidence.kind, 'signature');
+  assert.equal(event.request.lured, true);
+});
+
+test('the address alone never contains, even when flagged sessions are contained', async () => {
+  const { call, fetchFrom, mem, received } = setup({ containment: { trigger: 'flagged' } });
+  const { keypair } = await stealKey(call, '8.8.8.8');
+  const connection = new Connection('https://dapp.example.com/api/rpc', { fetch: fetchFrom('1.1.1.1') });
+  for (let i = 0; i < 5; i++) await connection.getBalance(keypair.publicKey);
+  assert.equal(received.filter((r) => r === 'POST /api/rpc').length, 5);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(used(mem).length, 1);
+  assert.ok(!mem.events.some((e) => e.rule === 'containment.started' || e.rule === 'session.flagged'));
 });
 
 test('after the secret is replaced, the old wallet is still caught', async () => {

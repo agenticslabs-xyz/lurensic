@@ -631,6 +631,7 @@ export class Lurensic {
       evidence: d.location ? { ...d.evidence, location: d.location } : (d.evidence ?? {}),
       planted_in: d.plantedIn ?? null,
       contain: d.contain === true,
+      conceal: Array.isArray(d.conceal) ? d.conceal.slice(0, 4).map(String) : [],
     };
   }
 

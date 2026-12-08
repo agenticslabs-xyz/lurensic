@@ -42,6 +42,8 @@ const ADDRESS_SUFFIXES = ['ADDRESS', 'PUBLIC_KEY', 'PUBKEY'];
 const MAX_SIGNATURES = 6;
 const MAX_MESSAGES = 8;
 const MAX_TRANSACTIONS = 4;
+/** Signature checks on one request, about 0.14 ms each. The address is public once a wallet is used. */
+const MAX_VERIFIES = 24;
 
 function solanaWallet(seedHex: string, previous: boolean): SolanaWallet {
   const seed = hexToBytes(seedHex);
@@ -66,14 +68,19 @@ function tryDecode(s: string): Uint8Array | null {
   return null;
 }
 
+interface Found<T> {
+  value: T;
+  location: Location;
+}
+
 /** Every string and byte array in a JSON value, depth first, up to a limit. */
-function walk(value: unknown, strings: string[], arrays: Uint8Array[], depth = 0): void {
+function walk(value: unknown, strings: Array<Found<string>>, arrays: Array<Found<Uint8Array>>, depth = 0): void {
   if (depth > 6 || strings.length + arrays.length > 64) return;
   if (typeof value === 'string') {
-    strings.push(value);
+    strings.push({ value, location: 'body' });
   } else if (Array.isArray(value)) {
     if (value.length > 0 && value.length <= 4096 && value.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
-      arrays.push(Uint8Array.from(value as number[]));
+      arrays.push({ value: Uint8Array.from(value as number[]), location: 'body' });
     } else {
       for (const v of value) walk(v, strings, arrays, depth + 1);
     }
@@ -83,8 +90,10 @@ function walk(value: unknown, strings: string[], arrays: Uint8Array[], depth = 0
   }
 }
 
+type Location = NonNullable<ExtensionDetection['location']>;
+
 interface Part {
-  location: NonNullable<ExtensionDetection['location']>;
+  location: Location;
   text: string;
 }
 
@@ -99,9 +108,9 @@ function parts(req: HttpRequest): Part[] {
 }
 
 /** The strings and byte arrays a request carries, decoded from JSON, a form or a query. */
-function values(req: HttpRequest): { strings: string[]; arrays: Uint8Array[] } {
-  const strings: string[] = [];
-  const arrays: Uint8Array[] = [];
+function values(req: HttpRequest): { strings: Array<Found<string>>; arrays: Array<Found<Uint8Array>> } {
+  const strings: Array<Found<string>> = [];
+  const arrays: Array<Found<Uint8Array>> = [];
   const body = req.body ?? '';
   const trimmed = body.trimStart();
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
@@ -112,17 +121,19 @@ function values(req: HttpRequest): { strings: string[]; arrays: Uint8Array[] } {
     }
   } else if (body) {
     try {
-      for (const v of new URLSearchParams(body).values()) strings.push(v);
+      for (const v of new URLSearchParams(body).values()) strings.push({ value: v, location: 'body' });
     } catch {
       /* not a form */
     }
   }
   try {
-    for (const v of new URLSearchParams(req.query).values()) strings.push(v);
+    for (const v of new URLSearchParams(req.query).values()) strings.push({ value: v, location: 'query' });
   } catch {
     /* no query */
   }
-  for (const [, v] of req.headers) strings.push(v.replace(/^(Bearer|Signature)\s+/i, ''));
+  for (const [k, v] of req.headers) {
+    strings.push({ value: v.replace(/^(Bearer|Signature)\s+/i, ''), location: k.toLowerCase() === 'cookie' ? 'cookie' : 'header' });
+  }
   return { strings, arrays };
 }
 
@@ -190,6 +201,8 @@ function includes(hay: Uint8Array, needle: Uint8Array): boolean {
 
 /** Long base64 or base58 runs, the forms a serialized transaction takes. */
 const LONG_RUN = /[A-Za-z0-9+/]{120,}={0,2}/g;
+/** A Solana transaction is at most 1232 bytes, about 1,700 characters in base58. */
+const MAX_TRANSACTION_TEXT = 1800;
 
 /** Finds a use of a wallet in a request. Exported for tests. */
 export function findUse(req: HttpRequest, wallets: SolanaWallet[]): ExtensionDetection | null {
@@ -204,13 +217,15 @@ export function findUse(req: HttpRequest, wallets: SolanaWallet[]): ExtensionDet
   // The key itself, as planted.
   for (const w of wallets) {
     const hit = all.find((p) => p.text.includes(w.secretKey));
-    if (hit) return { rule: 'honeytoken.used', evidence: evidence(w, 'secret_key'), plantedIn: '/.env', location: hit.location, contain: true };
+    if (hit) {
+      return { rule: 'honeytoken.used', evidence: evidence(w, 'secret_key'), plantedIn: '/.env', location: hit.location, contain: true, conceal: [w.secretKey] };
+    }
   }
 
   // A transaction the wallet signed, sent to an RPC proxy or a payment route.
   const body = req.body ?? '';
   if (body.length >= 120) {
-    const runs = body.match(LONG_RUN)?.slice(0, MAX_TRANSACTIONS) ?? [];
+    const runs = (body.match(LONG_RUN) ?? []).filter((r) => r.length <= MAX_TRANSACTION_TEXT).slice(0, MAX_TRANSACTIONS);
     for (const run of runs) {
       const tx = tryDecode(run);
       if (!tx) continue;
@@ -227,26 +242,30 @@ export function findUse(req: HttpRequest, wallets: SolanaWallet[]): ExtensionDet
   const named = wallets.filter((w) => all.some((p) => p.text.includes(w.address)));
   if (!named.length) return null;
   const { strings, arrays } = values(req);
-  const signatures: Uint8Array[] = [];
+  const signatures: Array<Found<Uint8Array>> = [];
   const messages: Uint8Array[] = [];
   const encoder = new TextEncoder();
-  for (const s of strings) {
+  for (const { value: s, location } of strings) {
     const decoded = s.length >= 64 && s.length <= 200 ? tryDecode(s) : null;
-    if (decoded?.length === 64 && signatures.length < MAX_SIGNATURES) signatures.push(decoded);
+    if (decoded?.length === 64 && signatures.length < MAX_SIGNATURES) signatures.push({ value: decoded, location });
     else if (s.length > 0 && s.length <= 4096 && messages.length < MAX_MESSAGES) {
       messages.push(encoder.encode(s));
       if (decoded && decoded.length !== 32 && messages.length < MAX_MESSAGES) messages.push(decoded);
     }
   }
   for (const a of arrays) {
-    if (a.length === 64 && signatures.length < MAX_SIGNATURES) signatures.push(a);
-    else if (messages.length < MAX_MESSAGES) messages.push(a);
+    if (a.value.length === 64 && signatures.length < MAX_SIGNATURES) signatures.push(a);
+    else if (messages.length < MAX_MESSAGES) messages.push(a.value);
   }
+  let budget = MAX_VERIFIES;
   for (const w of named) {
     for (const sig of signatures) {
       for (const msg of messages) {
-        if (verify(sig, msg, w.publicKey)) {
-          return { rule: 'honeytoken.used', evidence: evidence(w, 'signature'), plantedIn: '/.env', location: 'body', contain: true };
+        if (budget-- <= 0) break;
+        if (verify(sig.value, msg, w.publicKey)) {
+          // Reported where the signature came from, so one in a link a real
+          // visitor followed never contains.
+          return { rule: 'honeytoken.used', evidence: evidence(w, 'signature'), plantedIn: '/.env', location: sig.location, contain: true };
         }
       }
     }

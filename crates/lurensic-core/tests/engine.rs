@@ -5071,6 +5071,7 @@ fn with_ext(mut r: Request, location: &str, planted_in: Option<&str>, contain: b
         evidence,
         planted_in: planted_in.map(str::to_string),
         contain,
+        conceal: Vec::new(),
     });
     r
 }
@@ -5232,4 +5233,65 @@ fn add_ons_report_only_the_rules_made_for_them() {
         now_ms: T0,
     });
     assert!(r.is_err());
+}
+
+#[test]
+fn an_unproven_add_on_use_never_flags_even_when_flagged_sessions_are_contained() {
+    let (mut e, _, _) = contain_engine(Mode::Protect, |c| {
+        c.trigger = lurensic_core::Trigger::Flagged;
+    });
+    let mut events = Vec::new();
+    for n in 0..6 {
+        let mut r = req("198.51.100.4", "python-requests/2.32", "POST", "/api/rpc");
+        r.now_ms = T0 + n * 1000;
+        let i = e.inspect(&with_ext(r, "body", Some("/.env"), false));
+        assert!(!i.contained && i.contain.is_empty(), "request {n}");
+        events.extend(i.events);
+    }
+    assert_eq!(events_of(&events, "honeytoken.used").len(), 1);
+    assert!(events_of(&events, "session.flagged").is_empty());
+}
+
+#[test]
+fn a_planted_value_an_add_on_names_never_reaches_an_event_whole() {
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    let key =
+        "4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw9gYmFU2QR2RbMbpwQ9ZoTNaTdTpRy7Hdfk1G7r1v6ae3y";
+    let mut r = clicked_link(req(
+        "198.51.100.5",
+        BROWSER,
+        "GET",
+        &format!("/?wallet={key}"),
+    ));
+    r = with_ext(r, "query", Some("/.env"), true);
+    r.ext[0].conceal = vec![key.to_string()];
+    r.ext[0]
+        .evidence
+        .insert("note".into(), format!("seen {key}").into());
+    let i = e.inspect(&r);
+    assert!(!i.events.is_empty());
+    for ev in &i.events {
+        assert!(!ev.contains(key), "{ev}");
+    }
+    assert!(i.events.iter().any(|ev| ev.contains("4wBq...ae3y")));
+}
+
+#[test]
+fn a_report_a_day_after_the_fetch_names_nobody() {
+    // A funded wallet swept a day later: the engine's own fetch records are
+    // kept for the session window only, so no machine is named.
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    let mut fetch = req("203.0.113.20", "curl/8.9", "GET", "/.env");
+    fetch.now_ms = T0;
+    e.inspect(&fetch);
+    let out = report(&mut e, Some("/.env"), true, T0 + 24 * 3_600_000);
+    let used = events_of(&out.events, "honeytoken.used");
+    assert_eq!(used.len(), 1);
+    assert_eq!(
+        used[0]["evidence"]["fetched_by"].as_array().map(Vec::len),
+        Some(0),
+        "{}",
+        used[0]["evidence"]
+    );
+    assert!(out.contain.is_empty());
 }

@@ -244,6 +244,8 @@ export interface ExtensionDetection {
    * never contains on it. Leave it out for a use the request as a whole made.
    */
   location?: 'query' | 'path' | 'header' | 'cookie' | 'body';
+  /** Planted values the request carries, such as a key. Events never show them whole. At most 4. */
+  conceal?: string[];
   /**
    * The use proves an attacker, for example a signature only the planted key
    * could make. Without it the engine reports but never contains. Detections

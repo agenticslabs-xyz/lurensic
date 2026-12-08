@@ -103,6 +103,9 @@ pub struct ExtHit {
     /// a signature made with one. Only then may the use contain, and only
     /// then are the machines that fetched the file linked to it.
     pub contain: bool,
+    /// Planted values this request carries, such as a wallet key. Events
+    /// never show them whole, wherever in the request they were.
+    pub conceal: Vec<String>,
 }
 
 /// An add-on's evidence, cut to what an event may carry.
@@ -486,6 +489,9 @@ struct Hit {
     evidence: Map<String, Value>,
     /// A crafted link, image or form could have caused it, see `lurable`.
     lured: bool,
+    /// An add-on found it without proof, such as a wallet's public address.
+    /// It is reported, but it never scores, flags or contains.
+    unproven: bool,
 }
 
 /// The text after the first `prefix` in `s`.
@@ -554,6 +560,7 @@ impl Hits {
                 key: None,
                 evidence,
                 lured: false,
+                unproven: false,
             });
         }
     }
@@ -570,6 +577,7 @@ impl Hits {
                 key: Some(key.to_string()),
                 evidence,
                 lured: false,
+                unproven: false,
             });
         }
     }
@@ -1561,7 +1569,13 @@ impl Engine {
         // address, is reported like a crafted link: it never contains and
         // names no machine.
         let mut unproven: Vec<String> = Vec::new();
+        let mut concealed: Vec<(String, String)> = Vec::new();
         for x in req.ext.iter().take(8) {
+            for v in x.conceal.iter().take(4) {
+                if (16..=1024).contains(&v.len()) && v.is_ascii() {
+                    concealed.push((v.clone(), format!("{}...{}", &v[..4], &v[v.len() - 4..])));
+                }
+            }
             let Some(rule) = rules::reportable(&x.rule) else {
                 continue;
             };
@@ -1635,7 +1649,7 @@ impl Engine {
         // A full agent canary is never written to the log. Every copy in this
         // request's events, such as in the path, query or another rule's
         // evidence, is replaced by its masked form.
-        let canaries: Vec<(String, String)> = found
+        let mut canaries: Vec<(String, String)> = found
             .iter()
             .filter_map(|(f, _, previous)| {
                 let agent = f.agent.as_ref()?;
@@ -1646,6 +1660,7 @@ impl Engine {
                 Some((tokens::mint_canary(keys, agent)?, f.masked.clone()))
             })
             .collect();
+        canaries.extend(concealed);
         if !canaries.is_empty() {
             scrub(&mut ctx.request.path, &canaries);
             scrub(&mut ctx.request.query, &canaries);
@@ -1663,6 +1678,7 @@ impl Engine {
         for h in hits.0.iter_mut() {
             if h.key.as_ref().is_some_and(|k| unproven.contains(k)) {
                 h.lured = true;
+                h.unproven = true;
             }
         }
         let mut events = Vec::new();
@@ -2074,8 +2090,10 @@ impl Engine {
                     Some(key) => s.record_key(h.rule.id, key),
                     None => first,
                 };
-                s.add(if first { h.rule.first } else { h.rule.repeat });
-                instant |= h.rule.instant_flag;
+                if !h.unproven {
+                    s.add(if first { h.rule.first } else { h.rule.repeat });
+                    instant |= h.rule.instant_flag;
+                }
                 if new && h.rule.severity > Severity::Info {
                     drafts.push((h.rule, h.evidence, h.lured));
                 }
@@ -2526,6 +2544,7 @@ impl Engine {
                 ("snippet", sanitize(sealed, 96).into()),
             ]),
             lured: false,
+            unproven: false,
         };
         let mut hits = vec![hit];
         mark_lured(req, &mut hits);
