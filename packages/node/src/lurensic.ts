@@ -123,7 +123,6 @@ interface CoreInspection {
 }
 
 interface CoreReport {
-  contained: boolean;
   contain: CoreEntry[];
   events: string[];
 }
@@ -383,6 +382,7 @@ export class Lurensic {
   private extensions: LurensicExtension[] = [];
   /** Lines the add-ons put in the fake `.env`. Set at the first start and given to every rebuilt engine. */
   private extEnv: Array<[string, string]> | null = null;
+  private extStarted = false;
   private readonly extWarned = new Map<string, number>();
   private lastFaultWarn = 0;
   private learned401 = false;
@@ -548,7 +548,10 @@ export class Lurensic {
     this.learned401 = false; // a rebuilt core starts without the app's 401 body
     this.deploymentId = res.deployment;
     this.pipeline.push(res.events);
-    if (this.extEnv === null) this.extEnv = this.startExtensions(core);
+    if (this.extEnv === null) {
+      this.extEnv = this.startExtensions(core);
+      this.extStarted = true;
+    }
     if (this.extEnv.length) {
       try {
         core.call('extend', { env: this.extEnv });
@@ -584,12 +587,18 @@ export class Lurensic {
 
   private extensionContext(ext: LurensicExtension, first: Core): ExtensionContext {
     return {
-      derive: (label) => (this.core ?? first).call<{ value: string; previous: string | null }>('derive', { label }),
+      derive: (label) => {
+        // During setup the engine is not live yet. Afterwards a dropped engine
+        // is rebuilt first, and a disabled one throws.
+        const core = this.core ?? (this.extStarted ? this.live() : first);
+        if (!core) throw new Error('Lurensic is not running.');
+        return core.call<{ value: string; previous: string | null }>('derive', { label });
+      },
       report: (d) => {
         const core = this.live();
         if (!core) return;
         try {
-          this.extReport(core, ext, d, null);
+          this.extReport(core, ext, d);
         } catch (err) {
           this.fault(err);
         }
@@ -608,19 +617,35 @@ export class Lurensic {
   }
 
   /** Hands an add-on's detection to the engine, which logs it, links it and may contain. */
-  private extReport(core: Core, ext: LurensicExtension, d: ExtensionDetection, req: HttpRequest | null): CoreReport {
-    const r = core.call<CoreReport>('report', {
-      request: req ? this.wire(req) : null,
+  /** Hands a use seen away from any request to the engine, which logs it, names the fetchers and may contain them. */
+  private extReport(core: Core, ext: LurensicExtension, d: ExtensionDetection): void {
+    const r = core.call<CoreReport>('report', { ...this.extHit(ext, d), now_ms: Date.now() });
+    if (r.events.length) this.pipeline.push(r.events);
+    this.contain((r.contain ?? []).map(machine));
+  }
+
+  private extHit(ext: LurensicExtension, d: ExtensionDetection): Record<string, unknown> {
+    return {
       rule: d.rule,
       extension: ext.name.slice(0, 32),
       evidence: d.location ? { ...d.evidence, location: d.location } : (d.evidence ?? {}),
       planted_in: d.plantedIn ?? null,
       contain: d.contain === true,
-      now_ms: Date.now(),
-    });
-    if (r.events.length) this.pipeline.push(r.events);
-    this.contain((r.contain ?? []).map(machine));
-    return r;
+    };
+  }
+
+  /** Each add-on's look at a request, sent with it to the engine. */
+  private extInspect(req: HttpRequest): Array<Record<string, unknown>> {
+    const out: Array<Record<string, unknown>> = [];
+    for (const ext of this.extensions) {
+      try {
+        const d = ext.inspect?.(req);
+        if (d) out.push(this.extHit(ext, d));
+      } catch (err) {
+        this.extWarn(ext, `It failed on a request, which passed on. ${(err as Error)?.message ?? err}`);
+      }
+    }
+    return out;
   }
 
   /** Keep a copy of newly contained machines, and hand them to the enforcers. */
@@ -855,46 +880,27 @@ export class Lurensic {
     const core = this.live();
     if (!core) return { session: '', source: '', ...PASS };
     try {
-      const r = core.call<CoreInspection>('inspect', this.wire(req));
+      const ext = this.extensions.length ? this.extInspect(req) : [];
+      const r = core.call<CoreInspection>('inspect', this.wire(req, ext.length ? { ext } : {}));
       if (r.events.length) this.pipeline.push(r.events);
       if (r.fetched) this.shareFetch(r.fetched);
       if (r.unlisted_proxy) this.unlistedProxy(r.unlisted_proxy);
       const containment = (r.contain ?? []).map(machine);
       this.contain(containment);
-      const rules = r.rules ?? [];
+      const contained = r.contained ?? false;
       let action = r.action;
-      let contained = r.contained ?? false;
-      if (this.extensions.length) {
-        try {
-          for (const ext of this.extensions) {
-            let d: ExtensionDetection | null | undefined;
-            try {
-              d = ext.inspect?.(req);
-            } catch (err) {
-              this.extWarn(ext, `It failed on a request, which passed on. ${(err as Error)?.message ?? err}`);
-            }
-            if (!d) continue;
-            const out = this.extReport(core, ext, d, req);
-            if (!rules.includes(d.rule)) rules.push(d.rule);
-            if (out.contained) contained = true;
-            containment.push(...(out.contain ?? []).map(machine));
+      if (this.mode === 'protect' && action.type === 'pass' && !contained) {
+        for (const ext of this.extensions) {
+          let answer;
+          try {
+            answer = ext.respond?.(req);
+          } catch (err) {
+            this.extWarn(ext, `It failed on a request, which passed on. ${(err as Error)?.message ?? err}`);
           }
-          if (this.mode === 'protect' && action.type === 'pass' && !contained) {
-            for (const ext of this.extensions) {
-              let answer;
-              try {
-                answer = ext.respond?.(req);
-              } catch (err) {
-                this.extWarn(ext, `It failed on a request, which passed on. ${(err as Error)?.message ?? err}`);
-              }
-              if (answer && Number.isInteger(answer.status) && answer.status >= 200 && answer.status <= 599) {
-                action = { type: 'respond', status: answer.status, headers: answer.headers ?? [], body: String(answer.body ?? '') };
-                break;
-              }
-            }
+          if (answer && Number.isInteger(answer.status) && answer.status >= 200 && answer.status <= 599) {
+            action = { type: 'respond', status: answer.status, headers: answer.headers ?? [], body: String(answer.body ?? '') };
+            break;
           }
-        } catch (err) {
-          this.fault(err);
         }
       }
       return {
@@ -906,7 +912,7 @@ export class Lurensic {
         delayMs: r.delay_ms,
         decorateHtml: r.decorate_html,
         decorateJson: r.decorate_json,
-        rules,
+        rules: r.rules ?? [],
         contained,
         capture: r.capture ?? false,
         profile: r.profile ?? false,

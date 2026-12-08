@@ -5043,16 +5043,13 @@ fn an_edited_sealed_value_in_a_crafted_link_contains_nobody() {
 
 fn report(
     e: &mut Engine,
-    request: Option<Request>,
     planted_in: Option<&str>,
     contain: bool,
     now_ms: u64,
 ) -> lurensic_core::ReportOutcome {
     let mut evidence = serde_json::Map::new();
-    evidence.insert("location".into(), "header".into());
     evidence.insert("token_type".into(), "addon_key".into());
     e.report(lurensic_core::Report {
-        request,
         rule: "honeytoken.used".into(),
         extension: "test-addon".into(),
         evidence,
@@ -5061,6 +5058,21 @@ fn report(
         now_ms,
     })
     .expect("a reportable rule")
+}
+
+/// A request carrying a use of an add-on's bait.
+fn with_ext(mut r: Request, location: &str, planted_in: Option<&str>, contain: bool) -> Request {
+    let mut evidence = serde_json::Map::new();
+    evidence.insert("location".into(), location.into());
+    evidence.insert("token_type".into(), "addon_key".into());
+    r.ext.push(lurensic_core::ExtHit {
+        rule: "honeytoken.used".into(),
+        extension: "test-addon".into(),
+        evidence,
+        planted_in: planted_in.map(str::to_string),
+        contain,
+    });
+    r
 }
 
 #[test]
@@ -5119,20 +5131,24 @@ fn add_on_lines_join_the_fake_env_once_and_never_replace_a_name() {
 }
 
 #[test]
-fn a_report_with_proof_contains_the_sender_and_the_fetchers() {
+fn an_add_on_use_with_proof_contains_the_sender_and_answers_it_at_once() {
     let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
     // Another machine fetched the fake .env first.
     e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env"));
     let mut r = req("198.51.100.4", "python-requests/2.32", "POST", "/api/login");
     r.now_ms = T0 + 5000;
-    let out = report(&mut e, Some(r), Some("/.env"), true, 0);
-    assert!(out.contained);
-    let targets: Vec<&str> = out.contain.iter().map(|m| m.target.as_str()).collect();
+    let i = e.inspect(&with_ext(r, "body", Some("/.env"), true));
+    assert!(i.contained);
+    assert!(
+        matches!(i.action, Action::Respond { .. }),
+        "the tripping request never reaches the app"
+    );
+    let targets: Vec<&str> = i.contain.iter().map(|m| m.target.as_str()).collect();
     assert!(
         targets.contains(&"198.51.100.4") && targets.contains(&"203.0.113.20"),
         "{targets:?}"
     );
-    let used = events_of(&out.events, "honeytoken.used");
+    let used = events_of(&i.events, "honeytoken.used");
     assert_eq!(used.len(), 1);
     assert_eq!(used[0]["evidence"]["extension"], "test-addon");
     assert_eq!(used[0]["evidence"]["planted_in"], "/.env");
@@ -5143,32 +5159,35 @@ fn a_report_with_proof_contains_the_sender_and_the_fetchers() {
 }
 
 #[test]
-fn a_report_without_proof_or_from_a_crafted_link_never_contains() {
+fn an_add_on_use_without_proof_or_from_a_crafted_link_never_contains() {
+    // No proof, such as a public address: reported, nobody contained, nobody linked.
     let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env"));
     let r = req("198.51.100.4", "python-requests/2.32", "POST", "/api/login");
-    let out = report(&mut e, Some(r), None, false, 0);
-    assert!(!out.contained && out.contain.is_empty());
-    assert_eq!(events_of(&out.events, "honeytoken.used").len(), 1);
+    let i = e.inspect(&with_ext(r, "body", Some("/.env"), false));
+    assert!(!i.contained && i.contain.is_empty());
+    assert!(matches!(i.action, Action::Pass));
+    let used = events_of(&i.events, "honeytoken.used");
+    assert_eq!(used.len(), 1);
+    assert!(used[0]["evidence"].get("fetched_by").is_none());
+    assert_eq!(used[0]["request"]["lured"], true);
 
     // A link someone sent a real visitor carries the value in its URL.
     let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
     let link = clicked_link(req("198.51.100.5", BROWSER, "GET", "/?wallet=x"));
-    let mut evidence = serde_json::Map::new();
-    evidence.insert("location".into(), "query".into());
-    let out = e
-        .report(lurensic_core::Report {
-            request: Some(link),
-            rule: "honeytoken.used".into(),
-            extension: "test-addon".into(),
-            evidence,
-            planted_in: None,
-            contain: true,
-            now_ms: 0,
-        })
-        .unwrap();
-    assert!(!out.contained && out.contain.is_empty());
-    let used = events_of(&out.events, "honeytoken.used");
+    let i = e.inspect(&with_ext(link, "query", None, true));
+    assert!(!i.contained && i.contain.is_empty());
+    let used = events_of(&i.events, "honeytoken.used");
     assert_eq!(used[0]["request"]["lured"], true);
+}
+
+#[test]
+fn add_on_uses_are_reported_in_observe_mode_without_containing() {
+    let (mut e, _, _) = contain_engine(Mode::Observe, |_| {});
+    let r = req("198.51.100.4", "python-requests/2.32", "POST", "/api/login");
+    let i = e.inspect(&with_ext(r, "body", Some("/.env"), true));
+    assert!(matches!(i.action, Action::Pass));
+    assert_eq!(events_of(&i.events, "honeytoken.used").len(), 1);
 }
 
 #[test]
@@ -5178,7 +5197,7 @@ fn a_report_with_no_request_names_the_fetchers_and_contains_only_recent_ones() {
     fetch.now_ms = T0;
     e.inspect(&fetch);
     // Used elsewhere ten minutes later: the fetcher is contained.
-    let out = report(&mut e, None, Some("/.env"), true, T0 + 600_000);
+    let out = report(&mut e, Some("/.env"), true, T0 + 600_000);
     let used = events_of(&out.events, "honeytoken.used");
     assert_eq!(used.len(), 1);
     assert!(used[0].get("session").is_none());
@@ -5191,7 +5210,7 @@ fn a_report_with_no_request_names_the_fetchers_and_contains_only_recent_ones() {
     // Used five hours later, past the containment window: named, not contained.
     let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
     e.inspect(&fetch);
-    let out = report(&mut e, None, Some("/.env"), true, T0 + 5 * 3_600_000);
+    let out = report(&mut e, Some("/.env"), true, T0 + 5 * 3_600_000);
     let used = events_of(&out.events, "honeytoken.used");
     assert_eq!(
         used[0]["evidence"]["fetched_by"].as_array().unwrap().len(),
@@ -5205,7 +5224,6 @@ fn a_report_with_no_request_names_the_fetchers_and_contains_only_recent_ones() {
 fn add_ons_report_only_the_rules_made_for_them() {
     let (mut e, _) = engine(Mode::Protect, |_| {});
     let r = e.report(lurensic_core::Report {
-        request: None,
         rule: "canary.used".into(),
         extension: "x".into(),
         evidence: serde_json::Map::new(),

@@ -83,6 +83,41 @@ pub struct Request {
     /// inspection asked for it with `profile`. The value of `set-cookie` is
     /// never sent.
     pub profile_headers: Vec<(String, String)>,
+    /// Uses of an add-on's bait that the add-on found in this request (for
+    /// `inspect` calls). They are judged with the request's own hits, so a
+    /// use that contains the sender also changes the answer to this request.
+    pub ext: Vec<ExtHit>,
+}
+
+/// A use of an add-on's bait, found by the add-on.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ExtHit {
+    pub rule: String,
+    /// The add-on's name, as events show it.
+    pub extension: String,
+    pub evidence: Map<String, Value>,
+    /// The fake file the value was planted in, such as `/.env`.
+    pub planted_in: Option<String>,
+    /// The add-on has proof only an attacker holds, such as a planted key or
+    /// a signature made with one. Only then may the use contain, and only
+    /// then are the machines that fetched the file linked to it.
+    pub contain: bool,
+}
+
+/// An add-on's evidence, cut to what an event may carry.
+fn ext_evidence(raw: &Map<String, Value>, extension: &str) -> Map<String, Value> {
+    let mut evidence = Map::new();
+    for (k, v) in raw.iter().take(16) {
+        let v = match v {
+            Value::String(s) => sanitize(s, 256).into(),
+            Value::Number(_) | Value::Bool(_) => v.clone(),
+            _ => continue,
+        };
+        evidence.insert(sanitize(k, 32), v);
+    }
+    evidence.insert("extension".into(), sanitize(extension, 64).into());
+    evidence
 }
 
 impl Request {
@@ -406,12 +441,10 @@ pub struct ResponseOutcome {
     pub events: Vec<String>,
 }
 
-/// A detection an add-on reports, see `Engine::report`.
+/// A use of an add-on's bait seen away from any request, such as a transfer
+/// on a chain, see `Engine::report`. Uses in a request go in `Request::ext`.
 #[derive(Debug, Deserialize)]
 pub struct Report {
-    /// The request it was made on, or none for a detection made elsewhere.
-    #[serde(default)]
-    pub request: Option<Request>,
     pub rule: String,
     /// The add-on's name, as events show it.
     pub extension: String,
@@ -431,8 +464,6 @@ pub struct Report {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ReportOutcome {
-    /// The sender is contained now.
-    pub contained: bool,
     /// Machines contained because of it, for enforcers.
     pub contain: Vec<Entry>,
     pub events: Vec<String>,
@@ -1526,6 +1557,33 @@ impl Engine {
             }
             hits.add(&rules::HONEYTOKEN_USED, evidence);
         }
+        // Uses of an add-on's bait. One without proof, such as a public
+        // address, is reported like a crafted link: it never contains and
+        // names no machine.
+        let mut unproven: Vec<String> = Vec::new();
+        for x in req.ext.iter().take(8) {
+            let Some(rule) = rules::reportable(&x.rule) else {
+                continue;
+            };
+            let mut evidence = ext_evidence(&x.evidence, &x.extension);
+            let key = format!("ext/{}", sanitize(&x.extension, 64));
+            if let Some(file) = x
+                .planted_in
+                .as_deref()
+                .and_then(|p| Planted::at(p, self.dump_path()))
+            {
+                evidence.insert("planted_in".into(), file.path().into());
+                if x.contain {
+                    let fetches = self.fetchers(file, &source, now);
+                    evidence.insert("fetched_by".into(), self.fetched_by(&fetches));
+                    link(fetches, rule);
+                }
+            }
+            if !x.contain {
+                unproven.push(key.clone());
+            }
+            hits.add_keyed(rule, &key, evidence);
+        }
         // A decoy route opens only for its own key, sent the way APIs take keys,
         // in Authorization (with or without Bearer) or X-API-Key. Honeytokens
         // anywhere else are still detected above.
@@ -1602,12 +1660,17 @@ impl Engine {
             }
         }
         mark_lured(req, &mut hits.0);
+        for h in hits.0.iter_mut() {
+            if h.key.as_ref().is_some_and(|k| unproven.contains(k)) {
+                h.lured = true;
+            }
+        }
         let mut events = Vec::new();
         let rules: Vec<&'static str> = hits.0.iter().map(|h| h.rule.id).collect();
         let containing = hits
             .0
             .iter()
-            .find(|h| contains_on(req, h))
+            .find(|h| !h.lured && contains_on(req, h))
             .map(|h| h.rule.id);
         let (score, state) = self.apply(&sid, &source, now, hits.0, &ctx, &mut events);
         self.sessions.note_ip(&sid, &req.ip);
@@ -2362,149 +2425,57 @@ impl Engine {
         out
     }
 
-    /// A detection an add-on made, run through the same steps as Lurensic's
-    /// own: the event and its hash chain, the session score, the crafted-link
-    /// check, the machines that fetched the file the value was planted in,
-    /// and containment. With no request, such as a planted value used
-    /// somewhere else entirely, the event stands alone. The fetchers are then
-    /// named and flagged, and contained only if they fetched the file within
-    /// the containment window, since an address can change hands.
+    /// A use of an add-on's bait seen away from any request. It names every
+    /// machine that fetched the planted file and flags it. With proof, it
+    /// contains those that fetched it within the containment window, since an
+    /// old fetch may name a machine that changed hands since.
     pub fn report(&mut self, r: Report) -> Result<ReportOutcome, String> {
         let rule = rules::reportable(&r.rule)
             .ok_or_else(|| format!("add-ons can report {}", rules::REPORTABLE.join(", ")))?;
-        let mut evidence = Map::new();
-        for (k, v) in r.evidence.into_iter().take(16) {
-            let v = match v {
-                Value::String(s) => sanitize(&s, 256).into(),
-                Value::Number(_) | Value::Bool(_) => v,
-                _ => continue,
-            };
-            evidence.insert(sanitize(&k, 32), v);
-        }
-        evidence.insert("extension".into(), sanitize(&r.extension, 64).into());
+        let mut evidence = ext_evidence(&r.evidence, &r.extension);
         let planted = r
             .planted_in
             .as_deref()
             .and_then(|p| Planted::at(p, self.dump_path()));
+        let now = r.now_ms;
         let mut events = Vec::new();
         let mut contain = Vec::new();
-        let Some(req) = r.request else {
-            let now = r.now_ms;
-            let fetches = planted
-                .map(|f| self.fetchers(f, "", now))
-                .unwrap_or_default();
-            if let Some(file) = planted {
-                evidence.insert("planted_in".into(), file.path().into());
-                evidence.insert("fetched_by".into(), self.fetched_by(&fetches));
-            }
-            self.log.push(
-                &mut events,
-                now,
-                Draft {
-                    rule,
-                    session: None,
-                    ctx: None,
-                    evidence,
-                },
-            );
-            let window = self.cfg.containment.ttl_secs * 1000;
-            for fetch in &fetches {
-                let c = self.fetch_ctx(fetch);
-                self.flag_linked(fetch, rule, "", now, &c, &mut events);
-                let recent = now.saturating_sub(fetch.at) <= window;
-                if r.contain && recent && rules::CONTAINMENT_TRIPWIRES.contains(&rule.id) {
-                    contain.extend(self.start_containment(
-                        &fetch.source,
-                        &fetch.ip,
-                        rule.id,
-                        "",
-                        true,
-                        now,
-                        &c,
-                        &mut events,
-                    ));
-                }
-            }
-            return Ok(ReportOutcome {
-                contained: false,
-                contain,
-                events,
-            });
-        };
-        let now = req.now_ms;
-        let sid = self.session_id(&req.ip, req.user_agent());
-        let source = self.source_id(&req.ip);
-        let ctx = self.ctx(&req);
         let fetches = planted
-            .map(|f| self.fetchers(f, &source, now))
+            .map(|f| self.fetchers(f, "", now))
             .unwrap_or_default();
         if let Some(file) = planted {
             evidence.insert("planted_in".into(), file.path().into());
             evidence.insert("fetched_by".into(), self.fetched_by(&fetches));
         }
-        let mut hits = vec![Hit {
-            rule,
-            key: None,
-            evidence,
-            lured: false,
-        }];
-        mark_lured(&req, &mut hits);
-        let lured = hits[0].lured;
-        // Only proof an add-on vouches for contains, such as a planted key or
-        // a signature only its holder could make, and never for a request a
-        // crafted link could cause.
-        let contains = r.contain && contains_on(&req, &hits[0]);
-        self.note_proxy(&req);
-        self.apply(&sid, &source, now, hits, &ctx, &mut events);
-        self.sessions.note_ip(&sid, &req.ip);
-        let linked: Vec<(Fetch, EventCtx)> = fetches
-            .into_iter()
-            .map(|f| {
-                let c = EventCtx {
-                    subject: None,
-                    source: Source {
-                        ip: self.log_ip(&f.ip),
-                        user_agent: f.user_agent.clone(),
-                    },
-                    request: ctx.request.clone(),
-                };
-                (f, c)
-            })
-            .collect();
-        if !lured {
-            for (fetch, c) in &linked {
-                self.flag_linked(fetch, rule, &sid, now, c, &mut events);
-            }
-        }
-        if contains {
-            contain.extend(self.start_containment(
-                &source,
-                &req.ip,
-                rule.id,
-                &sid,
-                false,
-                now,
-                &ctx,
-                &mut events,
-            ));
-            for (fetch, c) in &linked {
+        self.log.push(
+            &mut events,
+            now,
+            Draft {
+                rule,
+                session: None,
+                ctx: None,
+                evidence,
+            },
+        );
+        let window = self.cfg.containment.ttl_secs * 1000;
+        for fetch in &fetches {
+            let c = self.fetch_ctx(fetch);
+            self.flag_linked(fetch, rule, "", now, &c, &mut events);
+            let recent = now.saturating_sub(fetch.at) <= window;
+            if r.contain && recent && rules::CONTAINMENT_TRIPWIRES.contains(&rule.id) {
                 contain.extend(self.start_containment(
                     &fetch.source,
                     &fetch.ip,
                     rule.id,
-                    &sid,
+                    "",
                     true,
                     now,
-                    c,
+                    &c,
                     &mut events,
                 ));
             }
         }
-        Ok(ReportOutcome {
-            contained: self.contained_now(&req, &source, now),
-            contain,
-            events,
-        })
+        Ok(ReportOutcome { contain, events })
     }
 
     /// How events name a machine that fetched a planted file, for a

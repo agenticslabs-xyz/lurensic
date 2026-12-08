@@ -217,10 +217,7 @@ impl Runtime {
                 json!({"extended": true})
             }
             "report" => {
-                let mut a: crate::engine::Report = parse(env.args)?;
-                if let Some(r) = a.request.as_mut() {
-                    engine.resolve_client_ip(r);
-                }
+                let a: crate::engine::Report = parse(env.args)?;
                 json!(engine.report(a).map_err(|m| err("invalid_args", m))?)
             }
             "release" => {

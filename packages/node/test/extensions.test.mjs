@@ -79,6 +79,7 @@ test('a machine that fetched the bait and uses the key is reported and contained
   fakeEnv(k, '8.8.8.8');
   const v = k.inspect(request('8.8.8.8', '/api/orders', [['x-toy-key', t.state.key]]));
   assert.equal(v.contained, true);
+  assert.equal(v.action.type, 'respond', 'the tripping request never reaches the app');
   assert.ok(v.rules.includes('honeytoken.used'));
   assert.equal(v.containment[0]?.target, '8.8.8.8');
   await k.flush();
