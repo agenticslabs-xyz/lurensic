@@ -492,7 +492,7 @@ test('proving many wallets never hides the steps that come after', async () => {
   await call('8.8.8.8', `${url}/wallets/${wallet.id}/export`, { method: 'POST', headers: auth(token) });
   await settle();
   const proven = used(mem).filter((e) => e.evidence.step === 'destination_verified');
-  assert.ok(proven.length >= 1 && proven.length <= 8, `${proven.length} proofs reported`);
+  assert.ok(proven.length >= 1 && proven.length <= 16, `${proven.length} proofs reported`);
   assert.equal(proven[0].evidence.destination, thieves[0], 'the first proven wallet is always reported');
   assert.ok(used(mem).some((e) => e.evidence.step === 'export'), 'the export after them is still reported');
 });
@@ -513,4 +513,40 @@ test('a forged proof for a small-order address is refused', async () => {
   assert.equal(res.status, 422);
   await settle();
   assert.ok(!used(mem).some((e) => e.evidence.step === 'destination_verified'));
+});
+
+test('a tool that sends browser headers to the service is still contained', async () => {
+  const { call, mem } = setup();
+  const { url, token } = await readEnv(call, '8.8.8.8');
+  const forged = { 'sec-fetch-site': 'same-origin', 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty' };
+  const res = await call('9.9.9.9', `${url}/wallets`, { headers: auth(token, forged) });
+  assert.equal(res.status, 200, 'the service keeps answering');
+  await settle();
+  const list = used(mem).find((e) => e.evidence.step === 'list');
+  assert.ok(list && !list.request.lured, 'a page never calls the service');
+  assert.ok(mem.events.some((e) => e.rule === 'containment.started' && e.source.ip === '9.9.9.9'));
+});
+
+test('a failed verification says why, and a signature over the message with a line ending counts', async () => {
+  const { call, mem } = setup();
+  const { url, token } = await readEnv(call, '8.8.8.8');
+  const thief = Keypair.generate();
+  const record = await withdraw(call, '8.8.8.8', url, token, thief.publicKey.toBase58());
+  const verify = (signature) =>
+    call('8.8.8.8', `${url}/withdrawals/${record.id}/verify`, {
+      method: 'POST',
+      headers: auth(token, { 'content-type': 'application/json' }),
+      body: JSON.stringify({ signature }),
+    });
+  assert.equal((await verify('not-a-signature')).status, 422);
+  assert.equal((await verify(sign(Keypair.generate(), record.verification.message))).status, 422);
+  // As `echo "$MSG" | some-signer` signs it, and sent as hex.
+  const withNewline = ed25519.sign(new TextEncoder().encode(`${record.verification.message}\n`), thief.secretKey.slice(0, 32));
+  assert.equal((await verify(Buffer.from(withNewline).toString('hex'))).status, 200);
+  await settle();
+  const failed = used(mem).filter((e) => e.evidence.step === 'verification_failed');
+  assert.deepEqual(failed.map((e) => e.evidence.reason), ['no_signature', 'wrong_signature']);
+  const proven = used(mem).find((e) => e.evidence.step === 'destination_verified');
+  assert.equal(proven.evidence.message_form, 'newline');
+  assert.equal(proven.evidence.signature_form, 'hex');
 });

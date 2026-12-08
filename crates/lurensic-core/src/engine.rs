@@ -253,6 +253,16 @@ impl Request {
         lower("sec-fetch-dest").is_some_and(|d| !matches!(d.as_str(), "" | "empty"))
     }
 
+    /// Whether a page's own script sent this, as its Fetch Metadata says: a
+    /// same-origin `fetch` or XHR. Any tool can send these headers, so this
+    /// only ever stops a real visitor being acted on, never decides an attack.
+    fn own_script(&self) -> bool {
+        let lower = |h: &str| self.header(h).map(|v| v.trim().to_ascii_lowercase());
+        lower("sec-fetch-site").as_deref() == Some("same-origin")
+            && lower("sec-fetch-mode").is_some_and(|m| m == "cors" || m == "same-origin")
+            && lower("sec-fetch-dest").is_none_or(|d| d.is_empty() || d == "empty")
+    }
+
     /// Whether the client says it is a link preview or a search crawler. They
     /// fetch every link that is posted or found, so a crafted link reaches
     /// them as it reaches a browser. Their URL hits are detected but contain
@@ -1712,6 +1722,28 @@ impl Engine {
             }
         }
         mark_lured(req, &mut hits.0);
+        // A page's own script that copies a value from its URL into its own
+        // API call, such as a search page that calls /api/search with the
+        // query it was opened with. A crafted link makes a real visitor's page
+        // send a planted value that way, so the use is reported but never
+        // scores, flags or contains. Only on routes the app answers itself: a
+        // page never calls a decoy, a bait path or an add-on's service, so
+        // those keep containing whatever headers come with them.
+        let lurensic_answers = req.ext_reply.is_some()
+            || hits
+                .0
+                .iter()
+                .any(|h| matches!(h.rule.id, "decoy.route" | "bait.path"));
+        if req.own_script() && !lurensic_answers {
+            for h in hits.0.iter_mut() {
+                if matches!(h.rule.id, "honeytoken.used" | "canary.used")
+                    && !h.evidence.contains_key("extension")
+                {
+                    h.lured = true;
+                    h.unproven = true;
+                }
+            }
+        }
         for h in hits.0.iter_mut() {
             if h.key.as_ref().is_some_and(|k| unproven.contains(k)) {
                 h.lured = true;

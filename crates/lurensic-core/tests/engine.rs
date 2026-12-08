@@ -5416,7 +5416,6 @@ fn a_planted_value_in_the_referer_of_a_real_visitor_never_contains() {
 }
 
 #[test]
-#[ignore = "0.6.0 bug, fix awaits a decision on which browser exemption to trust"]
 fn a_planted_value_a_page_copies_into_its_own_api_call_never_contains() {
     // A crafted /search?q=KEY page calls /api/search?q=KEY from its own script.
     let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
@@ -5444,6 +5443,48 @@ fn a_planted_value_a_page_copies_into_its_own_api_call_never_contains() {
         !i.contained,
         "a page's own call must never contain the visitor"
     );
+}
+
+/// A page's own script call, as a browser marks it.
+fn own_script(mut r: Request) -> Request {
+    r.headers.extend([
+        ("sec-fetch-site".into(), "same-origin".into()),
+        ("sec-fetch-mode".into(), "cors".into()),
+        ("sec-fetch-dest".into(), "empty".into()),
+    ]);
+    r
+}
+
+#[test]
+fn a_page_echo_is_reported_but_never_flags_or_contains_even_when_flagged_sessions_are() {
+    let (mut e, _, _) = contain_engine(Mode::Protect, |c| {
+        c.trigger = lurensic_core::Trigger::Flagged;
+    });
+    let (key, _) = planted_values(&mut e).into_iter().next().unwrap();
+    let ip = "198.51.100.79";
+    let i = e.inspect(&own_script(req(
+        ip,
+        BROWSER,
+        "GET",
+        &format!("/api/search?q={key}"),
+    )));
+    assert!(!i.contained);
+    let used = events_of(&i.events, "honeytoken.used");
+    assert_eq!(used.len(), 1, "the use is still reported");
+    assert_eq!(used[0]["request"]["lured"], true);
+    assert!(events_of(&i.events, "session.flagged").is_empty());
+    // The visitor's next requests from the same page go through.
+    let next = e.inspect(&own_script(req(ip, BROWSER, "GET", "/api/products")));
+    assert!(!next.contained);
+    assert_eq!(respond_status(&next), None);
+}
+
+#[test]
+fn a_tool_that_sends_browser_headers_is_still_contained_on_a_decoy() {
+    let (mut e, _, route) = contain_engine(Mode::Protect, |_| {});
+    let i = e.inspect(&own_script(req("203.0.113.80", "curl/8.9", "GET", &route)));
+    assert!(i.contained, "a page never calls a decoy route");
+    assert!(!events_of(&i.events, "decoy.route").is_empty());
 }
 
 #[test]

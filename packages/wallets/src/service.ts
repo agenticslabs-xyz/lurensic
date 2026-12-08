@@ -80,7 +80,7 @@ const ACCOUNT_PREFIXES = ['ws_', 'org_', 'acct_', 'tenant_', 'prj_'];
 const LABELS = ['treasury-hot', 'payouts', 'ops-hot', 'settlement', 'fee-payer', 'rewards', 'withdrawals-hot'];
 const LISTS: Style['list'][] = ['data', 'items', 'results'];
 /** Proven wallets share this many event keys in a session. */
-const PROOF_SLOTS = 8;
+const PROOF_SLOTS = 16;
 
 const pick = <T>(list: T[], byte: number | undefined): T => list[(byte ?? 0) % list.length]!;
 const envWord = (name: string) =>
@@ -222,24 +222,58 @@ const AMOUNT = ['amount', 'value', 'lamports', 'quantity'];
 const ASSETS = ['SOL', 'USDC', 'USDT', 'OTHER'];
 
 /** Bytes of a signature in the forms clients send: base58, base64, hex or a byte array. */
-function signatureBytes(v: unknown): Uint8Array | null {
-  if (Array.isArray(v) && v.length === 64 && v.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) return Uint8Array.from(v);
+function signatureBytes(v: unknown): { bytes: Uint8Array; form: string } | null {
+  if (Array.isArray(v) && v.length === 64 && v.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) return { bytes: Uint8Array.from(v), form: 'bytes' };
   if (typeof v !== 'string' || v.length > 200) return null;
-  const s = v.trim();
+  const s = v.trim().replace(/^0x/i, '');
   try {
-    if (/^[0-9a-fA-F]{128}$/.test(s)) return hexToBytes(s);
+    if (/^[0-9a-fA-F]{128}$/.test(s)) return { bytes: hexToBytes(s), form: 'hex' };
     if (/^[1-9A-HJ-NP-Za-km-z]+$/.test(s)) {
       const b = base58.decode(s);
-      if (b.length === 64) return b;
+      if (b.length === 64) return { bytes: b, form: 'base58' };
     }
     if (/^[A-Za-z0-9+/]+={0,2}$/.test(s) && s.length % 4 === 0) {
       const b = base64.decode(s);
-      if (b.length === 64) return b;
+      if (b.length === 64) return { bytes: b, form: 'base64' };
     }
   } catch {
     /* not a signature */
   }
   return null;
+}
+
+/** How a verification went, as reported. Failures say why, so a stalled funnel shows whether it was tooling or format. */
+type ProofOutcome =
+  | { proven: true; message: 'exact' | 'newline' }
+  | { proven: false; reason: 'no_withdrawal' | 'no_signature' | 'weak_key' | 'wrong_signature' };
+
+/**
+ * Checks a verification request. Besides the message itself, a signature of
+ * the message with a line ending counts, since `echo` adds one before a
+ * command line tool signs it.
+ */
+function checkProof(o: { id: string | null }, body: Record<string, unknown> | null, s: WalletService): { t: { id: string; w: Withdrawal } | null; form?: string; outcome: ProofOutcome } {
+  const t = verifyTarget(o, body, s);
+  if (!t) return { t, outcome: { proven: false, reason: 'no_withdrawal' } };
+  const sig = signatureBytes(field(body, ['signature', 'sig', 'signed_message', 'signedMessage']));
+  if (!sig) return { t, outcome: { proven: false, reason: 'no_signature' } };
+  const message = challenge(s, t.id, t.w);
+  if (!strongKey(t.w.destination)) return { t, form: sig.form, outcome: { proven: false, reason: 'weak_key' } };
+  if (proves(sig.bytes, message, t.w.destination)) return { t, form: sig.form, outcome: { proven: true, message: 'exact' } };
+  if (proves(sig.bytes, `${message}\n`, t.w.destination) || proves(sig.bytes, `${message}\r\n`, t.w.destination)) {
+    return { t, form: sig.form, outcome: { proven: true, message: 'newline' } };
+  }
+  return { t, form: sig.form, outcome: { proven: false, reason: 'wrong_signature' } };
+}
+
+/** A real public key, not one of small order that any crafted signature matches. */
+function strongKey(address: string): boolean {
+  try {
+    const key = base58.decode(address);
+    return key.length === 32 && !ed25519.Point.fromBytes(key).isSmallOrder();
+  } catch {
+    return false;
+  }
 }
 
 // Withdrawal ids carry their own facts and a MAC, so every instance of the
@@ -301,9 +335,8 @@ export function challenge(s: WalletService, id: string, w: Withdrawal): string {
  */
 export function proves(sig: Uint8Array, message: string, destination: string): boolean {
   try {
-    const key = base58.decode(destination);
-    if (key.length !== 32 || ed25519.Point.fromBytes(key).isSmallOrder()) return false;
-    return ed25519.verify(sig, new TextEncoder().encode(message), key, { zip215: false });
+    if (!strongKey(destination)) return false;
+    return ed25519.verify(sig, new TextEncoder().encode(message), base58.decode(destination), { zip215: false });
   } catch {
     return false;
   }
@@ -405,16 +438,18 @@ function step(req: HttpRequest, s: WalletService, wallet: SolanaWallet): { key: 
       };
     }
     case 'verify': {
-      const t = verifyTarget(o, body, s);
-      const sig = signatureBytes(field(body, ['signature', 'sig', 'signed_message', 'signedMessage']));
-      const proven = !!(t && sig && proves(sig, challenge(s, t.id, t.w), t.w.destination));
-      return {
-        // Each proven wallet in one of a few slots, so a second wallet is
-        // reported too, but proving many never uses up the session's keys
-        // and hides the steps after it.
-        key: proven ? `verified/${sha256(new TextEncoder().encode(t!.w.destination))[0]! % PROOF_SLOTS}` : 'verify/failed',
-        evidence: { step: proven ? 'destination_verified' : 'verification_failed', ...(t && { destination: t.w.destination, destination_proven: proven }) },
-      };
+      const { t, form, outcome } = checkProof(o, body, s);
+      const where = { ...(t && { destination: t.w.destination, destination_proven: outcome.proven }), ...(form && { signature_form: form }) };
+      if (outcome.proven) {
+        return {
+          // Each proven wallet in one of a few slots, so a second wallet is
+          // reported too, but proving many never uses up the session's keys
+          // and hides the steps after it.
+          key: `verified/${sha256(new TextEncoder().encode(t!.w.destination))[0]! % PROOF_SLOTS}`,
+          evidence: { step: 'destination_verified', ...where, message_form: outcome.message },
+        };
+      }
+      return { key: `verify/failed/${outcome.reason}`, evidence: { step: 'verification_failed', ...where, reason: outcome.reason } };
     }
     case 'sign': {
       const parties = counterparties(field(body, ['transaction', 'tx', 'serialized_transaction', 'serializedTransaction']), wallet);
@@ -460,10 +495,8 @@ export function provenDestination(req: HttpRequest, s: WalletService): string | 
   if (!under(req.path, s.base) || tokenIn(req, s)?.location !== 'header') return null;
   const o = route(req, s);
   if (o.op !== 'verify') return null;
-  const body = parseBody(req);
-  const t = verifyTarget(o, body, s);
-  const sig = signatureBytes(field(body, ['signature', 'sig', 'signed_message', 'signedMessage']));
-  return t && sig && proves(sig, challenge(s, t.id, t.w), t.w.destination) ? t.w.destination : null;
+  const { t, outcome } = checkProof(o, parseBody(req), s);
+  return t && outcome.proven ? t.w.destination : null;
 }
 
 /** Withdrawals verified by this instance, and those each caller made, for listing. */
@@ -580,11 +613,13 @@ export function serviceAnswer(req: HttpRequest, s: WalletService, wallet: Solana
       return w ? json(200, record(o.id, w)) : error(404, 'not_found', 'withdrawal not found');
     }
     case 'verify': {
-      const t = verifyTarget(o, body, s);
+      const { t, outcome } = checkProof(o, body, s);
       if (!t) return error(404, 'not_found', 'withdrawal not found');
-      const sig = signatureBytes(field(body, ['signature', 'sig', 'signed_message', 'signedMessage']));
-      if (!sig || !proves(sig, challenge(s, t.id, t.w), t.w.destination)) {
-        return error(422, 'invalid_signature', 'signature does not match the destination address', { message_to_sign: challenge(s, t.id, t.w) });
+      if (!outcome.proven) {
+        // The same answers a real service gives, so a client can fix its encoding.
+        return outcome.reason === 'no_signature'
+          ? error(422, 'invalid_signature', 'signature must be the 64-byte ed25519 signature as base58, base64 or hex', { message_to_sign: challenge(s, t.id, t.w) })
+          : error(422, 'invalid_signature', 'signature does not match the destination address', { message_to_sign: challenge(s, t.id, t.w) });
       }
       if (verified.size >= 1024) verified.delete(verified.values().next().value as string);
       verified.add(t.id);
