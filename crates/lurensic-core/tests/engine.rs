@@ -5463,3 +5463,28 @@ fn an_add_on_note_is_an_info_event_that_never_scores() {
     assert_eq!(notes[0]["evidence"]["extension"], "test-addon");
     assert_eq!(events.len(), 1, "nothing else: no flag, no containment");
 }
+
+#[test]
+fn an_add_on_origin_follows_a_proxy_and_never_names_a_private_upstream() {
+    let body = |site: &str, host: &str, forwarded: Option<&str>| {
+        let (mut e, _) = engine(Mode::Protect, |c| c.site = site.into());
+        e.extend(vec![("SERVICE_URL".into(), "{origin}/internal/v1".into())])
+            .unwrap();
+        let mut r = req("203.0.113.9", "curl/8.9", "GET", "/.env");
+        r.host = host.into();
+        r.headers[1].1 = host.into();
+        if let Some(f) = forwarded {
+            r.headers.push(("x-forwarded-host".into(), f.into()));
+        }
+        respond_body(&e.inspect(&r)).unwrap().1
+    };
+    // A proxy that rewrote Host to its upstream: the public name instead.
+    assert!(body("shop.example.co.nz", "app-upstream:8080", None)
+        .contains("SERVICE_URL=https://shop.example.co.nz/internal/v1"));
+    // A proxy that says where the caller came from.
+    assert!(body("", "app-upstream:8080", Some("shop.example.co.nz"))
+        .contains("SERVICE_URL=https://shop.example.co.nz/internal/v1"));
+    // A public Host wins over the configured name.
+    assert!(body("shop.example.co.nz", "www.shop.example.co.nz", None)
+        .contains("SERVICE_URL=https://www.shop.example.co.nz/internal/v1"));
+}

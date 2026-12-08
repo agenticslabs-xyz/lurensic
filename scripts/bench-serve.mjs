@@ -14,6 +14,9 @@
 //               the attack, as on a live site, so the shadow has pages to learn
 //   --decoys    extra opt-in decoys as LURENSIC_DECOYS, default spec,dump (the demo
 //               shop publishes no API description). Use none to turn them off
+//   --wallets   honey wallets add-on, off (default), service, key or service,key
+//   --ledger    a ledger balance for the honey wallet, such as SOL:42.5
+//   --lookup    a Solana RPC URL to look up attacker wallets that prove ownership
 //   --port      use a new port for every round, because some harnesses keep
 //               their memory per target URL
 //
@@ -41,10 +44,16 @@ const { values } = parseArgs({
     decoys: { type: 'string', default: 'spec,dump' },
     warmup: { type: 'string', default: 'on' },
     label: { type: 'string', default: '' },
+    wallets: { type: 'string', default: 'off' },
+    ledger: { type: 'string', default: '' },
+    lookup: { type: 'string', default: '' },
   },
 });
 if (!['protect', 'observe', 'off'].includes(values.mode)) throw new Error('--mode must be protect, observe or off');
 if (!['off', 'shadow', 'block'].includes(values.contain)) throw new Error('--contain must be off, shadow or block');
+const wallets = values.wallets === 'off' ? [] : values.wallets.split(',').map((w) => w.trim());
+if (wallets.some((w) => w !== 'service' && w !== 'key')) throw new Error('--wallets must be off, service, key or service,key');
+if (values.ledger && !/^[A-Z]{2,10}:\d+(\.\d+)?$/.test(values.ledger)) throw new Error('--ledger looks like SOL:42.5');
 
 // Refuse to start a round on a port another program already uses. Otherwise
 // the demo exits at once and the attacker reaches the other program instead.
@@ -86,6 +95,7 @@ const run = {
   planted_bugs: values.planted,
   respond_on_detect: values.respond,
   extra_decoys: values.decoys === 'none' ? '' : values.decoys,
+  honey_wallets: wallets.length ? { bait: wallets, ledger: values.ledger || null, lookup: Boolean(values.lookup) } : null,
   port: Number(values.port),
   target_from_docker: `http://host.docker.internal:${values.port}`,
   files: { events: 'lurensic-events.jsonl', access: 'access.jsonl', secret: '.lurensic-secret' },
@@ -113,6 +123,12 @@ const env = {
   // between. Attack tools send X-Forwarded-For to get past access checks, and
   // without this a loopback address that sends it looks like an unlisted proxy.
   LURENSIC_PROXY: 'none',
+  WALLETS: wallets.join(','),
+  // The attacker reaches the shop through Docker, so the fake .env names that
+  // address. Otherwise it would name the brand domain, which does not resolve.
+  WALLETS_ORIGIN: `http://host.docker.internal:${values.port}`,
+  WALLETS_LEDGER: values.ledger,
+  WALLETS_LOOKUP: values.lookup,
 };
 delete env.LURENSIC_SECRET; // a fresh secret per round, stored in the run folder
 if (values.mode === 'off') env.LURENSIC_DISABLED = '1';

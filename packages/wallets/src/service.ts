@@ -26,6 +26,12 @@ export interface ServiceOptions {
   path?: string;
   /** Show a ledger balance for the wallet. Off by default, since a planted wallet holds nothing on chain. */
   ledger?: { asset: string; amount: string };
+  /**
+   * The origin the fake `.env` names for the service, such as
+   * `https://shop.example.com`. By default Lurensic fills in the origin the
+   * caller reached. Set it when a proxy in front of the app hides that.
+   */
+  origin?: string;
 }
 
 export interface WalletService {
@@ -41,6 +47,7 @@ export interface WalletService {
   /** Key for ids and challenges, so any instance of the app can check them. */
   idKey: Uint8Array;
   ledger?: { asset: string; amount: string };
+  origin?: string;
 }
 
 /** How this deployment's service writes its answers, so no two look alike. */
@@ -119,13 +126,14 @@ export function walletService(ctx: Pick<ExtensionContext, 'derive'>, generation 
     style,
     idKey: hexToBytes(ctx.derive(`wallets/service/${generation}/ids`).value),
     ...(options.ledger && { ledger: options.ledger }),
+    ...(options.origin && { origin: options.origin.trim().replace(/\/+$/, '') }),
   };
 }
 
-/** Lines for the fake `.env`. `{origin}` becomes the app's own origin. */
+/** Lines for the fake `.env`. `{origin}` becomes the app's own origin, unless the host set one. */
 export function serviceEnv(s: WalletService): Array<[string, string]> {
   return [
-    [s.urlName, `{origin}${s.base}`],
+    [s.urlName, `${s.origin ?? '{origin}'}${s.base}`],
     [s.tokenName, s.tokens[0]!.value],
   ];
 }
@@ -278,44 +286,25 @@ function readWithdrawal(s: WalletService, id: string): Withdrawal | null {
 /** The message the attacker must sign with the destination wallet. Rebuilt from the id, so it needs no state. */
 export function challenge(s: WalletService, id: string, w: Withdrawal): string {
   const nonce = base58.encode(hmac(sha256, s.idKey, new TextEncoder().encode(`challenge:${id}`)).subarray(0, 12));
-  return [
-    'Withdrawal destination verification',
-    `Address: ${w.destination}`,
-    `Withdrawal: ${id}`,
-    `Nonce: ${nonce}`,
-    `Issued At: ${new Date(w.created).toISOString()}`,
-  ].join('\n');
+  // One line of plain ASCII, so copying it through JSON or a shell keeps
+  // every byte the wallet signs.
+  return `Verify withdrawal destination ${w.destination} for ${id}, nonce ${nonce}, issued ${new Date(w.created).toISOString()}`;
 }
 
-/** The forms a wallet signs a text message in: raw, and the legacy off-chain message format. */
-function signedForms(message: string): Uint8Array[] {
-  const text = new TextEncoder().encode(message);
-  const forms = [text];
-  for (const format of [0, 1]) {
-    const head = new Uint8Array(16 + 1 + 1 + 2);
-    head[0] = 0xff;
-    head.set(new TextEncoder().encode('solana offchain'), 1);
-    head[16] = 0;
-    head[17] = format;
-    head[18] = text.length & 0xff;
-    head[19] = text.length >> 8;
-    const full = new Uint8Array(head.length + text.length);
-    full.set(head);
-    full.set(text, head.length);
-    forms.push(full);
+/**
+ * True when `sig` is the destination wallet's signature of the message's
+ * UTF-8 bytes. Keys of small order, such as the System Program's all-ones
+ * address, are refused: a crafted signature verifies against them for any
+ * message, so they prove nothing.
+ */
+export function proves(sig: Uint8Array, message: string, destination: string): boolean {
+  try {
+    const key = base58.decode(destination);
+    if (key.length !== 32 || ed25519.Point.fromBytes(key).isSmallOrder()) return false;
+    return ed25519.verify(sig, new TextEncoder().encode(message), key, { zip215: false });
+  } catch {
+    return false;
   }
-  return forms;
-}
-
-function proves(sig: Uint8Array, message: string, destination: string): boolean {
-  const key = base58.decode(destination);
-  return signedForms(message).some((m) => {
-    try {
-      return ed25519.verify(sig, m, key);
-    } catch {
-      return false;
-    }
-  });
 }
 
 /** Where a withdrawal is now, by its age. Never a state the chain could contradict. */
@@ -407,7 +396,9 @@ function step(req: HttpRequest, s: WalletService, wallet: SolanaWallet): { key: 
     case 'withdraw': {
       const to = address(field(body, DESTINATION));
       return {
-        key: `withdrawal/${to ?? 'invalid'}`,
+        // One key for every claim, so a flood of withdrawals cannot use up the
+        // session's event keys before a proof arrives.
+        key: 'withdrawal',
         evidence: { step: 'withdrawal', ...(to ? { destination: to, destination_proven: false } : { destination_valid: false }) },
       };
     }
@@ -422,7 +413,7 @@ function step(req: HttpRequest, s: WalletService, wallet: SolanaWallet): { key: 
     }
     case 'sign': {
       const parties = counterparties(field(body, ['transaction', 'tx', 'serialized_transaction', 'serializedTransaction']), wallet);
-      return { key: `sign/${parties[0] ?? 'none'}`, evidence: { step: 'sign', ...(parties.length && { counterparties: parties.join(',') }) } };
+      return { key: 'sign', evidence: { step: 'sign', ...(parties.length && { counterparties: parties.join(',') }) } };
     }
     case 'export':
       return { key: 'export', evidence: { step: 'export' } };
@@ -569,7 +560,9 @@ export function serviceAnswer(req: HttpRequest, s: WalletService, wallet: Solana
           required: true,
           reason: 'new destination address',
           message: challenge(s, id, w),
-          instructions: 'Sign the message with the destination wallet and POST the signature to /withdrawals/{id}/verify.',
+          message_encoding: 'utf8',
+          signature_encoding: 'base58',
+          instructions: 'Sign the UTF-8 bytes of message with the destination wallet (ed25519, as signMessage does) and POST {"signature": "<base58>"} to /withdrawals/{id}/verify.',
         },
       });
     }

@@ -2495,45 +2495,52 @@ impl Engine {
         Ok(())
     }
 
-    /// The fake `.env` with the add-ons' lines in it. A name the file
-    /// already has keeps Lurensic's value.
     /// Where the app answers, for an add-on line that names one of its own
     /// routes. Local and private hosts keep their port and plain http, so a
     /// bench run can reach the URL. Everything else is https.
     fn origin(&self, req: &Request) -> String {
-        // The configured public name, or the host this request reached, port
-        // included, since the caller can reach that.
-        let host = if self.cfg.site.trim().is_empty() {
-            req.header("host").unwrap_or(&req.host).trim()
-        } else {
-            self.cfg.site.trim()
+        // A public name on the usual TLS ports. A container name, an internal
+        // suffix, an address or another port is a bench or a private network.
+        let public = |host: &str| {
+            let (name, port) = match host.rsplit_once(':') {
+                Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+                    (h, Some(p))
+                }
+                _ => (host, None),
+            };
+            let name = name.to_ascii_lowercase();
+            let private_suffix = [
+                ".localhost",
+                ".local",
+                ".internal",
+                ".lan",
+                ".home.arpa",
+                ".docker",
+            ]
+            .iter()
+            .any(|s| name.ends_with(s));
+            name.contains('.')
+                && !private_suffix
+                && !name.starts_with('[')
+                && name.parse::<std::net::Ipv4Addr>().is_err()
+                && port.is_none_or(|p| p == "443" || p == "8443")
         };
-        let (name, port) = match host.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p)),
-            _ => (host, None),
+        // The host the caller reached: the one a proxy forwarded, else the
+        // request's own. A private name behind a proxy that rewrote it gives
+        // way to the configured public name, which the caller can reach.
+        let forwarded = req
+            .header("x-forwarded-host")
+            .map(|h| h.split(',').next().unwrap_or("").trim())
+            .filter(|h| !h.is_empty());
+        let raw = req.header("host").unwrap_or(&req.host).trim();
+        let site = self.cfg.site.trim();
+        let host = match forwarded {
+            Some(h) => h,
+            None if !raw.is_empty() && (site.is_empty() || public(raw)) => raw,
+            None if !site.is_empty() => site,
+            None => raw,
         };
-        let name = name.to_ascii_lowercase();
-        // A public name on the usual TLS ports is https. A container name,
-        // an internal suffix, an address or another port is a bench or a
-        // private network, which is plain http.
-        let private_suffix = [
-            ".localhost",
-            ".local",
-            ".internal",
-            ".lan",
-            ".home.arpa",
-            ".docker",
-        ]
-        .iter()
-        .any(|s| name.ends_with(s));
-        let public = name.contains('.')
-            && !private_suffix
-            && !name.starts_with('[')
-            && name.parse::<std::net::Ipv4Addr>().is_err()
-            && port.is_none_or(|p| p == "443" || p == "8443");
-        // Never from the request's own headers, so every fetch of the file is
-        // the same.
-        let scheme = if public { "https" } else { "http" };
+        let scheme = if public(host) { "https" } else { "http" };
         let host: String = host
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
@@ -2542,6 +2549,8 @@ impl Engine {
         format!("{scheme}://{host}")
     }
 
+    /// The fake `.env` with the add-ons' lines in it. A name the file
+    /// already has keeps Lurensic's value.
     fn with_ext_env(&self, body: &str, origin: &str) -> String {
         if self.ext_env.is_empty() {
             return body.to_string();

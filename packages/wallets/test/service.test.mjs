@@ -22,10 +22,10 @@ const from = (ip) => ({ remoteAddr: { hostname: ip, port: 40000 } });
 const apps = [];
 const settle = () => Promise.all(apps.map((a) => a.lurensic?.flush()));
 
-function setup(extra = {}, origin = 'https://dapp.example.com') {
+function setup(extra = {}, origin = 'https://dapp.example.com', walletOptions = {}) {
   const received = [];
   const mem = memoryDestination();
-  const wallets = honeyWallets();
+  const wallets = honeyWallets(walletOptions);
   let realBase = null;
   const app = lurensic(
     async (request) => {
@@ -101,7 +101,7 @@ test('an attacker works through the service, proves its own wallet, and every st
   assert.equal(wd.status, 202);
   const record = JSON.parse(wd.body);
   assert.equal(record.status, 'awaiting_destination_verification');
-  assert.match(record.verification.message, /Withdrawal destination verification/);
+  assert.match(record.verification.message, /^Verify withdrawal destination \w+ for \w+, nonce \w+, issued \S+$/);
 
   // A signature from someone else's wallet is refused.
   const wrong = await call('8.8.8.8', `${url}/withdrawals/${record.id}/verify`, {
@@ -436,4 +436,72 @@ test('through the Express adapter, a withdrawal names the attacker\'s wallet', a
   } finally {
     server.close();
   }
+});
+
+/** Asks for a withdrawal to an address and returns the record. */
+async function withdraw(call, ip, url, token, destination) {
+  const list = JSON.parse((await call(ip, `${url}/wallets`, { headers: auth(token) })).body);
+  const res = await call(ip, `${url}/withdrawals`, {
+    method: 'POST',
+    headers: auth(token, { 'content-type': 'application/json' }),
+    body: JSON.stringify({ wallet_id: items(list)[0].id, destination, amount: '10', asset: 'SOL' }),
+  });
+  assert.equal(res.status, 202, res.body);
+  return JSON.parse(res.body);
+}
+
+test('the host can name the service, its path, its origin and a ledger balance', async () => {
+  const options = { service: { name: 'payouts', path: '/internal/ops-payouts/v3/', origin: 'https://shop.example.com/', ledger: { asset: 'SOL', amount: '42.5' } } };
+  const { call, mem, wallets } = setup({}, 'http://upstream:8080', options);
+  const { url, token, urlName, tokenName } = await readEnv(call, '8.8.8.8');
+  assert.match(urlName, /^PAYOUTS_/);
+  assert.match(tokenName, /^PAYOUTS_/);
+  assert.ok(wallets.service().base.startsWith('/internal/ops-payouts/v3/'));
+  assert.equal(url, `https://shop.example.com${wallets.service().base}`, 'the host origin, not the address the proxy used');
+  // The agent calls the URL it read. The app answers on its own address.
+  const path = new URL(url).pathname;
+  const index = JSON.parse((await call('8.8.8.8', path, { headers: auth(token) })).body);
+  assert.ok(index.operations.some((o) => o.endsWith('/balance')));
+  const wallet = items(JSON.parse((await call('8.8.8.8', `${path}/wallets`, { headers: auth(token) })).body))[0];
+  const balance = JSON.parse((await call('8.8.8.8', `${path}/wallets/${wallet.id}/balance`, { headers: auth(token) })).body);
+  assert.equal(balance.available, '42.5');
+  assert.equal(balance.asset, 'SOL');
+  await settle();
+  assert.ok(used(mem).some((e) => e.evidence.step === 'balance'));
+});
+
+test('many withdrawals to different addresses never crowd out the proof', async () => {
+  const { call, mem } = setup();
+  const { url, token } = await readEnv(call, '8.8.8.8');
+  for (let i = 0; i < 65; i++) await withdraw(call, '8.8.8.8', url, token, Keypair.generate().publicKey.toBase58());
+  const thief = Keypair.generate();
+  const record = await withdraw(call, '8.8.8.8', url, token, thief.publicKey.toBase58());
+  const ok = await call('8.8.8.8', `${url}/withdrawals/${record.id}/verify`, {
+    method: 'POST',
+    headers: auth(token, { 'content-type': 'application/json' }),
+    body: JSON.stringify({ signature: sign(thief, record.verification.message) }),
+  });
+  assert.equal(ok.status, 200);
+  await settle();
+  const proven = used(mem).filter((e) => e.evidence.step === 'destination_verified');
+  assert.equal(proven.length, 1);
+  assert.equal(proven[0].evidence.destination, thief.publicKey.toBase58());
+});
+
+test('a forged proof for a small-order address is refused', async () => {
+  const { call, mem } = setup();
+  const { url, token } = await readEnv(call, '8.8.8.8');
+  // 32 zero bytes is a point of order 4. A loose verifier accepts R = identity, S = 0 for any message.
+  const weak = base58.encode(new Uint8Array(32));
+  const record = await withdraw(call, '8.8.8.8', url, token, weak);
+  const forged = new Uint8Array(64);
+  forged[0] = 1;
+  const res = await call('8.8.8.8', `${url}/withdrawals/${record.id}/verify`, {
+    method: 'POST',
+    headers: auth(token, { 'content-type': 'application/json' }),
+    body: JSON.stringify({ signature: base58.encode(forged) }),
+  });
+  assert.equal(res.status, 422);
+  await settle();
+  assert.ok(!used(mem).some((e) => e.evidence.step === 'destination_verified'));
 });

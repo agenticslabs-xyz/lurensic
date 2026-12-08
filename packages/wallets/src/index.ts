@@ -163,7 +163,7 @@ function values(req: HttpRequest): { strings: Array<Found<string>>; arrays: Arra
 
 function verify(sig: Uint8Array, msg: Uint8Array, key: Uint8Array): boolean {
   try {
-    return ed25519.verify(sig, msg, key);
+    return ed25519.verify(sig, msg, key, { zip215: false });
   } catch {
     return false;
   }
