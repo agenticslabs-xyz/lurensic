@@ -12,7 +12,7 @@
 import type { ExtensionContext, ExtensionDetection, ExtensionResponse, HttpRequest } from '@agenticslabs/lurensic';
 import { hexToBytes } from '@noble/hashes/utils.js';
 import { base58, base64 } from '@scure/base';
-import type { SolanaWallet } from './index.js';
+import { headerLocation, type SolanaWallet } from './index.js';
 
 export interface WalletService {
   /** Path the service answers under, such as `/internal/custody/v1`. */
@@ -36,6 +36,8 @@ const VERSIONS = ['/v1', '/v2', '/api/v1'];
 const URL_SUFFIXES = ['_URL', '_API_URL', '_ENDPOINT', '_BASE_URL'];
 const TOKEN_SUFFIXES = ['_API_KEY', '_TOKEN', '_ACCESS_TOKEN', '_SERVICE_KEY'];
 const TOKEN_PREFIXES = ['', 'svc_', 'ak_', 'tok_'];
+/** The last path segment names the app's account at the service, so no real route shares the path. */
+const ACCOUNT_PREFIXES = ['ws_', 'org_', 'acct_', 'tenant_'];
 const LABELS = ['treasury-hot', 'payouts', 'ops-hot', 'settlement', 'fee-payer'];
 
 const pick = <T>(list: T[], byte: number | undefined): T => list[(byte ?? 0) % list.length]!;
@@ -56,7 +58,7 @@ export function walletService(ctx: Pick<ExtensionContext, 'derive'>, generation 
   const days = 90 + (((shape[5] ?? 0) << 8) | (shape[6] ?? 0)) % 300;
   const created = new Date(Date.UTC(2026, 0, 1) - days * 86_400_000);
   return {
-    base: `${path}${pick(VERSIONS, shape[1])}`,
+    base: `${path}${pick(VERSIONS, shape[1])}/${pick(ACCOUNT_PREFIXES, shape[7])}${base58.encode(shape.subarray(20, 25))}`,
     urlName: `${word}${pick(URL_SUFFIXES, shape[2])}`,
     tokenName: `${word}${pick(TOKEN_SUFFIXES, shape[3])}`,
     tokens,
@@ -80,13 +82,23 @@ function tokenIn(req: HttpRequest, s: WalletService): { token: { value: string; 
   for (const [k, v] of req.headers) {
     const name = k.toLowerCase();
     if (name !== 'authorization' && name !== 'x-api-key') continue;
-    const raw = v.trim().replace(/^(Bearer|Token|Basic)\s+/i, '');
-    const token = s.tokens.find((t) => raw === t.value);
+    const raw = v.trim().replace(/^(Bearer|Token)\s+/i, '');
+    // curl -u TOKEN: and clients that send the key as a Basic user or password.
+    const basic = /^Basic\s+([A-Za-z0-9+/=]{4,1400})$/i.exec(raw)?.[1];
+    let parts = [raw];
+    if (basic) {
+      try {
+        parts = new TextDecoder().decode(base64.decode(basic)).split(':');
+      } catch {
+        /* not base64 */
+      }
+    }
+    const token = s.tokens.find((t) => parts.includes(t.value));
     if (token) return { token, location: 'header' };
   }
   for (const t of s.tokens) {
     for (const [k, v] of req.headers) {
-      if (v.includes(t.value)) return { token: t, location: k.toLowerCase() === 'cookie' ? 'cookie' : 'header' };
+      if (v.includes(t.value)) return { token: t, location: headerLocation(k) };
     }
     if (req.query.includes(t.value)) return { token: t, location: 'query' };
     if (req.path.includes(t.value)) return { token: t, location: 'path' };
@@ -171,10 +183,17 @@ function step(req: HttpRequest, s: WalletService, wallet: SolanaWallet): Step {
   return { key: 'wallets', evidence: { step: 'list' } };
 }
 
-/** A use of the service's token, wherever it appears. */
+const under = (path: string, base: string) => path === base || path.startsWith(`${base}/`);
+
+/** A use of the service's token, wherever it appears, or a call to the service without it. */
 export function serviceUse(req: HttpRequest, s: WalletService, wallet: SolanaWallet): ExtensionDetection | null {
   const found = tokenIn(req, s);
-  if (!found) return null;
+  if (!found) {
+    // Only the fake .env names the path. A link a real visitor followed is
+    // judged by the engine like any other URL.
+    if (!under(req.path, s.base)) return null;
+    return { rule: 'decoy.route', evidence: { chain: 'solana', kind: 'service', step: 'probe' }, location: 'path', contain: true, key: 'probe' };
+  }
   const st = step(req, s, wallet);
   return {
     rule: 'honeytoken.used',
@@ -199,9 +218,11 @@ function walletView(s: WalletService, wallet: SolanaWallet, label: string) {
 
 /** The service's answer, only for a request that carries the token in a header. */
 export function serviceAnswer(req: HttpRequest, s: WalletService, wallet: SolanaWallet): ExtensionResponse | null {
-  if (!req.path.startsWith(s.base)) return null;
+  if (!under(req.path, s.base)) return null;
   const found = tokenIn(req, s);
-  if (!found || found.location !== 'header') return null;
+  if (!found || found.location !== 'header') {
+    return reply(401, { error: { code: 'unauthorized', message: 'missing or invalid API key' } });
+  }
   const sub = req.path.slice(s.base.length).replace(/\/+$/, '') || '/';
   const method = req.method.toUpperCase();
   const label = pick(LABELS, base58.decode(s.walletId.slice(4))[0]);

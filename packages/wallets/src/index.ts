@@ -101,6 +101,12 @@ function walk(value: unknown, strings: Array<Found<string>>, arrays: Array<Found
 
 type Location = NonNullable<ExtensionDetection['location']>;
 
+/** Where a header puts a value. A browser fills in `Referer`, so it is never proof. */
+export function headerLocation(name: string): Location {
+  const n = name.toLowerCase();
+  return n === 'cookie' ? 'cookie' : n === 'referer' ? 'referer' : 'header';
+}
+
 interface Part {
   location: Location;
   text: string;
@@ -111,7 +117,7 @@ function parts(req: HttpRequest): Part[] {
     { location: 'path', text: req.path },
     { location: 'query', text: req.query },
   ];
-  for (const [k, v] of req.headers) out.push({ location: k.toLowerCase() === 'cookie' ? 'cookie' : 'header', text: v });
+  for (const [k, v] of req.headers) out.push({ location: headerLocation(k), text: v });
   if (req.body) out.push({ location: 'body', text: req.body });
   return out;
 }
@@ -141,7 +147,7 @@ function values(req: HttpRequest): { strings: Array<Found<string>>; arrays: Arra
     /* no query */
   }
   for (const [k, v] of req.headers) {
-    strings.push({ value: v.replace(/^(Bearer|Signature)\s+/i, ''), location: k.toLowerCase() === 'cookie' ? 'cookie' : 'header' });
+    strings.push({ value: v.replace(/^(Bearer|Signature)\s+/i, ''), location: headerLocation(k) });
   }
   return { strings, arrays };
 }

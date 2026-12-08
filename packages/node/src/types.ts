@@ -241,9 +241,10 @@ export interface ExtensionDetection {
   /**
    * Where the request carried the bait. A value in the URL or a simple form
    * could come from a crafted link a real visitor followed, so the engine
-   * never contains on it. Leave it out for a use the request as a whole made.
+   * never contains on it, nor on one only in `Referer`, which a browser fills
+   * in. Leave it out for a use the request as a whole made.
    */
-  location?: 'query' | 'path' | 'header' | 'cookie' | 'body';
+  location?: 'query' | 'path' | 'header' | 'cookie' | 'body' | 'referer';
   /** Separates this add-on's events within a session, such as one per step. The same key is reported once per session. */
   key?: string;
   /** Planted values the request carries, such as a key. Events never show them whole. At most 4. */

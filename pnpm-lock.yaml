@@ -91,9 +91,15 @@ importers:
       '@agenticslabs/lurensic':
         specifier: workspace:^
         version: link:../node
+      '@agenticslabs/lurensic-express':
+        specifier: workspace:^
+        version: link:../express
       '@solana/web3.js':
         specifier: ^1.99.0
         version: 1.99.0(bufferutil@4.2.0)(typescript@5.9.3)(utf-8-validate@6.1.0)
+      express:
+        specifier: ^5.1.0
+        version: 5.3.0
 
 packages:
 

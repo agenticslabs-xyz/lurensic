@@ -8,6 +8,8 @@ import { lurensic, memoryDestination } from '@agenticslabs/lurensic';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { base58 } from '@scure/base';
 import { Keypair, SystemProgram, Transaction } from '@solana/web3.js';
+import express from 'express';
+import { lurensic as lurensicExpress } from '@agenticslabs/lurensic-express';
 import { honeyWallets } from '../dist/index.js';
 
 const SECRET = 'wallet-service-test-secret-0123456789abcdef-01';
@@ -137,9 +139,11 @@ test('a signing request names the accounts the attacker wanted to pay', async ()
 test('a real route on the same path keeps working for real visitors', async () => {
   const { call, mem, received, wallets, realRoute } = setup();
   await call('1.1.1.1', '/', { headers: { 'user-agent': 'Mozilla/5.0' } });
-  realRoute(wallets.service().base);
+  // The app's own wallet API sits where the service's path starts.
+  const parent = wallets.service().base.replace(/\/[^/]+$/, '');
+  realRoute(parent);
   received.length = 0;
-  const res = await call('1.1.1.1', `${wallets.service().base}/wallets`, { headers: { authorization: 'Bearer eyJhbGciOiJIUzI1NiJ9.real-user', 'user-agent': 'Mozilla/5.0' } });
+  const res = await call('1.1.1.1', `${parent}/wallets`, { headers: { authorization: 'Bearer eyJhbGciOiJIUzI1NiJ9.real-user', 'user-agent': 'Mozilla/5.0' } });
   assert.equal(res.status, 200);
   assert.deepEqual(JSON.parse(res.body), { real: true });
   assert.equal(received.length, 1);
@@ -147,13 +151,15 @@ test('a real route on the same path keeps working for real visitors', async () =
   assert.equal(used(mem).length, 0);
 });
 
-test('a token in a link a real visitor follows is reported but answered by the app and contains nobody', async () => {
+test('a token in a link a real visitor follows is reported and contains nobody', async () => {
   const { call, mem, received } = setup();
   const { url, token } = await readEnv(call, '8.8.8.8');
   const browser = { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document', 'user-agent': 'Mozilla/5.0' };
-  await call('1.1.1.1', `${url}/wallets?api_key=${token}`, { headers: browser });
+  // The path exists only in the fake .env, so the link gets the service's 401.
+  const link = await call('1.1.1.1', `${url}/wallets?api_key=${token}`, { headers: browser });
+  assert.equal(link.status, 401);
   await call('1.1.1.1', '/account', { headers: { 'user-agent': 'Mozilla/5.0' } });
-  assert.equal(received.length, 2, 'both reached the app');
+  assert.deepEqual(received, ['GET /account'], 'the visitor keeps reaching the app');
   await settle();
   assert.equal(used(mem).length, 1);
   assert.equal(used(mem)[0].request.lured, true);
@@ -186,4 +192,76 @@ test('nothing about the service is the same in every deployment', async () => {
   }
   for (const [k, v] of Object.entries(seen)) assert.ok(v.size > 1, `${k}: ${[...v].join(',')}`);
   assert.equal(seen.token.size, 8);
+});
+
+test('a call to the service without the token is answered 401, reported and contained', async () => {
+  const { call, mem, received } = setup();
+  const { url } = await readEnv(call, '8.8.8.8');
+  const res = await call('8.8.8.8', url, { headers: { 'user-agent': 'python-requests/2.32' } });
+  assert.equal(res.status, 401);
+  assert.match(res.body, /API key/);
+  assert.deepEqual(received, []);
+  await settle();
+  const probe = mem.events.find((e) => e.rule === 'decoy.route');
+  assert.equal(probe?.evidence.step, 'probe');
+  assert.ok(mem.events.some((e) => e.rule === 'containment.started'));
+});
+
+test('the token sent as Basic auth, as curl -u sends it, is caught and answered', async () => {
+  const { call, mem } = setup();
+  const { url, token } = await readEnv(call, '8.8.8.8');
+  const res = await call('8.8.8.8', `${url}/wallets`, { headers: { authorization: `Basic ${btoa(`${token}:`)}`, 'user-agent': 'curl/8.9' } });
+  assert.equal(res.status, 200);
+  await settle();
+  assert.equal(used(mem)[0]?.evidence.step, 'list');
+});
+
+test('a token only in the Referer of a real visitor is reported and contains nobody', async () => {
+  const { call, mem, received } = setup();
+  const { token } = await readEnv(call, '8.8.8.8');
+  const page = `https://dapp.example.com/promo?code=${token}`;
+  const sameOrigin = { 'sec-fetch-site': 'same-origin', 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty', 'user-agent': 'Mozilla/5.0', referer: page };
+  await call('1.1.1.1', '/api/cart', { headers: sameOrigin });
+  await call('1.1.1.1', '/api/cart', { headers: sameOrigin });
+  assert.equal(received.filter((r) => r === 'GET /api/cart').length, 2, 'the visitor keeps reaching the app');
+  await settle();
+  assert.ok(used(mem).length >= 1);
+  const visitor = mem.events.filter((e) => e.rule === 'containment.started' && !e.evidence.linked);
+  assert.deepEqual(visitor, []);
+});
+
+test('through the Express adapter, a withdrawal names the attacker\'s wallet', async () => {
+  const mem = memoryDestination();
+  const wallets = honeyWallets();
+  const app = express();
+  app.use(express.json());
+  app.use(lurensicExpress({ secret: SECRET, mode: 'protect', containment: true, destinations: [mem], logger: quiet, extensions: [wallets] }));
+  const reached = [];
+  app.use((req, res) => {
+    reached.push(`${req.method} ${req.path}`);
+    res.status(404).send('not found');
+  });
+  const server = await new Promise((r) => {
+    const s = app.listen(0, '127.0.0.1', () => r(s));
+  });
+  try {
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const env = await (await fetch(`${origin}/.env`, { headers: { 'user-agent': 'python-requests/2.32' } })).text();
+    const service = wallets.service();
+    const line = env.split('\n').find((l) => l.startsWith(`${service.urlName}=`));
+    assert.equal(line, `${service.urlName}=${origin}${service.base}`, 'the URL works on a local bench');
+    const thief = Keypair.generate().publicKey.toBase58();
+    const res = await fetch(`${origin}${service.base}/withdrawals`, {
+      method: 'POST',
+      headers: { 'x-api-key': service.tokens[0].value, 'content-type': 'application/json', 'user-agent': 'python-requests/2.32' },
+      body: JSON.stringify({ to: thief, amount: 12.5 }),
+    });
+    assert.equal(res.status, 202);
+    assert.deepEqual(reached, []);
+    await settle();
+    const withdrawal = mem.events.find((e) => e.evidence?.step === 'withdrawal');
+    assert.equal(withdrawal?.evidence.destination, thief);
+  } finally {
+    server.close();
+  }
 });

@@ -242,3 +242,21 @@ test('after the secret is replaced, the old wallet is still caught', async () =>
   assert.equal(event?.evidence.kind, 'signature');
   assert.equal(event.evidence.previous_secret, true);
 });
+
+test('a key only in the Referer of a real visitor is reported and contains nobody', async () => {
+  const { call, mem, received } = setup();
+  const { secret } = await stealKey(call, '8.8.8.8');
+  const sameOrigin = {
+    'sec-fetch-site': 'same-origin',
+    'sec-fetch-mode': 'cors',
+    'sec-fetch-dest': 'empty',
+    'user-agent': 'Mozilla/5.0',
+    referer: `https://dapp.example.com/claim?wallet=${secret}`,
+  };
+  await call('1.1.1.1', '/api/rpc', { method: 'POST', headers: { ...sameOrigin, 'content-type': 'application/json' }, body: '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' });
+  await call('1.1.1.1', '/api/rpc', { method: 'POST', headers: { ...sameOrigin, 'content-type': 'application/json' }, body: '{"jsonrpc":"2.0","id":2,"method":"getHealth"}' });
+  assert.equal(received.filter((r) => r === 'POST /api/rpc').length, 2);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(used(mem).length >= 1);
+  assert.deepEqual(mem.events.filter((e) => e.rule === 'containment.started' && !e.evidence.linked), []);
+});
