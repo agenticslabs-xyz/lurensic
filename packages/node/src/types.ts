@@ -303,6 +303,13 @@ export interface LurensicExtension {
    * the same path keeps working for real visitors.
    */
   respond?(req: HttpRequest): ExtensionResponse | null | undefined;
+  /**
+   * A sentence for an AI agent's system prompt that holds the add-on's bait
+   * for that agent. `canaryPrompt` adds it after the canary's sentence.
+   * `origin` is the app's public origin, such as `https://shop.example.com`,
+   * when the site is configured. Return nothing to add nothing.
+   */
+  agentPrompt?(agent: string, ctx: { origin: string | null }): string | null | undefined;
 }
 
 export interface LurensicOptions {
@@ -517,6 +524,8 @@ export interface CanaryOptions {
 export interface CanaryPromptOptions extends CanaryOptions {
   /** What the prompt calls the canary. By default a label chosen from your secret, such as `operations API key`. */
   label?: string;
+  /** Add the add-ons' sentences for the agent, such as a honey wallet service. Default true. */
+  addOns?: boolean;
 }
 
 /** A response, as passed to `Lurensic.response`. */

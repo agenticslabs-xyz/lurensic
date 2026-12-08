@@ -26,6 +26,9 @@ importers:
       '@agenticslabs/lurensic-express':
         specifier: workspace:*
         version: link:../../packages/express
+      '@agenticslabs/lurensic-wallets':
+        specifier: workspace:*
+        version: link:../../packages/wallets
       express:
         specifier: ^5.1.0
         version: 5.3.0

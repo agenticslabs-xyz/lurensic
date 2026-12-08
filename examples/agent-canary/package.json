@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@agenticslabs/lurensic-express": "workspace:*",
+    "@agenticslabs/lurensic-wallets": "workspace:*",
     "express": "^5.1.0"
   }
 }

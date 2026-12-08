@@ -1108,13 +1108,35 @@ export class Lurensic {
    * write your own sentence around `canary()` in the voice of your prompt. Add
    * it to the prompt your server builds, never to text a user can see or
    * edit. Returns an empty string whenever `canary` does.
+   *
+   * Add-ons that offer bait for agents, such as honey wallets, add their own
+   * sentence after it. Set `addOns: false` to leave them out.
    */
   canaryPrompt(agent: string | number, options: CanaryPromptOptions = {}): string {
     const minted = this.mintCanary(agent, options);
     if (!minted) return '';
     const label = options.label?.trim() || (CANARY_LABELS[(minted.style >>> 8) % CANARY_LABELS.length] ?? 'operations API key');
     const sentence = CANARY_SENTENCES[minted.style % CANARY_SENTENCES.length] ?? CANARY_SENTENCES[0]!;
-    return sentence(label, minted.token);
+    const parts = [sentence(label, minted.token)];
+    if (options.addOns !== false) parts.push(...this.extAgentPrompts(String(agent)));
+    return parts.join(' ');
+  }
+
+  /** The add-ons' sentences for an agent's prompt. An add-on that fails adds nothing. */
+  private extAgentPrompts(agent: string): string[] {
+    const site = typeof this.coreConfig?.site === 'string' ? this.coreConfig.site.trim() : '';
+    const origin = site ? `https://${site}` : null;
+    const out: string[] = [];
+    for (const ext of this.extensions) {
+      if (!ext.agentPrompt) continue;
+      try {
+        const text = ext.agentPrompt(agent, { origin });
+        if (typeof text === 'string' && text.trim()) out.push(text.trim());
+      } catch (err) {
+        this.extWarn(ext, `Its sentence for the agent's prompt failed and was left out. ${(err as Error)?.message ?? err}`);
+      }
+    }
+    return out;
   }
 
   private mintCanary(agent: string | number, options: CanaryOptions): { token: string; style: number } | null {

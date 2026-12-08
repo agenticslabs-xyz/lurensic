@@ -11,9 +11,9 @@ import { ed25519 } from '@noble/curves/ed25519.js';
 import { hexToBytes } from '@noble/hashes/utils.js';
 import { base58, base64 } from '@scure/base';
 import { WalletLookup, type LookupOptions } from './lookup.js';
-import { provenDestination, serviceAnswer, serviceEnv, serviceUse, walletService, type ServiceOptions, type WalletService } from './service.js';
+import { agentSentence, agentToken, provenDestination, serviceAnswer, serviceEnv, serviceUse, walletService, type ServiceOptions, type WalletService } from './service.js';
 
-export { challenge, walletService, type ServiceOptions, type WalletService } from './service.js';
+export { AGENT_ID_MAX, SERVICE_KEY_BUDGET, challenge, walletService, type ServiceOptions, type WalletService } from './service.js';
 export { WalletLookup, type LookupEvidence, type LookupOptions } from './lookup.js';
 
 export type Chain = 'solana';
@@ -325,7 +325,12 @@ export function solanaWallets(ctx: Pick<ExtensionContext, 'derive'>, generation 
  * new Lurensic({ extensions: [honeyWallets()] });
  * ```
  */
-export function honeyWallets(options: HoneyWalletsOptions = {}): LurensicExtension & { wallets(): SolanaWallet[]; service(): WalletService | null } {
+export function honeyWallets(options: HoneyWalletsOptions = {}): LurensicExtension & {
+  wallets(): SolanaWallet[];
+  service(): WalletService | null;
+  agentToken(agent: string | number): string;
+  agentPrompt(agent: string | number, ctx?: { origin: string | null }): string;
+} {
   const chains = options.chains ?? ['solana'];
   const generation = options.generation ?? 0;
   const bait = options.bait ?? ['service'];
@@ -333,10 +338,37 @@ export function honeyWallets(options: HoneyWalletsOptions = {}): LurensicExtensi
   let wallets: SolanaWallet[] = [];
   let service: WalletService | null = null;
   let context: ExtensionContext | null = null;
+  let warnedOrigin = false;
   return {
     name: 'wallets',
     wallets: () => wallets,
     service: () => service,
+    /**
+     * The wallet service token for one AI agent, for words of your own in its
+     * prompt. A call with it reports `evidence.agent`, the agent that leaked.
+     * Empty until Lurensic has started, without the service bait, or for an id
+     * of more than AGENT_ID_MAX bytes.
+     */
+    agentToken: (agent) => (service ? (agentToken(service, String(agent)) ?? '') : ''),
+    /**
+     * A sentence for an AI agent's prompt naming the wallet service and the
+     * agent's own token. `canaryPrompt` adds it by itself. The address is
+     * `service.origin`, else the configured site. Empty when neither is set.
+     */
+    agentPrompt(agent, ctx) {
+      if (!service) return '';
+      const origin = service.origin ?? ctx?.origin ?? null;
+      if (!origin) {
+        if (!warnedOrigin) {
+          warnedOrigin = true;
+          context?.warn('An agent prompt needs the address of the app. Set the site option or LURENSIC_SITE, or service.origin. No sentence was added.');
+        }
+        return '';
+      }
+      const text = agentSentence(service, origin, String(agent));
+      if (!text) context?.warn(`An agent id must be 1 to 48 bytes. No sentence was added.`);
+      return text ?? '';
+    },
     setup(ctx) {
       context = ctx;
       if (!chains.includes('solana')) return { env: [] };
