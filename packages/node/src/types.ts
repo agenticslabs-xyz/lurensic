@@ -228,6 +228,64 @@ export interface ContainmentOptions {
   shadowCacheBytes?: number;
 }
 
+/** Rules an add-on may report. Each one is a rule the engine already has. */
+export type ExtensionRule = 'honeytoken.used' | 'decoy.route' | 'decoy.param';
+
+/** A use of an add-on's bait. */
+export interface ExtensionDetection {
+  rule: ExtensionRule;
+  /** Short facts for the event. Strings are cut to 256 characters, at most 16 keys. Never put a full secret here. */
+  evidence?: Record<string, string | number | boolean>;
+  /** The planted file the bait was in, such as `/.env`. Machines that fetched it are named and linked. */
+  plantedIn?: string;
+  /**
+   * Where the request carried the bait. A value in the URL or a simple form
+   * could come from a crafted link a real visitor followed, so the engine
+   * never contains on it. Leave it out for a use the request as a whole made.
+   */
+  location?: 'query' | 'path' | 'header' | 'cookie' | 'body';
+  /**
+   * The use proves an attacker, for example a signature only the planted key
+   * could make. Without it the engine reports but never contains. Detections
+   * with no request contain only machines that fetched the planted file
+   * shortly before.
+   */
+  contain?: boolean;
+}
+
+/** An answer an add-on gives for a request, in protect mode only. */
+export interface ExtensionResponse {
+  status: number;
+  headers?: Array<[string, string]>;
+  body: string;
+}
+
+export interface ExtensionContext {
+  /**
+   * A value derived from LURENSIC_SECRET and the label. The same secret gives
+   * the same value. `previous` is the value under the previous secret.
+   */
+  derive(label: string): { value: string; previous: string | null };
+  /** Report a use that came without a request, such as a transfer seen on a chain. */
+  report(detection: ExtensionDetection): void;
+  warn(message: string): void;
+}
+
+/**
+ * An add-on, such as `@agenticslabs/lurensic-wallets`. Every call runs
+ * fail-open. An add-on that throws is skipped and the request goes on.
+ */
+export interface LurensicExtension {
+  /** Short name, shown in the evidence of the events it reports. */
+  name: string;
+  /** Runs once at startup. Returns lines to add to the fake `.env`. */
+  setup?(ctx: ExtensionContext): { env?: Array<[string, string]> } | void;
+  /** Looks at each request for a use of the add-on's bait. */
+  inspect?(req: HttpRequest): ExtensionDetection | null | undefined;
+  /** Answers a request itself, in protect mode, when the engine let it pass. */
+  respond?(req: HttpRequest): ExtensionResponse | null | undefined;
+}
+
 export interface LurensicOptions {
   /**
    * Called with each detection, so your code decides what happens next, such
@@ -404,6 +462,8 @@ export interface LurensicOptions {
   env?: Record<string, string | undefined>;
   /** Where Lurensic reports its own problems, and with `info`, one line at startup. Defaults to `console`. */
   logger?: { warn(message: string): void; info?(message: string): void };
+  /** Add-ons that plant their own bait and report its use, such as `@agenticslabs/lurensic-wallets`. */
+  extensions?: LurensicExtension[];
 }
 
 export interface LurensicStats {

@@ -50,7 +50,10 @@ import type {
   CanaryPromptOptions,
   ContainedMachine,
   Enforcer,
+  ExtensionContext,
+  ExtensionDetection,
   HttpRequest,
+  LurensicExtension,
   LurensicOptions,
   LurensicStats,
   Mode,
@@ -118,6 +121,15 @@ interface CoreInspection {
   fetched?: FetchRecord;
   unlisted_proxy?: string;
 }
+
+interface CoreReport {
+  contained: boolean;
+  contain: CoreEntry[];
+  events: string[];
+}
+
+/** The most add-ons one instance runs. */
+const MAX_EXTENSIONS = 8;
 
 const machine = (e: CoreEntry): ContainedMachine => ({
   source: e.source,
@@ -367,6 +379,11 @@ export class Lurensic {
    * an attacker who triggers the error is not released.
    */
   private readonly containedCopy = new Map<string, ContainedMachine>();
+  /** Add-ons that started. One that fails to start is dropped. */
+  private extensions: LurensicExtension[] = [];
+  /** Lines the add-ons put in the fake `.env`. Set at the first start and given to every rebuilt engine. */
+  private extEnv: Array<[string, string]> | null = null;
+  private readonly extWarned = new Map<string, number>();
   private lastFaultWarn = 0;
   private learned401 = false;
   private readonly enforcement: EnforcerPipeline;
@@ -397,6 +414,9 @@ export class Lurensic {
     this.mode = options.mode ?? (envMode === 'protect' || envMode === 'observe' ? envMode : 'observe');
     this.maxBodyBytes = options.maxBodyBytes ?? 128 * 1024;
     this.instanceId = options.instanceId ?? randomHex(6);
+    this.extensions = (options.extensions ?? [])
+      .filter((x) => x && typeof x.name === 'string' && x.name.length > 0)
+      .slice(0, MAX_EXTENSIONS);
     // `sinks` is the name before 0.4.0.
     const destinations = [...(options.destinations ?? options.sinks ?? [consoleDestination()])];
     if (typeof options.onDetect === 'function') destinations.push(detectDestination(options.onDetect, options.detectSeverity));
@@ -528,12 +548,79 @@ export class Lurensic {
     this.learned401 = false; // a rebuilt core starts without the app's 401 body
     this.deploymentId = res.deployment;
     this.pipeline.push(res.events);
+    if (this.extEnv === null) this.extEnv = this.startExtensions(core);
+    if (this.extEnv.length) {
+      try {
+        core.call('extend', { env: this.extEnv });
+      } catch (err) {
+        this.extEnv = [];
+        this.warn(`[lurensic] The add-ons' lines for the fake .env were refused and left out. ${(err as Error)?.message ?? err}`);
+      }
+    }
     const now = Date.now();
     const entries = [...this.containedCopy.values()]
       .filter((m) => m.until > now)
       .map((m) => ({ source: m.source, target: m.target, reason: m.reason, since_ms: m.since, until_ms: m.until }));
     if (entries.length) core.call('restore', { entries, now_ms: now });
     this.core = core;
+  }
+
+  /** Runs each add-on's setup once. Returns the lines they add to the fake `.env`. */
+  private startExtensions(core: Core): Array<[string, string]> {
+    const env: Array<[string, string]> = [];
+    const started: LurensicExtension[] = [];
+    for (const ext of this.extensions) {
+      try {
+        const out = ext.setup?.(this.extensionContext(ext, core));
+        for (const line of out?.env ?? []) env.push([String(line[0]), String(line[1])]);
+        started.push(ext);
+      } catch (err) {
+        this.warn(`[lurensic] The ${ext.name.slice(0, 32)} add-on failed to start and is left out. ${(err as Error)?.message ?? err}`);
+      }
+    }
+    this.extensions = started;
+    return env;
+  }
+
+  private extensionContext(ext: LurensicExtension, first: Core): ExtensionContext {
+    return {
+      derive: (label) => (this.core ?? first).call<{ value: string; previous: string | null }>('derive', { label }),
+      report: (d) => {
+        const core = this.live();
+        if (!core) return;
+        try {
+          this.extReport(core, ext, d, null);
+        } catch (err) {
+          this.fault(err);
+        }
+      },
+      warn: (m) => this.extWarn(ext, m),
+    };
+  }
+
+  /** Add-on problems are reported at most once a minute for each add-on. */
+  private extWarn(ext: LurensicExtension, m: string): void {
+    const now = Date.now();
+    const name = ext.name.slice(0, 32);
+    if (now - (this.extWarned.get(name) ?? 0) < 60_000) return;
+    this.extWarned.set(name, now);
+    this.warn(`[lurensic] ${name} add-on. ${m}`);
+  }
+
+  /** Hands an add-on's detection to the engine, which logs it, links it and may contain. */
+  private extReport(core: Core, ext: LurensicExtension, d: ExtensionDetection, req: HttpRequest | null): CoreReport {
+    const r = core.call<CoreReport>('report', {
+      request: req ? this.wire(req) : null,
+      rule: d.rule,
+      extension: ext.name.slice(0, 32),
+      evidence: d.location ? { ...d.evidence, location: d.location } : (d.evidence ?? {}),
+      planted_in: d.plantedIn ?? null,
+      contain: d.contain === true,
+      now_ms: Date.now(),
+    });
+    if (r.events.length) this.pipeline.push(r.events);
+    this.contain((r.contain ?? []).map(machine));
+    return r;
   }
 
   /** Keep a copy of newly contained machines, and hand them to the enforcers. */
@@ -774,17 +861,53 @@ export class Lurensic {
       if (r.unlisted_proxy) this.unlistedProxy(r.unlisted_proxy);
       const containment = (r.contain ?? []).map(machine);
       this.contain(containment);
+      const rules = r.rules ?? [];
+      let action = r.action;
+      let contained = r.contained ?? false;
+      if (this.extensions.length) {
+        try {
+          for (const ext of this.extensions) {
+            let d: ExtensionDetection | null | undefined;
+            try {
+              d = ext.inspect?.(req);
+            } catch (err) {
+              this.extWarn(ext, `It failed on a request, which passed on. ${(err as Error)?.message ?? err}`);
+            }
+            if (!d) continue;
+            const out = this.extReport(core, ext, d, req);
+            if (!rules.includes(d.rule)) rules.push(d.rule);
+            if (out.contained) contained = true;
+            containment.push(...(out.contain ?? []).map(machine));
+          }
+          if (this.mode === 'protect' && action.type === 'pass' && !contained) {
+            for (const ext of this.extensions) {
+              let answer;
+              try {
+                answer = ext.respond?.(req);
+              } catch (err) {
+                this.extWarn(ext, `It failed on a request, which passed on. ${(err as Error)?.message ?? err}`);
+              }
+              if (answer && Number.isInteger(answer.status) && answer.status >= 200 && answer.status <= 599) {
+                action = { type: 'respond', status: answer.status, headers: answer.headers ?? [], body: String(answer.body ?? '') };
+                break;
+              }
+            }
+          }
+        } catch (err) {
+          this.fault(err);
+        }
+      }
       return {
         session: r.session,
         source: r.source,
         score: r.score,
         state: r.state,
-        action: r.action,
+        action,
         delayMs: r.delay_ms,
         decorateHtml: r.decorate_html,
         decorateJson: r.decorate_json,
-        rules: r.rules ?? [],
-        contained: r.contained ?? false,
+        rules,
+        contained,
         capture: r.capture ?? false,
         profile: r.profile ?? false,
         containment,
