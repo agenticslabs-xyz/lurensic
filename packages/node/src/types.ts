@@ -263,6 +263,8 @@ export interface ExtensionResponse {
   status: number;
   headers?: Array<[string, string]>;
   body: string;
+  /** For a 401, use the app's own 401 body once Lurensic has seen one. */
+  app401?: boolean;
 }
 
 export interface ExtensionContext {
@@ -273,6 +275,13 @@ export interface ExtensionContext {
   derive(label: string): { value: string; previous: string | null };
   /** Report a use that came without a request, such as a transfer seen on a chain. */
   report(detection: ExtensionDetection): void;
+  /**
+   * Log something the add-on learned that is not a detection, such as what a
+   * public lookup found. It becomes an `extension.note` info event.
+   */
+  note(evidence: Record<string, string | number | boolean>, req?: HttpRequest): void;
+  /** Background work, such as a lookup. `flush` waits for it. */
+  track(work: Promise<unknown>): void;
   warn(message: string): void;
 }
 

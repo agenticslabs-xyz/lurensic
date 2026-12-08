@@ -10,9 +10,11 @@ import type { ExtensionContext, ExtensionDetection, HttpRequest, LurensicExtensi
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { hexToBytes } from '@noble/hashes/utils.js';
 import { base58, base64 } from '@scure/base';
-import { serviceAnswer, serviceEnv, serviceUse, walletService, type WalletService } from './service.js';
+import { WalletLookup, type LookupOptions } from './lookup.js';
+import { provenDestination, serviceAnswer, serviceEnv, serviceUse, walletService, type ServiceOptions, type WalletService } from './service.js';
 
-export { walletService, type WalletService } from './service.js';
+export { challenge, walletService, type ServiceOptions, type WalletService } from './service.js';
+export { WalletLookup, type LookupEvidence, type LookupOptions } from './lookup.js';
 
 export type Chain = 'solana';
 
@@ -30,6 +32,13 @@ export interface HoneyWalletsOptions {
    * sees. `key` plants the wallet key itself.
    */
   bait?: Array<'service' | 'key'>;
+  /** The decoy service's name, path and an optional ledger balance. Picked per deployment by default. */
+  service?: ServiceOptions;
+  /**
+   * Look up a wallet an attacker proved they control, through a Solana RPC you
+   * pick, and log what the chain shows as an `extension.note` event. Off by default.
+   */
+  lookup?: LookupOptions;
 }
 
 /** A planted Solana wallet, as the add-on knows it. */
@@ -320,18 +329,21 @@ export function honeyWallets(options: HoneyWalletsOptions = {}): LurensicExtensi
   const chains = options.chains ?? ['solana'];
   const generation = options.generation ?? 0;
   const bait = options.bait ?? ['service'];
+  const lookup = options.lookup?.rpc ? new WalletLookup(options.lookup) : null;
   let wallets: SolanaWallet[] = [];
   let service: WalletService | null = null;
+  let context: ExtensionContext | null = null;
   return {
     name: 'wallets',
     wallets: () => wallets,
     service: () => service,
     setup(ctx) {
+      context = ctx;
       if (!chains.includes('solana')) return { env: [] };
       wallets = solanaWallets(ctx, generation);
       const env: Array<[string, string]> = [];
       if (bait.includes('service')) {
-        service = walletService(ctx, generation);
+        service = walletService(ctx, generation, options.service);
         env.push(...serviceEnv(service));
       }
       if (bait.includes('key')) {
@@ -342,7 +354,21 @@ export function honeyWallets(options: HoneyWalletsOptions = {}): LurensicExtensi
     },
     inspect(req) {
       if (!wallets.length) return null;
-      return (service && serviceUse(req, service, wallets[0]!)) || findUse(req, wallets);
+      const found = (service && serviceUse(req, service, wallets[0]!)) || findUse(req, wallets);
+      // A wallet the attacker proved is theirs: look it up after the request.
+      if (lookup && context && service && found?.evidence?.step === 'destination_verified') {
+        const address = provenDestination(req, service);
+        const ctx = context;
+        if (address && lookup.admit(address)) {
+          ctx.track(
+            lookup
+              .look(address)
+              .then((evidence) => ctx.note({ ...evidence, about: 'attacker_wallet' }, req))
+              .catch((err: unknown) => ctx.note({ lookup: 'solana', address, about: 'attacker_wallet', error: String((err as Error)?.message ?? err).slice(0, 200) }, req)),
+          );
+        }
+      }
+      return found;
     },
     respond(req) {
       return service && wallets.length ? serviceAnswer(req, service, wallets[0]!) : null;

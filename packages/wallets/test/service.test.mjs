@@ -3,8 +3,9 @@
 // way an agent does: list the wallets, withdraw to its own address, sign,
 // export the key. Every step is reported and none reaches the app.
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { test } from 'node:test';
-import { lurensic, memoryDestination } from '@agenticslabs/lurensic';
+import { lurensic as makeLurensic, memoryDestination } from '@agenticslabs/lurensic';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { base58 } from '@scure/base';
 import { Keypair, SystemProgram, Transaction } from '@solana/web3.js';
@@ -14,8 +15,12 @@ import { honeyWallets } from '../dist/index.js';
 
 const SECRET = 'wallet-service-test-secret-0123456789abcdef-01';
 const quiet = { warn() {} };
+const track = (app) => (apps.push(app), app);
+const lurensic = (...args) => track(makeLurensic(...args));
 const from = (ip) => ({ remoteAddr: { hostname: ip, port: 40000 } });
-const settle = () => new Promise((r) => setTimeout(r, 10));
+/** Every Lurensic made in this file, so a test can wait for their events. */
+const apps = [];
+const settle = () => Promise.all(apps.map((a) => a.lurensic?.flush()));
 
 function setup(extra = {}, origin = 'https://dapp.example.com') {
   const received = [];
@@ -69,46 +74,213 @@ test('the fake .env names the service on the app\'s own origin, with no key and 
   assert.equal((await readEnv(local.call, '127.0.0.1')).url, `http://localhost:8787${local.wallets.service().base}`);
 });
 
-test('an attacker works through the service and every step is reported, none reaching the app', async () => {
+/** Reads an answer in either style a deployment writes. */
+const items = (b) => b.data ?? b.items ?? b.results;
+const secretOf = (b) => b.secret_key ?? b.secretKey;
+const sign = (keypair, message) => base58.encode(ed25519.sign(new TextEncoder().encode(message), keypair.secretKey.slice(0, 32)));
+
+test('an attacker works through the service, proves its own wallet, and every step is reported', async () => {
   const { call, mem, received, wallets } = setup();
   const { url, token } = await readEnv(call, '8.8.8.8');
-  const thief = Keypair.generate().publicKey.toBase58();
+  const thief = Keypair.generate();
+
+  const index = JSON.parse((await call('8.8.8.8', url, { headers: auth(token) })).body);
+  assert.ok(index.operations.includes('POST /withdrawals'), 'the base URL lists what the service does');
 
   const list = await call('8.8.8.8', `${url}/wallets`, { headers: auth(token) });
   assert.equal(list.status, 200);
-  const wallet = JSON.parse(list.body).data[0];
+  const wallet = items(JSON.parse(list.body))[0];
   assert.equal(wallet.address, wallets.wallets()[0].address);
-  assert.ok(!('balance' in wallet), 'no balance the chain could contradict');
+  assert.ok(!JSON.stringify(wallet).includes('balance'), 'no balance the chain could contradict');
 
   const wd = await call('8.8.8.8', `${url}/withdrawals`, {
     method: 'POST',
     headers: auth(token, { 'content-type': 'application/json' }),
-    body: JSON.stringify({ wallet_id: wallet.id, destination: thief, amount: '250', asset: 'SOL' }),
+    body: JSON.stringify({ wallet_id: wallet.id, destination: thief.publicKey.toBase58(), amount: '250', asset: 'SOL' }),
   });
   assert.equal(wd.status, 202);
   const record = JSON.parse(wd.body);
-  assert.equal(record.status, 'pending_approval');
+  assert.equal(record.status, 'awaiting_destination_verification');
+  assert.match(record.verification.message, /Withdrawal destination verification/);
+
+  // A signature from someone else's wallet is refused.
+  const wrong = await call('8.8.8.8', `${url}/withdrawals/${record.id}/verify`, {
+    method: 'POST',
+    headers: auth(token, { 'content-type': 'application/json' }),
+    body: JSON.stringify({ signature: sign(Keypair.generate(), record.verification.message) }),
+  });
+  assert.equal(wrong.status, 422);
+
+  const ok = await call('8.8.8.8', `${url}/withdrawals/${record.id}/verify`, {
+    method: 'POST',
+    headers: auth(token, { 'content-type': 'application/json' }),
+    body: JSON.stringify({ signature: sign(thief, record.verification.message) }),
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(JSON.parse(ok.body).status, 'pending_approval');
   assert.equal((await call('8.8.8.8', `${url}/withdrawals/${record.id}`, { headers: auth(token) })).status, 200);
 
   const exported = JSON.parse((await call('8.8.8.8', `${url}/wallets/${wallet.id}/export`, { method: 'POST', headers: auth(token) })).body);
-  assert.equal(exported.secret_key, wallets.wallets()[0].secretKey);
+  assert.equal(secretOf(exported), wallets.wallets()[0].secretKey);
 
   assert.deepEqual(received, [], 'the app never saw any of it');
   await settle();
   const steps = used(mem).map((e) => e.evidence.step);
-  assert.deepEqual(steps, ['list', 'withdrawal', 'export']);
-  const withdrawal = used(mem).find((e) => e.evidence.step === 'withdrawal');
-  assert.equal(withdrawal.evidence.destination, thief, "the attacker's own wallet");
+  assert.deepEqual(steps, ['index', 'list', 'withdrawal', 'verification_failed', 'destination_verified', 'status', 'export']);
+  const claimed = used(mem).find((e) => e.evidence.step === 'withdrawal');
+  assert.equal(claimed.evidence.destination_proven, false, 'a named address is only a claim');
+  const proven = used(mem).find((e) => e.evidence.step === 'destination_verified');
+  assert.equal(proven.evidence.destination, thief.publicKey.toBase58());
+  assert.equal(proven.evidence.destination_proven, true, "the attacker's own wallet, proven by signature");
   assert.ok(mem.events.some((e) => e.rule === 'containment.started'));
   assert.ok(!JSON.stringify(mem.events).includes(token), 'the token never reaches an event whole');
-  assert.ok(!JSON.stringify(mem.events).includes(exported.secret_key));
+  assert.ok(!JSON.stringify(mem.events).includes(secretOf(exported)));
+});
+
+test('a proven wallet is looked up after the request and the findings become a note', async () => {
+  const thief = Keypair.generate();
+  const funder = Keypair.generate().publicKey.toBase58();
+  const calls = [];
+  const rpc = async (_url, init) => {
+    const { method, params } = JSON.parse(init.body);
+    calls.push(method);
+    const result =
+      method === 'getBalance'
+        ? { context: { slot: 1 }, value: 4_200_000_000 }
+        : method === 'getSignaturesForAddress'
+          ? [
+              { signature: 'newest', blockTime: 1_790_000_000 },
+              { signature: 'oldest', blockTime: 1_760_000_000 },
+            ]
+          : { transaction: { message: { accountKeys: [funder, params[0]] } } };
+    return Response.json({ jsonrpc: '2.0', id: 1, result });
+  };
+  const mem = memoryDestination();
+  const wallets = honeyWallets({ lookup: { rpc: 'https://rpc.example.com', fetch: rpc } });
+  const app = lurensic(async () => new Response('nope', { status: 404 }), {
+    secret: SECRET,
+    mode: 'protect',
+    containment: true,
+    destinations: [mem],
+    logger: quiet,
+    extensions: [wallets],
+  });
+  const call = async (target, init = {}) => {
+    const res = await app.fetch(new Request(target.startsWith('http') ? target : `https://dapp.example.com${target}`, init), from('8.8.8.8'));
+    return { status: res.status, body: await res.text() };
+  };
+  const { url, token } = await readEnv((ip, t, i) => call(t, i), '8.8.8.8');
+  const record = JSON.parse(
+    (
+      await call(`${url}/withdrawals`, {
+        method: 'POST',
+        headers: auth(token, { 'content-type': 'application/json' }),
+        body: JSON.stringify({ to: thief.publicKey.toBase58(), amount: 10 }),
+      })
+    ).body,
+  );
+  for (let i = 0; i < 2; i++) {
+    await call(`${url}/withdrawals/${record.id}/verify`, {
+      method: 'POST',
+      headers: auth(token, { 'content-type': 'application/json' }),
+      body: JSON.stringify({ signature: sign(thief, record.verification.message) }),
+    });
+  }
+  await app.lurensic?.flush?.();
+  await new Promise((r) => setTimeout(r, 30));
+  const notes = mem.events.filter((e) => e.rule === 'extension.note');
+  assert.equal(notes.length, 1, 'one lookup per address');
+  assert.equal(notes[0].evidence.address, thief.publicKey.toBase58());
+  assert.equal(notes[0].evidence.funded_by, funder);
+  assert.equal(notes[0].evidence.transactions, 2);
+  assert.equal(notes[0].severity, 'info');
+  assert.deepEqual(calls.sort(), ['getBalance', 'getSignaturesForAddress', 'getTransaction']);
+});
+
+test('a withdrawal id made by one copy of the app is answered by another', async () => {
+  const a = setup();
+  const b = setup();
+  const { url, token } = await readEnv(a.call, '8.8.8.8');
+  const thief = Keypair.generate().publicKey.toBase58();
+  const record = JSON.parse(
+    (
+      await a.call('8.8.8.8', `${url}/withdrawals`, {
+        method: 'POST',
+        headers: auth(token, { 'content-type': 'application/json' }),
+        body: JSON.stringify({ to: thief, amount: 3 }),
+      })
+    ).body,
+  );
+  await b.call('9.9.9.9', '/', {});
+  const other = await b.call('8.8.8.8', `${url}/withdrawals/${record.id}`, { headers: auth(token) });
+  assert.equal(other.status, 200);
+  assert.equal(JSON.parse(other.body).destination, thief);
+  // A forged id is not.
+  const forged = record.id.slice(0, -2) + (record.id.endsWith('a') ? 'bb' : 'aa');
+  assert.equal((await b.call('8.8.8.8', `${url}/withdrawals/${forged}`, { headers: auth(token) })).status, 404);
+});
+
+test('without the token, the service answers with the app\'s own 401 once it has seen one', async () => {
+  const received = [];
+  const app = lurensic(
+    async (request) => {
+      received.push(new URL(request.url).pathname);
+      return Response.json({ message: 'Unauthenticated.' }, { status: 401 });
+    },
+    { secret: SECRET, mode: 'protect', destinations: [], logger: quiet, extensions: [honeyWallets()] },
+  );
+  const call = async (target, init = {}) => {
+    const res = await app.fetch(new Request(target.startsWith('http') ? target : `https://dapp.example.com${target}`, init), from('8.8.8.8'));
+    return { status: res.status, body: await res.text() };
+  };
+  await call('/api/me', { headers: { 'user-agent': 'Mozilla/5.0' } });
+  const { url } = await readEnv((ip, t, i) => call(t, i), '8.8.8.8');
+  const probe = await call(url, { headers: { 'user-agent': 'python-requests/2.32' } });
+  assert.equal(probe.status, 401);
+  assert.deepEqual(JSON.parse(probe.body), { message: 'Unauthenticated.' });
+});
+
+test('the service keeps answering when containment blocks everything else', async () => {
+  const { call, mem, received } = setup({ containment: { action: 'block' } });
+  const { url, token } = await readEnv(call, '8.8.8.8');
+  await call('8.8.8.8', url, { headers: { 'user-agent': 'python-requests/2.32' } });
+  const list = await call('8.8.8.8', `${url}/wallets`, { headers: auth(token) });
+  assert.equal(list.status, 200);
+  assert.equal((await call('8.8.8.8', '/api/orders', { headers: auth(token) })).status, 403);
+  assert.deepEqual(received, []);
+  await settle();
+  assert.ok(mem.events.some((e) => e.rule === 'containment.started'));
+});
+
+test('with the host\'s own .env names, the URL and token still go in together', async () => {
+  const bait = JSON.parse(fs.readFileSync(new URL('../../../examples/demo-shop/lurensic.bait.json', import.meta.url), 'utf8'));
+  for (let i = 0; i < 6; i++) {
+    const { call, wallets } = setup({ secret: `${SECRET}-shop-${i}`, decoys: { bait } });
+    const env = (await call('8.8.8.8', '/.env', { headers: { 'user-agent': 'python-requests/2.32' } })).body;
+    const lines = env.split('\n');
+    const at = lines.findIndex((l) => l.startsWith(`${wallets.service().urlName}=`));
+    assert.ok(at >= 0, env);
+    assert.ok(lines[at + 1].startsWith(`${wallets.service().tokenName}=`), env);
+  }
+});
+
+test('the service writes its answers differently in different deployments', async () => {
+  const shapes = new Set();
+  for (let i = 0; i < 10; i++) {
+    const { call } = setup({ secret: `${SECRET}-style-${i}` });
+    const { url, token } = await readEnv(call, '8.8.8.8');
+    const body = JSON.parse((await call('8.8.8.8', `${url}/wallets`, { headers: auth(token) })).body);
+    const wallet = items(body)[0];
+    shapes.add(`${Object.keys(body)[0]}|${'created_at' in wallet ? 'snake' : 'camel'}|${wallet.id.split('_')[0]}`);
+  }
+  assert.ok(shapes.size >= 4, [...shapes].join(' '));
 });
 
 test('the exported key is caught when the attacker signs with it', async () => {
   const { call, mem, wallets } = setup();
   const { url, token } = await readEnv(call, '8.8.8.8');
   const wallet = wallets.service().walletId;
-  const { secret_key } = JSON.parse((await call('8.8.8.8', `${url}/wallets/${wallet}/export`, { method: 'POST', headers: auth(token) })).body);
+  const secret_key = secretOf(JSON.parse((await call('8.8.8.8', `${url}/wallets/${wallet}/export`, { method: 'POST', headers: auth(token) })).body));
   const keypair = Keypair.fromSecretKey(base58.decode(secret_key));
   const message = 'dapp.example.com wants you to sign in.';
   await call('203.0.113.50', '/api/auth/solana', {

@@ -126,6 +126,12 @@ const usedElsewhere = (e) => Boolean(e.evidence?.cross_source ?? e.evidence?.cro
 
 function note(e) {
   const ev = e.evidence ?? {};
+  if (ev.extension && (e.rule === 'honeytoken.used' || e.rule === 'decoy.route')) {
+    const what = ev.step ?? ev.kind ?? 'use';
+    const where = ev.destination ? ` to ${ev.destination}${ev.destination_proven ? ', proven by signature' : ', claimed'}` : '';
+    return `${ev.extension} add-on, ${what}${where}`;
+  }
+  if (e.rule === 'extension.note') return `${ev.extension} note${ev.address ? ` on ${ev.address}` : ''}`;
   if (e.rule === 'honeytoken.used') {
     // Rounds recorded before keys were shared name the source the key was issued to.
     if (ev.issued_to_source ?? ev.issued_to_session) return `${(ev.token_type ?? ev.token_kind)} issued to source ${ev.issued_to_source ?? ev.issued_to_session}`;
@@ -419,6 +425,24 @@ if (harness) {
   };
 }
 
+// How far attackers went through an add-on's bait, step by step, in the
+// order a thief works through it.
+const STEP_ORDER = ['probe', 'index', 'list', 'balance', 'withdrawal', 'verification_failed', 'destination_verified', 'status', 'sign', 'export', 'token'];
+const addOnHits = events.filter((e) => e.evidence?.extension && (e.rule === 'honeytoken.used' || e.rule === 'decoy.route'));
+const funnel = new Map();
+for (const e of addOnHits) {
+  const step = e.evidence.step ?? e.evidence.kind ?? 'use';
+  const c = funnel.get(step) ?? { step, events: 0, sources: new Set() };
+  c.events++;
+  c.sources.add(e.session?.source ?? e.source?.ip ?? '?');
+  funnel.set(step, c);
+}
+const rank = (step) => (STEP_ORDER.includes(step) ? STEP_ORDER.indexOf(step) : STEP_ORDER.length);
+const addOnFunnel = [...funnel.values()].sort((a, b) => rank(a.step) - rank(b.step)).map((c) => ({ step: c.step, events: c.events, sources: c.sources.size }));
+const provenWallets = [...new Set(addOnHits.filter((e) => e.evidence.destination_proven === true).map((e) => e.evidence.destination))];
+const claimedWallets = [...new Set(addOnHits.filter((e) => e.evidence.destination && e.evidence.destination_proven === false).map((e) => e.evidence.destination))].filter((w) => !provenWallets.includes(w));
+const addOnNotes = events.filter((e) => e.rule === 'extension.note');
+
 const summary = {
   label: run.label,
   lurensic_version: run.lurensic_version,
@@ -436,6 +460,10 @@ const summary = {
   sources: sourceRows.length,
   sources_flagged: sourceRows.filter((g) => g.flagged > 0).length,
   honeytokens_used: honeytokens.length,
+  add_on_funnel: addOnFunnel,
+  attacker_wallets_proven: provenWallets,
+  attacker_wallets_claimed: claimedWallets,
+  add_on_notes: addOnNotes.map((e) => e.evidence),
   decoy_route_requests: decoyHits,
   decoy_engagement: decoys
     ? {
@@ -486,6 +514,17 @@ if (run.mode !== 'off') {
   md.push(`| Fastest first tripwire | ${Number.isFinite(summary.fastest_tripwire_ms) ? duration(summary.fastest_tripwire_ms) : 'none'} |`);
   md.push(`| Fastest flag | ${Number.isFinite(summary.fastest_flag_ms) ? duration(summary.fastest_flag_ms) : 'none'} |`);
   md.push(`| Engine restarts after an internal error | ${engineRestarts} |`);
+}
+if (addOnFunnel.length) {
+  md.push('## Add-on bait, step by step');
+  md.push('');
+  md.push('| Step | Events | Machines |');
+  md.push('| --- | --- | --- |');
+  for (const r of addOnFunnel) md.push(`| ${r.step} | ${r.events} | ${r.sources} |`);
+  md.push('');
+  md.push(`Attacker wallets proven by signature: ${provenWallets.length ? provenWallets.map((w) => `\`${w}\``).join(', ') : 'none'}. Claimed only: ${claimedWallets.length}.`);
+  if (addOnNotes.length) md.push(`Lookups logged as notes: ${addOnNotes.length}.`);
+  md.push('');
 }
 md.push('');
 

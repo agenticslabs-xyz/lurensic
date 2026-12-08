@@ -384,6 +384,8 @@ export class Lurensic {
   private extEnv: Array<[string, string]> | null = null;
   private extStarted = false;
   private readonly extWarned = new Map<string, number>();
+  /** Add-on background work, such as lookups, that `flush` waits for. */
+  private readonly extWork = new Set<Promise<unknown>>();
   private lastFaultWarn = 0;
   private learned401 = false;
   private readonly enforcement: EnforcerPipeline;
@@ -551,6 +553,12 @@ export class Lurensic {
     if (this.extEnv === null) {
       this.extEnv = this.startExtensions(core);
       this.extStarted = true;
+      if (this.extEnv.length && this.mode === 'observe') {
+        this.warn(
+          '[lurensic] Add-ons plant their bait in the fake .env, which Lurensic serves in protect mode only. ' +
+            'In observe mode they still report their bait if it is used, but nothing plants it. Set mode to protect to plant it.',
+        );
+      }
     }
     if (this.extEnv.length) {
       try {
@@ -604,6 +612,28 @@ export class Lurensic {
         }
       },
       warn: (m) => this.extWarn(ext, m),
+      note: (evidence, req) => {
+        const core = this.live();
+        if (!core) return;
+        try {
+          const r = core.call<{ events: string[] }>('note', {
+            extension: ext.name.slice(0, 32),
+            evidence,
+            request: req ? this.wire(req) : null,
+            now_ms: Date.now(),
+          });
+          if (r.events.length) this.pipeline.push(r.events);
+        } catch (err) {
+          this.fault(err);
+        }
+      },
+      track: (work) => {
+        if (this.extWork.size >= 256) return;
+        const p = Promise.resolve(work)
+          .catch((err) => this.extWarn(ext, `Background work failed. ${(err as Error)?.message ?? err}`))
+          .finally(() => this.extWork.delete(p));
+        this.extWork.add(p);
+      },
     };
   }
 
@@ -643,7 +673,7 @@ export class Lurensic {
         const a = ext.respond?.(req);
         if (a && Number.isInteger(a.status) && a.status >= 200 && a.status <= 599) {
           const headers = (a.headers ?? []).slice(0, 16).map(([k, v]) => [String(k), String(v)]);
-          return { status: a.status, headers, body: String(a.body ?? '') };
+          return { status: a.status, headers, body: String(a.body ?? ''), app_401: a.app401 === true };
         }
       } catch (err) {
         this.extWarn(ext, `It failed on a request, which passed on. ${(err as Error)?.message ?? err}`);
@@ -1192,6 +1222,8 @@ export class Lurensic {
 
   /** Wait for queued events and enforcement to finish. */
   async flush(): Promise<void> {
+    // Add-on work first, since it may log notes.
+    await Promise.all([...this.extWork]);
     await Promise.all([this.pipeline.flush(), this.enforcement.flush(), ...this.fetchWrites]);
   }
 

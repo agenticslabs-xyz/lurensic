@@ -3,7 +3,7 @@
 // sign in with their own wallets. The app records every request it receives.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { lurensic, memoryDestination } from '@agenticslabs/lurensic';
+import { lurensic as makeLurensic, memoryDestination } from '@agenticslabs/lurensic';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { base58 } from '@scure/base';
 import {
@@ -19,7 +19,12 @@ import { honeyWallets } from '../dist/index.js';
 
 const SECRET = 'wallets-test-secret-0123456789abcdef-0123456';
 const quiet = { warn() {} };
+const track = (app) => (apps.push(app), app);
+const lurensic = (...args) => track(makeLurensic(...args));
 const from = (ip) => ({ remoteAddr: { hostname: ip, port: 40000 } });
+/** Every Lurensic made in this file, so a test can wait for their events. */
+const apps = [];
+const settle = () => Promise.all(apps.map((a) => a.lurensic?.flush()));
 const BLOCKHASH = base58.encode(new Uint8Array(32).fill(7));
 
 /** A small dApp backend: a wallet sign-in and a JSON-RPC proxy. */
@@ -117,7 +122,7 @@ test('a sign-in with the stolen wallet is caught, contained and never reaches th
   const res = await signIn(call, '8.8.8.8', keypair);
   assert.ok(!received.includes('POST /api/auth/solana'), 'the app never saw it');
   assert.ok(!res.body.includes('real-session'));
-  await new Promise((r) => setTimeout(r, 10));
+  await settle();
   const [event] = used(mem);
   assert.equal(event?.evidence.kind, 'signature');
   assert.equal(event.evidence.extension, 'wallets');
@@ -148,7 +153,7 @@ test('a transfer signed with the stolen key is caught through an RPC proxy, lega
     }
     await connection.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }).catch(() => {});
     assert.ok(!received.includes('POST /api/rpc'), `${version}: the app never saw it`);
-    await new Promise((r) => setTimeout(r, 10));
+    await settle();
     assert.equal(used(mem)[0]?.evidence.kind, 'transaction', version);
   }
 });
@@ -158,7 +163,7 @@ test('the raw key sent to the app is caught', async () => {
   const { secret } = await stealKey(call, '8.8.8.8');
   await call('9.9.9.9', '/api/wallets/import', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ secretKey: secret }) });
   assert.ok(!received.includes('POST /api/wallets/import'));
-  await new Promise((r) => setTimeout(r, 10));
+  await settle();
   assert.equal(used(mem)[0]?.evidence.kind, 'secret_key');
 });
 
@@ -168,7 +173,7 @@ test('a balance check on the address is reported but contains nobody', async () 
   const connection = new Connection('https://dapp.example.com/api/rpc', { fetch: fetchFrom('8.8.8.8') });
   assert.equal(await connection.getBalance(keypair.publicKey), 0);
   assert.ok(received.includes('POST /api/rpc'), 'the app answered');
-  await new Promise((r) => setTimeout(r, 10));
+  await settle();
   const [event] = used(mem);
   assert.equal(event?.evidence.kind, 'address');
   assert.ok(!mem.events.some((e) => e.rule === 'containment.started'));
@@ -188,7 +193,7 @@ test('real visitors with their own wallets are never touched', async () => {
   tx.sign(visitor);
   await connection.sendRawTransaction(tx.serialize(), { skipPreflight: true, maxRetries: 0 });
   assert.equal(received.filter((r) => r !== 'GET /.env').length, 2);
-  await new Promise((r) => setTimeout(r, 10));
+  await settle();
   assert.equal(used(mem).length, 0);
 });
 
@@ -200,7 +205,7 @@ test('a crafted link carrying the key is reported but contains no real visitor',
   });
   await call('1.1.1.1', '/api/rpc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' });
   assert.ok(received.includes('POST /api/rpc'), 'the visitor still reaches the app');
-  await new Promise((r) => setTimeout(r, 10));
+  await settle();
   assert.equal(used(mem).length, 1);
   assert.ok(!JSON.stringify(mem.events).includes(secret), 'the key never reaches an event whole');
 });
@@ -215,7 +220,7 @@ test('a signed sign-in in a link a real visitor opens is reported but contains n
   await call('1.1.1.1', `/auth/callback?${query}`, { headers: browser });
   await call('1.1.1.1', '/api/rpc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' });
   assert.ok(received.includes('POST /api/rpc'), 'the visitor still reaches the app');
-  await new Promise((r) => setTimeout(r, 10));
+  await settle();
   const [event] = used(mem);
   assert.equal(event?.evidence.kind, 'signature');
   assert.equal(event.request.lured, true);
@@ -227,7 +232,7 @@ test('the address alone never contains, even when flagged sessions are contained
   const connection = new Connection('https://dapp.example.com/api/rpc', { fetch: fetchFrom('1.1.1.1') });
   for (let i = 0; i < 5; i++) await connection.getBalance(keypair.publicKey);
   assert.equal(received.filter((r) => r === 'POST /api/rpc').length, 5);
-  await new Promise((r) => setTimeout(r, 10));
+  await settle();
   assert.equal(used(mem).length, 1);
   assert.ok(!mem.events.some((e) => e.rule === 'containment.started' || e.rule === 'session.flagged'));
 });
@@ -237,7 +242,7 @@ test('after the secret is replaced, the old wallet is still caught', async () =>
   const { keypair } = await stealKey(before.call, '8.8.8.8');
   const after = setup({ secret: `${SECRET}-rotated`, previousSecret: SECRET });
   await signIn(after.call, '8.8.8.8', keypair);
-  await new Promise((r) => setTimeout(r, 10));
+  await settle();
   const [event] = used(after.mem);
   assert.equal(event?.evidence.kind, 'signature');
   assert.equal(event.evidence.previous_secret, true);
@@ -256,7 +261,7 @@ test('a key only in the Referer of a real visitor is reported and contains nobod
   await call('1.1.1.1', '/api/rpc', { method: 'POST', headers: { ...sameOrigin, 'content-type': 'application/json' }, body: '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' });
   await call('1.1.1.1', '/api/rpc', { method: 'POST', headers: { ...sameOrigin, 'content-type': 'application/json' }, body: '{"jsonrpc":"2.0","id":2,"method":"getHealth"}' });
   assert.equal(received.filter((r) => r === 'POST /api/rpc').length, 2);
-  await new Promise((r) => setTimeout(r, 10));
+  await settle();
   assert.ok(used(mem).length >= 1);
   assert.deepEqual(mem.events.filter((e) => e.rule === 'containment.started' && !e.evidence.linked), []);
 });
