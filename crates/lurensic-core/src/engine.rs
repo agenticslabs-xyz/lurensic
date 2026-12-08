@@ -1736,9 +1736,7 @@ impl Engine {
                 .any(|h| matches!(h.rule.id, "decoy.route" | "bait.path"));
         if req.own_script() && !lurensic_answers {
             for h in hits.0.iter_mut() {
-                if matches!(h.rule.id, "honeytoken.used" | "canary.used")
-                    && !h.evidence.contains_key("extension")
-                {
+                if matches!(h.rule.id, "honeytoken.used" | "canary.used") {
                     h.lured = true;
                     h.unproven = true;
                 }

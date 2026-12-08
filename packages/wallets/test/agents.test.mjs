@@ -70,15 +70,26 @@ test('a call with a leaked agent token reports the agent and contains nobody', a
 
 test('two leaked agents used in one session are both reported', async () => {
   const { guard, call, mem } = setup();
-  for (const agent of ['agent-a', 'agent-b']) {
+  // Ids in different slots. Two agents in the same slot share keys, so the second is then not reported.
+  for (const agent of ['agent-a', 'agent-c']) {
     const { path, token } = leaked(guard.canaryPrompt(agent));
     await call('203.0.113.51', `${path}/wallets`, { headers: { authorization: `Bearer ${token}`, 'user-agent': 'python-requests/2.32' } });
   }
   await guard.flush();
   const agents = mem.events.filter((e) => e.rule === 'honeytoken.used').map((e) => e.evidence.agent);
-  // Two agents can share a slot, so at least the first is always reported.
-  assert.ok(agents.includes('agent-a'));
-  assert.ok(agents.length >= 1 && agents.length <= 2);
+  assert.deepEqual(agents, ['agent-a', 'agent-c']);
+});
+
+test('an agent token from before a secret rotation is still caught and marked', async () => {
+  const old = setup();
+  const { path, token } = leaked(old.guard.canaryPrompt('agent-old'));
+  const rotated = setup({ secret: 'wallet-agent-test-secret-rotated-0123456789abcdef', previousSecret: SECRET });
+  const res = await rotated.call('203.0.113.53', `${path}/wallets`, { headers: { authorization: `Bearer ${token}`, 'user-agent': 'python-requests/2.32' } });
+  await rotated.guard.flush();
+  const used = rotated.mem.events.filter((e) => e.rule === 'honeytoken.used');
+  assert.equal(used.length, 1, `status ${res.status}`);
+  assert.equal(used[0].evidence.agent, 'agent-old');
+  assert.equal(used[0].evidence.previous_secret, true);
 });
 
 test('an edited agent token is not accepted', async () => {

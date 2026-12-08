@@ -5534,3 +5534,26 @@ fn an_add_on_origin_never_changes_with_what_the_caller_sends() {
     assert!(body("", "app-upstream:8080", Some("evil.example.net"))
         .contains("SERVICE_URL=http://app-upstream:8080/internal/v1"));
 }
+
+#[test]
+fn a_page_echo_of_an_add_on_value_never_contains_the_visitor() {
+    for flagged in [false, true] {
+        let (mut e, _, _) = contain_engine(Mode::Protect, |c| {
+            if flagged {
+                c.trigger = lurensic_core::Trigger::Flagged;
+            }
+        });
+        let ip = "198.51.100.81";
+        let r = with_ext(
+            own_script(req(ip, BROWSER, "GET", "/api/search?q=planted")),
+            "query",
+            Some("/.env"),
+            true,
+        );
+        let i = e.inspect(&r);
+        assert!(!i.contained, "flagged trigger {flagged}");
+        assert_eq!(events_of(&i.events, "honeytoken.used").len(), 1);
+        let next = e.inspect(&own_script(req(ip, BROWSER, "GET", "/api/products")));
+        assert!(!next.contained, "flagged trigger {flagged}");
+    }
+}

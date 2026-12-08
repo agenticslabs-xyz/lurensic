@@ -47,7 +47,7 @@ export interface WalletService {
   /** Key for ids and challenges, so any instance of the app can check them. */
   idKey: Uint8Array;
   /** Keys for agent tokens, the current secret's first. */
-  agentKeys: Array<{ key: Uint8Array; previous: boolean }>;
+  agentKeys: Array<{ key: Uint8Array; previous: boolean; prefix: string }>;
   tokenPrefix: string;
   ledger?: { asset: string; amount: string };
   origin?: string;
@@ -102,15 +102,18 @@ function tokenFrom(hex: string, prefix: string): string {
 
 /** The service for one deployment. Everything about it comes from LURENSIC_SECRET and the options. */
 export function walletService(ctx: Pick<ExtensionContext, 'derive'>, generation = 0, options: ServiceOptions = {}): WalletService {
-  const shape = hexToBytes(ctx.derive(`wallets/service/${generation}/shape`).value);
+  const shapes = ctx.derive(`wallets/service/${generation}/shape`);
+  const shape = hexToBytes(shapes.value);
   const more = hexToBytes(ctx.derive(`wallets/service/${generation}/style`).value);
   const [pickedWord, pickedPath] = pick(SERVICES, shape[0]);
   const word = options.name ? envWord(options.name) : pickedWord;
   const path = options.path ? `/${options.path.replace(/^\/+|\/+$/g, '')}` : `${pickedPath}${pick(VERSIONS, shape[1])}`;
   const prefix = pick(TOKEN_PREFIXES, shape[4]);
+  // Tokens planted under the previous secret carry that secret's prefix.
+  const previousPrefix = shapes.previous ? pick(TOKEN_PREFIXES, hexToBytes(shapes.previous)[4]) : prefix;
   const token = ctx.derive(`wallets/service/${generation}/token`);
   const tokens = [{ value: tokenFrom(token.value, prefix), previous: false }];
-  if (token.previous) tokens.push({ value: tokenFrom(token.previous, prefix), previous: true });
+  if (token.previous) tokens.push({ value: tokenFrom(token.previous, previousPrefix), previous: true });
   // Created a few months to a year before 2026, fixed for the deployment.
   const days = 90 + ((((shape[5] ?? 0) << 8) | (shape[6] ?? 0)) % 300);
   const created = new Date(Date.UTC(2026, 0, 1) - days * 86_400_000 - (shape[9] ?? 0) * 337_000);
@@ -136,7 +139,10 @@ export function walletService(ctx: Pick<ExtensionContext, 'derive'>, generation 
     idKey: hexToBytes(ctx.derive(`wallets/service/${generation}/ids`).value),
     agentKeys: (() => {
       const k = ctx.derive(`wallets/service/${generation}/agents`);
-      return [{ key: hexToBytes(k.value), previous: false }, ...(k.previous ? [{ key: hexToBytes(k.previous), previous: true }] : [])];
+      return [
+        { key: hexToBytes(k.value), previous: false, prefix },
+        ...(k.previous ? [{ key: hexToBytes(k.previous), previous: true, prefix: previousPrefix }] : []),
+      ];
     })(),
     tokenPrefix: prefix,
     ...(options.ledger && { ledger: options.ledger }),
@@ -254,18 +260,18 @@ export function agentToken(s: WalletService, agent: string): string | null {
 
 /** The agent a token was made for, if it is one of this deployment's. */
 function agentOf(s: WalletService, value: string): { agent: string; previous: boolean } | null {
-  if (!value.startsWith(s.tokenPrefix)) return null;
-  const rest = value.slice(s.tokenPrefix.length);
-  if (!/^[1-9A-HJ-NP-Za-km-z]{16,90}$/.test(rest)) return null;
-  let raw: Uint8Array;
-  try {
-    raw = base58.decode(rest);
-  } catch {
-    return null;
-  }
-  if (raw.length <= AGENT_TAG || raw.length > AGENT_TAG + AGENT_ID_MAX) return null;
-  const tag = raw.subarray(0, AGENT_TAG);
-  for (const { key, previous } of s.agentKeys) {
+  for (const { key, previous, prefix } of s.agentKeys) {
+    if (!value.startsWith(prefix)) continue;
+    const rest = value.slice(prefix.length);
+    if (!/^[1-9A-HJ-NP-Za-km-z]{16,90}$/.test(rest)) continue;
+    let raw: Uint8Array;
+    try {
+      raw = base58.decode(rest);
+    } catch {
+      continue;
+    }
+    if (raw.length <= AGENT_TAG || raw.length > AGENT_TAG + AGENT_ID_MAX) continue;
+    const tag = raw.subarray(0, AGENT_TAG);
     let agent: string;
     try {
       agent = new TextDecoder('utf-8', { fatal: true }).decode(xor(raw.subarray(AGENT_TAG), agentPad(key, tag, raw.length - AGENT_TAG)));

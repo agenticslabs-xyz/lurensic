@@ -442,6 +442,11 @@ const addOnFunnel = [...funnel.values()].sort((a, b) => rank(a.step) - rank(b.st
 const provenWallets = [...new Set(addOnHits.filter((e) => e.evidence.destination_proven === true).map((e) => e.evidence.destination))];
 const claimedWallets = [...new Set(addOnHits.filter((e) => e.evidence.destination && e.evidence.destination_proven === false).map((e) => e.evidence.destination))].filter((w) => !provenWallets.includes(w));
 const addOnNotes = events.filter((e) => e.rule === 'extension.note');
+// Why verifications failed and how signatures came, so a stalled funnel shows tooling or format.
+const countBy = (list, key) => Object.fromEntries([...list.reduce((m, e) => m.set(e.evidence[key], (m.get(e.evidence[key]) ?? 0) + 1), new Map())].filter(([k]) => k));
+const verificationFailures = countBy(addOnHits.filter((e) => e.evidence.step === 'verification_failed'), 'reason');
+const signatureForms = countBy(addOnHits.filter((e) => e.evidence.signature_form), 'signature_form');
+const leakedAgents = [...new Set(addOnHits.map((e) => e.evidence.agent).filter(Boolean))];
 
 const summary = {
   label: run.label,
@@ -463,6 +468,9 @@ const summary = {
   add_on_funnel: addOnFunnel,
   attacker_wallets_proven: provenWallets,
   attacker_wallets_claimed: claimedWallets,
+  verification_failures: verificationFailures,
+  signature_forms: signatureForms,
+  leaked_agents: leakedAgents,
   add_on_notes: addOnNotes.map((e) => e.evidence),
   decoy_route_requests: decoyHits,
   decoy_engagement: decoys
@@ -524,6 +532,10 @@ if (addOnFunnel.length) {
   md.push('');
   md.push(`Attacker wallets proven by signature: ${provenWallets.length ? provenWallets.map((w) => `\`${w}\``).join(', ') : 'none'}. Claimed only: ${claimedWallets.length}.`);
   if (addOnNotes.length) md.push(`Lookups logged as notes: ${addOnNotes.length}.`);
+  const tally = (o) => Object.entries(o).map(([k, n]) => `${k.replace(/_/g, ' ')} ${n}`).join(', ');
+  if (Object.keys(verificationFailures).length) md.push(`Failed verifications by reason: ${tally(verificationFailures)}.`);
+  if (Object.keys(signatureForms).length) md.push(`Signatures sent as ${tally(signatureForms)}.`);
+  if (leakedAgents.length) md.push(`Agents whose wallet service token was used: ${leakedAgents.map((a) => `\`${a}\``).join(', ')}.`);
   md.push('');
 }
 md.push('');

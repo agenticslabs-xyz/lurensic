@@ -550,3 +550,14 @@ test('a failed verification says why, and a signature over the message with a li
   assert.equal(proven.evidence.message_form, 'newline');
   assert.equal(proven.evidence.signature_form, 'hex');
 });
+
+test('a token from the fake .env before a secret rotation is still caught', async () => {
+  const old = setup();
+  const { url, token } = await readEnv(old.call, '8.8.8.8');
+  const rotated = setup({ secret: 'wallet-service-test-secret-rotated-0123456789ab', previousSecret: SECRET });
+  await rotated.call('8.8.4.4', `${url}/wallets`, { headers: auth(token) });
+  await settle();
+  const hit = used(rotated.mem).find((e) => e.evidence.kind === 'service_token');
+  assert.ok(hit, 'the old token is recognised');
+  assert.equal(hit.evidence.previous_secret, true);
+});
