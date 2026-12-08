@@ -464,6 +464,18 @@ pub fn reportable(id: &str) -> Option<&'static RuleDef> {
     }
 }
 rule!(
+    EXTENSION_NOTE,
+    "extension.note",
+    "Add-on note",
+    "extension",
+    Info,
+    High,
+    0,
+    0,
+    false,
+    []
+);
+rule!(
     SYSTEM_STARTED,
     "system.started",
     "Lurensic engine started",

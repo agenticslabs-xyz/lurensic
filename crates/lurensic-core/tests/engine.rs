@@ -5334,6 +5334,7 @@ fn an_add_on_answer_keeps_answering_a_contained_machine() {
             status: 200,
             headers: vec![("content-type".into(), "application/json".into())],
             body: format!("{{\"step\":{n}}}"),
+            app_401: false,
         });
         r
     };
@@ -5443,4 +5444,22 @@ fn a_planted_value_a_page_copies_into_its_own_api_call_never_contains() {
         !i.contained,
         "a page's own call must never contain the visitor"
     );
+}
+
+#[test]
+fn an_add_on_note_is_an_info_event_that_never_scores() {
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    let mut evidence = serde_json::Map::new();
+    evidence.insert("lookup".into(), "done".into());
+    let events = e.note(lurensic_core::Note {
+        extension: "test-addon".into(),
+        evidence,
+        request: Some(req("198.51.100.4", "curl/8.9", "GET", "/")),
+        now_ms: T0,
+    });
+    let notes = events_of(&events, "extension.note");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["severity"], "info");
+    assert_eq!(notes[0]["evidence"]["extension"], "test-addon");
+    assert_eq!(events.len(), 1, "nothing else: no flag, no containment");
 }

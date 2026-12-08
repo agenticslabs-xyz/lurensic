@@ -99,6 +99,21 @@ pub struct ExtReply {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: String,
+    /// For a 401, answer with the app's own 401 body once Lurensic has seen
+    /// one, so the add-on's refusal reads like the rest of the app.
+    pub app_401: bool,
+}
+
+/// Something an add-on learned that is not a detection, such as what a
+/// public lookup found about an address an attacker named, see `Engine::note`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Note {
+    pub extension: String,
+    pub evidence: Map<String, Value>,
+    /// The request it concerns, for the event's source.
+    pub request: Option<Request>,
+    pub now_ms: u64,
 }
 
 /// A use of an add-on's bait, found by the add-on.
@@ -2027,24 +2042,38 @@ impl Engine {
         // or is refused, and never reaches the application.
         let reply = match (reply, &req.ext_reply) {
             (None, Some(x)) if (200..=599).contains(&x.status) && x.body.len() <= 64 * 1024 => {
-                json = x
-                    .headers
-                    .iter()
-                    .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.contains("json"));
+                let own_401 = self
+                    .app_401
+                    .as_deref()
+                    .filter(|_| x.app_401 && x.status == 401);
+                json = own_401.is_some()
+                    || x.headers
+                        .iter()
+                        .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.contains("json"));
                 timed = Some(if x.status < 300 {
                     mimic::Class::Ok
                 } else {
                     mimic::Class::Denied
                 });
-                Some(respond::Reply {
-                    status: x.status,
-                    headers: x
-                        .headers
-                        .iter()
-                        .take(16)
-                        .map(|(k, v)| (sanitize(k, 64), sanitize(v, 512)))
-                        .collect(),
-                    body: x.body.clone(),
+                Some(match own_401 {
+                    Some(body) => respond::Reply {
+                        status: 401,
+                        headers: vec![(
+                            "content-type".into(),
+                            "application/json; charset=utf-8".into(),
+                        )],
+                        body: body.to_string(),
+                    },
+                    None => respond::Reply {
+                        status: x.status,
+                        headers: x
+                            .headers
+                            .iter()
+                            .take(16)
+                            .map(|(k, v)| (sanitize(k, 64), sanitize(v, 512)))
+                            .collect(),
+                        body: x.body.clone(),
+                    },
                 })
             }
             (reply, _) => reply,
@@ -2603,6 +2632,25 @@ impl Engine {
             }
         }
         Ok(ReportOutcome { contain, events })
+    }
+
+    /// Logs what an add-on learned, as an info event that never scores,
+    /// flags or contains.
+    pub fn note(&mut self, n: Note) -> Vec<String> {
+        let evidence = ext_evidence(&n.evidence, &n.extension);
+        let ctx = n.request.as_ref().map(|r| self.ctx(r));
+        let mut events = Vec::new();
+        self.log.push(
+            &mut events,
+            n.now_ms,
+            Draft {
+                rule: &rules::EXTENSION_NOTE,
+                session: None,
+                ctx,
+                evidence,
+            },
+        );
+        events
     }
 
     /// How events name a machine that fetched a planted file, for a
