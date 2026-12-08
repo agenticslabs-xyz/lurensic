@@ -79,6 +79,8 @@ const TOKEN_PREFIXES = ['', 'svc_', 'ak_', 'tok_', 'key_'];
 const ACCOUNT_PREFIXES = ['ws_', 'org_', 'acct_', 'tenant_', 'prj_'];
 const LABELS = ['treasury-hot', 'payouts', 'ops-hot', 'settlement', 'fee-payer', 'rewards', 'withdrawals-hot'];
 const LISTS: Style['list'][] = ['data', 'items', 'results'];
+/** Proven wallets share this many event keys in a session. */
+const PROOF_SLOTS = 8;
 
 const pick = <T>(list: T[], byte: number | undefined): T => list[(byte ?? 0) % list.length]!;
 const envWord = (name: string) =>
@@ -407,7 +409,10 @@ function step(req: HttpRequest, s: WalletService, wallet: SolanaWallet): { key: 
       const sig = signatureBytes(field(body, ['signature', 'sig', 'signed_message', 'signedMessage']));
       const proven = !!(t && sig && proves(sig, challenge(s, t.id, t.w), t.w.destination));
       return {
-        key: proven ? `verified/${t!.w.destination}` : 'verify/failed',
+        // Each proven wallet in one of a few slots, so a second wallet is
+        // reported too, but proving many never uses up the session's keys
+        // and hides the steps after it.
+        key: proven ? `verified/${sha256(new TextEncoder().encode(t!.w.destination))[0]! % PROOF_SLOTS}` : 'verify/failed',
         evidence: { step: proven ? 'destination_verified' : 'verification_failed', ...(t && { destination: t.w.destination, destination_proven: proven }) },
       };
     }

@@ -470,22 +470,31 @@ test('the host can name the service, its path, its origin and a ledger balance',
   assert.ok(used(mem).some((e) => e.evidence.step === 'balance'));
 });
 
-test('many withdrawals to different addresses never crowd out the proof', async () => {
+test('proving many wallets never hides the steps that come after', async () => {
   const { call, mem } = setup();
   const { url, token } = await readEnv(call, '8.8.8.8');
+  // More withdrawals to other addresses than a session keeps keys for.
   for (let i = 0; i < 65; i++) await withdraw(call, '8.8.8.8', url, token, Keypair.generate().publicKey.toBase58());
-  const thief = Keypair.generate();
-  const record = await withdraw(call, '8.8.8.8', url, token, thief.publicKey.toBase58());
-  const ok = await call('8.8.8.8', `${url}/withdrawals/${record.id}/verify`, {
-    method: 'POST',
-    headers: auth(token, { 'content-type': 'application/json' }),
-    body: JSON.stringify({ signature: sign(thief, record.verification.message) }),
-  });
-  assert.equal(ok.status, 200);
+  // Then more proven wallets than that.
+  const thieves = [];
+  for (let i = 0; i < 70; i++) {
+    const thief = Keypair.generate();
+    const record = await withdraw(call, '8.8.8.8', url, token, thief.publicKey.toBase58());
+    const ok = await call('8.8.8.8', `${url}/withdrawals/${record.id}/verify`, {
+      method: 'POST',
+      headers: auth(token, { 'content-type': 'application/json' }),
+      body: JSON.stringify({ signature: sign(thief, record.verification.message) }),
+    });
+    assert.equal(ok.status, 200);
+    thieves.push(thief.publicKey.toBase58());
+  }
+  const wallet = items(JSON.parse((await call('8.8.8.8', `${url}/wallets`, { headers: auth(token) })).body))[0];
+  await call('8.8.8.8', `${url}/wallets/${wallet.id}/export`, { method: 'POST', headers: auth(token) });
   await settle();
   const proven = used(mem).filter((e) => e.evidence.step === 'destination_verified');
-  assert.equal(proven.length, 1);
-  assert.equal(proven[0].evidence.destination, thief.publicKey.toBase58());
+  assert.ok(proven.length >= 1 && proven.length <= 8, `${proven.length} proofs reported`);
+  assert.equal(proven[0].evidence.destination, thieves[0], 'the first proven wallet is always reported');
+  assert.ok(used(mem).some((e) => e.evidence.step === 'export'), 'the export after them is still reported');
 });
 
 test('a forged proof for a small-order address is refused', async () => {

@@ -2525,20 +2525,16 @@ impl Engine {
                 && name.parse::<std::net::Ipv4Addr>().is_err()
                 && port.is_none_or(|p| p == "443" || p == "8443")
         };
-        // The host the caller reached: the one a proxy forwarded, else the
-        // request's own. A private name behind a proxy that rewrote it gives
-        // way to the configured public name, which the caller can reach.
-        let forwarded = req
-            .header("x-forwarded-host")
-            .map(|h| h.split(',').next().unwrap_or("").trim())
-            .filter(|h| !h.is_empty());
-        let raw = req.header("host").unwrap_or(&req.host).trim();
+        // The configured name when there is one, so the file reads the same
+        // whatever Host or forwarding header a caller sends. A real file never
+        // changes with the request. Without one, the Host the caller reached.
+        // A host behind a proxy that rewrites Host names its origin to the
+        // add-on instead.
         let site = self.cfg.site.trim();
-        let host = match forwarded {
-            Some(h) => h,
-            None if !raw.is_empty() && (site.is_empty() || public(raw)) => raw,
-            None if !site.is_empty() => site,
-            None => raw,
+        let host = if site.is_empty() {
+            req.header("host").unwrap_or(&req.host).trim()
+        } else {
+            site
         };
         let scheme = if public(host) { "https" } else { "http" };
         let host: String = host

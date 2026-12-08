@@ -5465,7 +5465,7 @@ fn an_add_on_note_is_an_info_event_that_never_scores() {
 }
 
 #[test]
-fn an_add_on_origin_follows_a_proxy_and_never_names_a_private_upstream() {
+fn an_add_on_origin_never_changes_with_what_the_caller_sends() {
     let body = |site: &str, host: &str, forwarded: Option<&str>| {
         let (mut e, _) = engine(Mode::Protect, |c| c.site = site.into());
         e.extend(vec![("SERVICE_URL".into(), "{origin}/internal/v1".into())])
@@ -5478,13 +5478,18 @@ fn an_add_on_origin_follows_a_proxy_and_never_names_a_private_upstream() {
         }
         respond_body(&e.inspect(&r)).unwrap().1
     };
-    // A proxy that rewrote Host to its upstream: the public name instead.
-    assert!(body("shop.example.co.nz", "app-upstream:8080", None)
-        .contains("SERVICE_URL=https://shop.example.co.nz/internal/v1"));
-    // A proxy that says where the caller came from.
-    assert!(body("", "app-upstream:8080", Some("shop.example.co.nz"))
-        .contains("SERVICE_URL=https://shop.example.co.nz/internal/v1"));
-    // A public Host wins over the configured name.
-    assert!(body("shop.example.co.nz", "www.shop.example.co.nz", None)
-        .contains("SERVICE_URL=https://www.shop.example.co.nz/internal/v1"));
+    // A proxy that rewrote Host to its upstream: the configured name instead.
+    let site = "shop.example.co.nz";
+    let plain = body(site, "app-upstream:8080", None);
+    assert!(plain.contains("SERVICE_URL=https://shop.example.co.nz/internal/v1"));
+    // A caller that varies Host or the forwarding header gets the same file,
+    // since a real file never changes with the request.
+    assert_eq!(body(site, "www.shop.example.co.nz", None), plain);
+    assert_eq!(
+        body(site, "evil.example.net", Some("other.example.org")),
+        plain
+    );
+    // Without a configured name, a forwarding header is not trusted.
+    assert!(body("", "app-upstream:8080", Some("evil.example.net"))
+        .contains("SERVICE_URL=http://app-upstream:8080/internal/v1"));
 }

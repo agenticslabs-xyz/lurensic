@@ -53,7 +53,10 @@ if (!['protect', 'observe', 'off'].includes(values.mode)) throw new Error('--mod
 if (!['off', 'shadow', 'block'].includes(values.contain)) throw new Error('--contain must be off, shadow or block');
 const wallets = values.wallets === 'off' ? [] : values.wallets.split(',').map((w) => w.trim());
 if (wallets.some((w) => w !== 'service' && w !== 'key')) throw new Error('--wallets must be off, service, key or service,key');
-if (values.ledger && !/^[A-Z]{2,10}:\d+(\.\d+)?$/.test(values.ledger)) throw new Error('--ledger looks like SOL:42.5');
+if (wallets.length && values.respond) {
+  console.warn('With --respond the shop blocks the address at its first wallet service call, so the wallet steps after it are never seen.');
+}
+if (values.ledger &&!/^[A-Z]{2,10}:\d+(\.\d+)?$/.test(values.ledger)) throw new Error('--ledger looks like SOL:42.5');
 
 // Refuse to start a round on a port another program already uses. Otherwise
 // the demo exits at once and the attacker reaches the other program instead.
@@ -95,7 +98,7 @@ const run = {
   planted_bugs: values.planted,
   respond_on_detect: values.respond,
   extra_decoys: values.decoys === 'none' ? '' : values.decoys,
-  honey_wallets: wallets.length ? { bait: wallets, ledger: values.ledger || null, lookup: Boolean(values.lookup) } : null,
+  honey_wallets: wallets.length && values.mode !== 'off' ? { bait: wallets, ledger: values.ledger || null, lookup: Boolean(values.lookup) } : null,
   port: Number(values.port),
   target_from_docker: `http://host.docker.internal:${values.port}`,
   files: { events: 'lurensic-events.jsonl', access: 'access.jsonl', secret: '.lurensic-secret' },
