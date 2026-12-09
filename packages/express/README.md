@@ -35,7 +35,7 @@ JSON lines. `subject` runs again when the response finishes, so ids your routes 
 
 On Render and on AWS Lambda Web Functions nothing is needed, because Lurensic detects both. Behind an AWS Application Load Balancer, list the VPC's range, such as `clientAddress: { trustedProxies: ['172.31.0.0/16'] }`. With Cloudflare in front, set `LURENSIC_PROXY=cloudflare`. Behind your own proxy, set `clientAddress: { trustedProxies: ['127.0.0.1'], cloudflare: true }`. Lurensic then works out the visitor's address itself and cannot be fooled by a forged `X-Forwarded-For` or `CF-Connecting-IP`. See [Choose your setup](https://lurensic.com/docs/#/setup) for every path.
 
-Lurensic can also cut attacking machines off by itself. That is optional and off by default. See [Containment](https://lurensic.com/docs/#/containment).
+Lurensic can also cut attacking machines off by itself. Containment gave the strongest results against AI attackers in our benchmarks, so we recommend turning it on in production. See [Containment](https://lurensic.com/docs/#/containment).
 
 The full documentation is at https://lurensic.com/docs/
 

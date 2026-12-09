@@ -102,9 +102,10 @@ address and, when your `subject` function returned one, your own account id. You
 response. The fields are described in the [README](../../README.md#the-event) and the schema in
 [DESIGN.md](../DESIGN.md#8-audit-log).
 
-## Containment (optional)
+## Containment
 
-Containment is off by default. Most apps act on detections in `onDetect` instead.
+Containment cuts a machine off from the app once it trips a wire. It gave the strongest results against AI attackers
+in our benchmarks, so we recommend turning it on in production with `containment: true`.
 
 ```mermaid
 stateDiagram-v2

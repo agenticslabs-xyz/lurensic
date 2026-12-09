@@ -28,17 +28,17 @@ runs it on Node 20, 22 and 24.
 
 ## Releasing
 
-The three packages always share one version and are published together by the release workflow.
+The four packages always share one version and are published together by the release workflow.
 
-1. Set the version with `pnpm release:version 0.2.0`. It updates all three packages.
+1. Set the version with `pnpm release:version 0.2.0`. It updates all four packages.
 2. Commit, merge to `main` and wait for CI to pass.
 3. Tag the commit and push the tag with `git tag v0.2.0 && git push origin v0.2.0`.
 
 The workflow checks that the tag matches every package, runs the tests and the compatibility checks and publishes
-with pnpm, which puts out the core before the adapters. It creates a GitHub release with notes for the tag. Never
+with pnpm, which puts out the core before the adapters and the add-on. It creates a GitHub release with notes for the tag. Never
 publish with plain `npm publish`, which would ship the `workspace:^` ranges as they are.
 
-npm trusts `release.yml` in this repository as the publisher of all three packages, so the workflow needs no
+npm trusts `release.yml` in this repository as the publisher of all four packages, so the workflow needs no
 npm token. Releases from the public repository carry npm provenance. Only repository admins can push `v*` tags.
 
 ## Adding a detection rule

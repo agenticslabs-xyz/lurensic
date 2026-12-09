@@ -12,7 +12,8 @@ Instructions for AI coding agents and people changing Lurensic itself. To add Lu
 | `packages/hono` | `@agenticslabs/lurensic-hono`, the Hono middleware |
 | `examples/hono-app` | One app that runs on Node and on Cloudflare Workers, for testing hosts |
 | `packages/express` | `@agenticslabs/lurensic-express`, the Express adapter |
-| `examples/demo-shop` | The benchmark target and the attacker persona tests |
+| `packages/wallets` | `@agenticslabs/lurensic-wallets`, the honey wallets add-on. It uses only the add-on hooks, so the core holds no chain code. |
+| `examples/demo-shop` | The benchmark target and the attacker persona tests, with an optional crypto checkout |
 | `examples/agent-canary` | An agent platform with a "Secure my agent" switch, for agent canaries |
 | `benchmarks` | Published benchmark rounds with their raw logs |
 | `scripts` | The WebAssembly build, compatibility and Workers checks, releases, the benchmark round runner and report generator |
@@ -32,7 +33,8 @@ JS tests run against built packages, so `pnpm test` rebuilds the WebAssembly eng
 
 Lurensic is an engine. It detects attacks, misleads the attacker with decoys and hands each detection to the
 developer's code through `onDetect(event)`. Judge new work by whether it makes detection, deception or the event
-better. Containment, the store and the enforcers are optional extras that stay off by default and out of the main docs.
+better. Containment is off by default. The docs recommend turning it on in production. The store and the
+enforcers extend it. Add-ons are separate packages that plug in through the `extensions` option.
 
 ## Rules
 
@@ -40,8 +42,10 @@ better. Containment, the store and the enforcers are optional extras that stay o
 2. **Observe mode changes nothing.** The byte-identity test must keep passing.
 3. **No detection that needs the attacker's cooperation.** Text that asks an agent to stop is never a foundation.
 4. **No hack-back.** Nothing may attack or instruct the attacker's systems.
-5. **One implementation.** Decisions live in `lurensic-core`. Adapters and runtimes only move data.
-6. **One package to install.** Users install one package per framework. Do not add components they must install or run separately.
+5. **One implementation.** Decisions live in `lurensic-core`. Adapters and runtimes only move data. An add-on judges
+   only its own bait and reports through the engine, which scores, links, contains and logs it.
+6. **One package to install.** Users install one package per framework. Do not add components they must install or run
+   separately. Optional add-ons, such as honey wallets, are the one exception. Nothing in the core depends on them.
 7. **Tripwires must not be easy to turn against visitors.** New tripwires must be actions real visitors cannot
    take. A link, form or image that someone else made, in an email, a chat or on another site, must never contain
    the visitor who follows it. Its event must carry `request.lured`. The engine decides both in one place,

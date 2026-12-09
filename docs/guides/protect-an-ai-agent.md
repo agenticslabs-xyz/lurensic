@@ -46,6 +46,10 @@ told never to use, so a key that belongs to someone else's job reads as genuine.
 deployments differ, but every sentence it can write is in Lurensic's public code. Use it to get started. Switch to
 your own sentence for the strongest protection.
 
+With the [honey wallets](honey-wallets.md) add-on, `canaryPrompt` also adds a sentence that names the decoy wallet
+service and a token made for that agent. A call with that token is reported with `evidence.agent`. Pass
+`{ addOns: false }` to leave it out.
+
 The agent id is your own id for the agent, such as an agent id or the id of the user who owns it, from 1 to 48 bytes.
 The same secret and id always give the same canary, so there is nothing to store and every copy of your app agrees.
 Compute it each time you build the prompt. The event gives the id back in `evidence.agent`.

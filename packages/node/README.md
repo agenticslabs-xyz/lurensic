@@ -61,9 +61,10 @@ npx @agenticslabs/lurensic bait snippet              # print a role table for yo
 The package includes `consoleDestination`, `fileDestination`, `webhookDestination` (HMAC-signed), `slackDestination` (escaped, with link
 previews disabled), `callbackDestination`, `detectDestination` (behind `onDetect`) and `memoryDestination`.
 
-## Optional containment
+## Containment
 
-Most apps act on detections in `onDetect`. Lurensic can also act by itself, which is off by default.
+Lurensic can also act by itself and cut an attacking machine off from the app. Containment gave the strongest results
+against AI attackers in our benchmarks, so we recommend turning it on in production.
 
 With `containment: true`, a machine that trips a tripwire is answered by Lurensic (`verdict.action` is a
 response and `verdict.contained` is true), so an adapter must not pass the request on to the application.

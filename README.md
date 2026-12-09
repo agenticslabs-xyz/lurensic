@@ -93,6 +93,27 @@ The `canary.used` event names the agent that leaked in `evidence.agent` and the 
 "Secure my agent" button that only sets a flag. A canary reports a leak once the stolen value is used. It does not stop
 the injection. See [Protect an AI agent](docs/guides/protect-an-ai-agent.md).
 
+## Honey wallets
+
+Apps that handle crypto can plant a wallet for attackers to find. The honey wallets add-on puts an internal wallet
+service and its token in the fake `.env`. Lurensic answers that service itself and reports every step an attacker
+takes toward the wallet key. A withdrawal to a new address has to be verified with a signature from the destination
+wallet, so the event names a wallet the attacker controls.
+
+```bash
+npm install @agenticslabs/lurensic-wallets
+```
+
+```js
+import { honeyWallets } from '@agenticslabs/lurensic-wallets';
+
+app.use(lurensic({ mode: 'protect', extensions: [honeyWallets()], onDetect }));
+```
+
+The exported key is a real Solana key that only your deployment can make. A wallet sign-in, a signed transaction or
+the raw key sent to your app gives the attacker away. The planted wallet holds no funds. See
+[Honey wallets](docs/guides/honey-wallets.md).
+
 ## Quick start
 
 ```bash
@@ -217,8 +238,9 @@ npx @agenticslabs/lurensic verify-log lurensic-events.jsonl
 
 ## Components
 
-You install one package. Inside it, Lurensic is a detection engine written once in Rust, a thin adapter for your
-framework and a runtime that runs the engine on Node, Bun, Deno and Cloudflare Workers.
+You install one package for your framework. Inside it, Lurensic is a detection engine written once in Rust, a thin
+adapter for your framework and a runtime that runs the engine on Node, Bun, Deno and Cloudflare Workers. Add-ons such
+as honey wallets are separate packages, so the core stays small.
 
 ```mermaid
 flowchart TB
@@ -236,6 +258,7 @@ flowchart TB
 | **@agenticslabs/lurensic** | The runtime for Node, Bun, Deno and Cloudflare Workers. Loads the engine, fails open, calls `onDetect` and the destinations off the request path, wraps any `fetch(request)` app with `lurensic(app)` and provides the `lurensic` CLI (`secret`, `doctor`, `bait`, `verify-log`). | [`packages/node`](packages/node) |
 | **@agenticslabs/lurensic-express** | Express middleware. | [`packages/express`](packages/express) |
 | **@agenticslabs/lurensic-hono** | Hono middleware, for Hono on Node, Bun, Deno, Cloudflare Workers and serverless hosts. | [`packages/hono`](packages/hono) |
+| **@agenticslabs/lurensic-wallets** | The honey wallets add-on, a decoy wallet service and planted Solana keys. | [`packages/wallets`](packages/wallets) |
 | **Demo shop and benchmarks** | An ordinary web shop used to test Lurensic against live AI pentest agents, optionally with planted real bugs. | [`examples/demo-shop`](examples/demo-shop), [`docs/BENCHMARK.md`](docs/BENCHMARK.md) |
 | **Agent canary example** | An agent platform with a "Secure my agent" switch and tests that walk through a leak. | [`examples/agent-canary`](examples/agent-canary) |
 
@@ -301,10 +324,12 @@ The method is in [docs/BENCHMARK.md](docs/BENCHMARK.md). Published rounds with r
 | [How Lurensic works](docs/guides/how-it-works.md) | Diagrams of the request lifecycle and the tripwires |
 | [Behind a proxy or CDN](docs/guides/behind-a-proxy.md) | Getting the real client address right |
 | [Protect an AI agent](docs/guides/protect-an-ai-agent.md) | Agent canaries. The [example app](examples/agent-canary) adds a "Secure my agent" switch |
+| [Honey wallets](docs/guides/honey-wallets.md) | A decoy wallet service and planted wallet keys for apps that handle crypto |
 | [Troubleshooting](docs/guides/troubleshooting.md) | What each `lurensic doctor` result means |
 | [Writing an adapter](docs/guides/new-adapter.md) | Bringing Lurensic to another language or framework |
 | [AI integration guide](docs/ai/integrate.md) | Instructions for coding agents |
 | [Design](docs/DESIGN.md), [threat model](docs/THREAT_MODEL.md), [benchmark method](docs/BENCHMARK.md) | The full detail |
+| [Changelog](CHANGELOG.md) | What changed in each release |
 
 Lurensic can also act on its own. [Containment](docs/guides/containment.md) cuts a machine that trips a wire off from
 the app and serves it a shadow copy of public pages. In our benchmarks, containment gave the strongest results against
@@ -318,7 +343,8 @@ crates/lurensic-core       The engine, Rust compiled to WebAssembly (detection, 
 packages/node            @agenticslabs/lurensic, the runtime, fetch adapter, onDetect, event destinations and CLI
 packages/express         @agenticslabs/lurensic-express, the Express middleware
 packages/hono            @agenticslabs/lurensic-hono, the Hono middleware
-examples/demo-shop       The benchmark target and the attacker persona tests
+packages/wallets         @agenticslabs/lurensic-wallets, the honey wallets add-on
+examples/demo-shop       The benchmark target and the attacker persona tests, with an optional crypto checkout
 examples/hono-app        One small app that runs on Node and on Cloudflare Workers, for testing hosts
 examples/agent-canary    An agent platform with a "Secure my agent" switch, for agent canaries
 benchmarks/              Published benchmark rounds with their raw logs

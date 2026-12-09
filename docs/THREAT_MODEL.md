@@ -143,6 +143,20 @@ kept in that store until the containment ends. Store keys are keyed hashes, but 
 that fetched a planted file, for six hours, whether containment is on or not. `ipLogging` changes what events show, not
 what the store holds. The shadow keeps copies of public responses in memory only.
 
+### 3.7 Add-ons and honey wallets
+
+| Threat | Mitigation |
+|---|---|
+| An add-on crashes or slows the app | Every hook runs fail-open. An add-on that throws is skipped for that call and one that fails at setup is left out. The wallets add-on caps the signatures, messages, transactions and checks it tries on one request. Lookups run after the response, rate limited and with a timeout. |
+| An add-on inflates alerts | An add-on reports only `honeytoken.used`, `decoy.route` and `decoy.param`, with their normal severity and score. Its evidence is capped, sanitised and listed in `untrusted`. A detection without proof never scores, flags or contains. |
+| A crafted link makes a real visitor send the planted key, address or a signature | A use in the URL, a simple form or `Referer`, one a crafted link could cause, and a page's own same-origin script echoing its URL are reported and never contain. The address alone never contains anywhere. |
+| The wallet service shadows a real route | The service answers only under a path with a segment unique to the deployment, which nothing but the fake `.env` names. Without the planted token it answers 401, as the app does. |
+| An attacker forges a destination proof to frame another wallet | A proof needs a valid ed25519 signature by the destination over a challenge tied to that withdrawal, checked strictly. Small-order keys are rejected. |
+| An attacker proves the planted wallet as their own | A withdrawal to the planted wallet signed with the exported key is reported as `planted_key_proof`. It is never reported as an attacker wallet and is never looked up. |
+| An attacker checks the planted wallet on chain | The service never states a balance or a transfer the chain could contradict. A ledger balance appears only when the host sets one. The service labels it as the ledger's. |
+| A leaked agent token locks out the developer's own agent | Calls with an agent token report the agent in `evidence.agent` and never contain. |
+| A lookup leaks data to the RPC provider | Lookups are off by default. When on, Lurensic sends only the attacker's proven address to the RPC URL the host chose. |
+
 ## 4. Out of scope
 
 - Volumetric DDoS. Use your CDN or WAF for this.

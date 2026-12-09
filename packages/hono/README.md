@@ -42,7 +42,8 @@ For TypeScript, add `LurensicVariables` to the app's type, `new Hono<{ Variables
 - **Cloudflare Workers.** Settings come from the Worker's bindings.
 
 [Choose your setup](https://lurensic.com/docs/#/setup) has the full
-steps for each host and what each path supports. Lurensic can also cut attacking machines off by itself, which is
-optional and off by default. See [Containment](https://lurensic.com/docs/#/containment).
+steps for each host and what each path supports. Lurensic can also cut attacking machines off by itself.
+Containment gave the strongest results against AI attackers in our benchmarks, so we recommend turning it on in
+production. See [Containment](https://lurensic.com/docs/#/containment).
 
 Apache-2.0. Copyright [Agentics Labs](https://agenticslabs.xyz).
