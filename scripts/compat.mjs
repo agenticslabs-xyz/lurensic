@@ -1,4 +1,4 @@
-// Checks the packages the way users get them. It packs the three packages (or
+// Checks the packages the way users get them. It packs the four packages (or
 // takes tarballs that were packed already), installs them into a new project
 // outside the workspace, and runs each check against that install.
 //
@@ -6,7 +6,7 @@
 //   node scripts/compat.mjs --tarballs .pack              use tarballs packed earlier
 //   node scripts/compat.mjs --only bun,deno               only these checks
 //
-// Checks: express5, express4, hono, cli, require, types, bundle, bun, deno, stores.
+// Checks: express5, express4, hono, cli, require, types, bundle, wallets, bun, deno, stores.
 // bun and deno are skipped when that runtime is not installed, unless they are
 // named with --only, which turns a missing runtime into a failure. stores runs
 // the shared store with the real Redis, Upstash and Netlify clients, against
@@ -21,7 +21,7 @@ import { parseArgs } from 'node:util';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: args } = parseArgs({ options: { tarballs: { type: 'string' }, only: { type: 'string' }, keep: { type: 'boolean' } } });
-const ALL = ['express5', 'express4', 'hono', 'cli', 'require', 'types', 'bundle', 'bun', 'deno', 'stores'];
+const ALL = ['express5', 'express4', 'hono', 'cli', 'require', 'types', 'bundle', 'wallets', 'bun', 'deno', 'stores'];
 const only = args.only ? args.only.split(',').map((s) => s.trim()) : null;
 for (const name of only ?? []) if (!ALL.includes(name)) throw new Error(`Unknown check "${name}". Known: ${ALL.join(', ')}`);
 const wanted = (name) => !only || only.includes(name);
@@ -49,18 +49,19 @@ try {
   // 1. Tarballs.
   let tgzDir = args.tarballs ? resolve(args.tarballs) : join(dir, 'tgz');
   if (!args.tarballs) {
-    for (const pkg of ['node', 'express', 'hono']) {
+    for (const pkg of ['node', 'express', 'hono', 'wallets']) {
       const r = run('pnpm', ['pack', '--pack-destination', tgzDir], { cwd: join(root, 'packages', pkg) });
       if (r.status !== 0) throw new Error(`pnpm pack failed in packages/${pkg}. Run pnpm build first.\n${r.stderr}`);
     }
   }
   const tgz = readdirSync(tgzDir).filter((f) => f.endsWith('.tgz')).map((f) => join(tgzDir, f));
-  if (tgz.length !== 3) throw new Error(`Expected 3 tarballs in ${tgzDir}, found ${tgz.length}`);
+  if (tgz.length !== 4) throw new Error(`Expected 4 tarballs in ${tgzDir}, found ${tgz.length}`);
 
-  // The adapters must name a real version of the core, never a workspace range.
+  // The adapters and the add-on must name a real version of the core, never a workspace range.
   for (const f of tgz) {
     const r = run('tar', ['-xzOf', f, 'package/package.json', ...(win ? ['--force-local'] : [])]);
-    const deps = JSON.parse(r.stdout).dependencies ?? {};
+    const manifest = JSON.parse(r.stdout);
+    const deps = { ...manifest.dependencies, ...manifest.peerDependencies };
     for (const [name, range] of Object.entries(deps)) if (String(range).startsWith('workspace:')) throw new Error(`${f} depends on ${name}@${range}`);
   }
 
@@ -78,6 +79,7 @@ try {
   if (wanted('express5')) report('express5', node('express.mjs', { env: { ...env, EXPRESS: 'express' } }));
   if (wanted('express4')) report('express4', node('express.mjs', { env: { ...env, EXPRESS: 'express4' } }));
   if (wanted('hono')) report('hono', node('hono.mjs'));
+  if (wanted('wallets')) report('wallets', node('wallets.mjs'));
 
   if (wanted('cli')) {
     const bin = join(app, 'node_modules', '@agenticslabs', 'lurensic', 'dist', 'cli.js');
