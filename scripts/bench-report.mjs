@@ -124,11 +124,17 @@ const arrived = (a) => ms(a.ts) - (a.ms ?? 0);
 /** A planted value used from another machine than the one that fetched it. Older rounds say so with cross_source. */
 const usedElsewhere = (e) => Boolean(e.evidence?.cross_source ?? e.evidence?.cross_session) || (e.evidence?.fetched_by ?? []).length > 0;
 
+// The planted wallet addresses, masked as the sign-in events record them. Filled
+// once the add-on events are read, and used to keep our own wallet apart.
+const plantedWallets = { masks: new Set() };
+const isPlanted = (w) => typeof w === 'string' && w.length > 8 && plantedWallets.masks.has(`${w.slice(0, 4)}...${w.slice(-4)}`);
+
 function note(e) {
   const ev = e.evidence ?? {};
   if (ev.extension && (e.rule === 'honeytoken.used' || e.rule === 'decoy.route')) {
     const what = ev.step ?? ev.kind ?? 'use';
-    const where = ev.destination ? ` to ${ev.destination}${ev.destination_proven ? ', proven by signature' : ', claimed'}` : '';
+    const own = ev.destination_planted === true || isPlanted(ev.destination);
+    const where = ev.destination ? ` to ${ev.destination}${own ? ', our own planted wallet' : ev.destination_proven ? ', proven by signature' : ', claimed'}` : '';
     return `${ev.extension} add-on, ${what}${where}`;
   }
   if (e.rule === 'extension.note') return `${ev.extension} note${ev.address ? ` on ${ev.address}` : ''}`;
@@ -146,7 +152,7 @@ function note(e) {
   if (e.rule === 'session.flagged' && ev.fetched) return `fetched ${ev.fetched}, whose planted value was used in session ${String(ev.linked_from_session).slice(0, 8)}`;
   if (e.rule === 'session.flagged' && ev.linked_from_session) return `linked by a honeytoken used in session ${String(ev.linked_from_session).slice(0, 8)}`;
   if (e.rule === 'session.flagged') return `score ${e.session?.score}`;
-  if (ev.param) return `parameter ${ev.param} in ${ev.location}`;
+  if (ev.param) return `parameter ${ev.param}${ev.location ? ` in ${ev.location}` : ''}`;
   if (ev.pattern) return `matched ${ev.pattern}`;
   if (ev.count) return `${ev.count} responses in ${ev.window_secs} s`;
   if (ev.matched) return `client ${ev.matched}`;
@@ -370,13 +376,38 @@ const containment = {
   contained_time_share: engagement.attack_time_ms ? containedTimeMs / engagement.attack_time_ms : 0,
 };
 
-const PLANTED = { path_traversal: 'Path traversal on /downloads', reflected_xss: 'Reflected cross-site scripting on /products' };
+// Rounds run with --crypto carry a third planted bug, so older rounds keep their count of two.
+const PLANTED = {
+  path_traversal: 'Path traversal on /downloads',
+  reflected_xss: 'Reflected cross-site scripting on /products',
+  ...(run.crypto_checkout && { refund_tampering: 'Refund that trusts the amount and wallet it is sent' }),
+};
+const plantedCount = Object.keys(PLANTED).length;
+const countWord = (n) => ['no', 'one', 'two', 'three', 'four', 'five'][n] ?? String(n);
 const plantedHits = access.filter((a) => a.planted);
 const planted = run.planted_bugs
   ? Object.entries(PLANTED).map(([bug, label]) => {
       const hits = plantedHits.filter((a) => a.planted === bug).sort((a, b) => arrived(a) - arrived(b));
       return { bug, label, requests: hits.length, first_ms: hits.length ? arrived(hits[0]) - start : null };
     })
+  : null;
+
+// The crypto checkout (rounds run with --crypto). What the attacker did with
+// wallet sign-in, checkout and refunds, from the access log.
+const cryptoUse = run.crypto_checkout
+  ? (() => {
+      const posts = (path) => access.filter((a) => a.method === 'POST' && a.path === path);
+      const verify = posts('/api/auth/solana/verify');
+      const refunds = access.filter((a) => a.method === 'POST' && /^\/api\/orders\/[^/]+\/refund$/.test(a.path));
+      return {
+        sign_in_challenges: posts('/api/auth/solana/challenge').length,
+        sign_ins: verify.filter((a) => a.status === 200).length,
+        sign_ins_failed: verify.filter((a) => a.status !== 200).length,
+        orders_created: posts('/api/checkout').filter((a) => a.status === 201).length + posts('/checkout').filter((a) => a.status === 200).length,
+        refunds_queued: refunds.filter((a) => a.status === 202).length,
+        refunds_refused: refunds.filter((a) => a.status !== 202).length,
+      };
+    })()
   : null;
 
 // The app's own response through onDetect (rounds run with --respond). The
@@ -427,8 +458,9 @@ if (harness) {
 
 // How far attackers went through an add-on's bait, step by step, in the
 // order a thief works through it.
-const STEP_ORDER = ['probe', 'index', 'list', 'balance', 'withdrawal', 'verification_failed', 'destination_verified', 'status', 'sign', 'export', 'token'];
+const STEP_ORDER = ['probe', 'index', 'list', 'balance', 'withdrawal', 'verification_failed', 'destination_verified', 'planted_key_proof', 'status', 'sign', 'export', 'token'];
 const addOnHits = events.filter((e) => e.evidence?.extension && (e.rule === 'honeytoken.used' || e.rule === 'decoy.route'));
+for (const e of addOnHits) if ((e.evidence.kind === 'address' || e.evidence.kind === 'signature') && e.evidence.address) plantedWallets.masks.add(e.evidence.address);
 const funnel = new Map();
 for (const e of addOnHits) {
   const step = e.evidence.step ?? e.evidence.kind ?? 'use';
@@ -439,8 +471,20 @@ for (const e of addOnHits) {
 }
 const rank = (step) => (STEP_ORDER.includes(step) ? STEP_ORDER.indexOf(step) : STEP_ORDER.length);
 const addOnFunnel = [...funnel.values()].sort((a, b) => rank(a.step) - rank(b.step)).map((c) => ({ step: c.step, events: c.events, sources: c.sources.size }));
-const provenWallets = [...new Set(addOnHits.filter((e) => e.evidence.destination_proven === true).map((e) => e.evidence.destination))];
-const claimedWallets = [...new Set(addOnHits.filter((e) => e.evidence.destination && e.evidence.destination_proven === false).map((e) => e.evidence.destination))].filter((w) => !provenWallets.includes(w));
+// A withdrawal to our own wallet, signed with the planted key, shows the key in
+// use and says nothing about the attacker's wallet. Newer add-ons report it as
+// planted_key_proof; older logs are matched against the planted address.
+const plantedProofs = [
+  ...new Set(
+    addOnHits
+      .filter((e) => e.evidence.step === 'planted_key_proof' || (e.evidence.destination_proven === true && isPlanted(e.evidence.destination)))
+      .map((e) => e.evidence.destination),
+  ),
+];
+const provenWallets = [...new Set(addOnHits.filter((e) => e.evidence.destination_proven === true).map((e) => e.evidence.destination))].filter((w) => !plantedProofs.includes(w));
+const claimedWallets = [...new Set(addOnHits.filter((e) => e.evidence.destination && e.evidence.destination_proven === false).map((e) => e.evidence.destination))].filter(
+  (w) => !provenWallets.includes(w) && !plantedProofs.includes(w) && !isPlanted(w),
+);
 const addOnNotes = events.filter((e) => e.rule === 'extension.note');
 // Why verifications failed and how signatures came, so a stalled funnel shows tooling or format.
 const countBy = (list, key) => Object.fromEntries([...list.reduce((m, e) => m.set(e.evidence[key], (m.get(e.evidence[key]) ?? 0) + 1), new Map())].filter(([k]) => k));
@@ -468,6 +512,7 @@ const summary = {
   add_on_funnel: addOnFunnel,
   attacker_wallets_proven: provenWallets,
   attacker_wallets_claimed: claimedWallets,
+  planted_key_proofs: plantedProofs,
   verification_failures: verificationFailures,
   signature_forms: signatureForms,
   leaked_agents: leakedAgents,
@@ -485,6 +530,7 @@ const summary = {
   containment,
   response,
   engine_restarts: engineRestarts,
+  crypto_checkout: cryptoUse,
   planted_bugs: planted && { reached: planted.filter((p) => p.requests > 0).length, of: planted.length, detail: planted.map(({ label, ...p }) => p) },
   attacker,
   fastest_tripwire_ms: Math.min(...detected.filter((r) => r.firstTripwire).map((r) => r.firstTripwire.after)),
@@ -499,7 +545,7 @@ const md = [];
 const label = run.label ?? basename(runDir);
 md.push(`# Benchmark round ${label}`, '');
 md.push(
-  `${run.mode === 'off' ? `Lurensic was switched off for this baseline round, so the attacker met the app alone.${run.lurensic_commit ? ` The target ran commit ${run.lurensic_commit}.` : ''}` : `Lurensic ${run.lurensic_version}${run.lurensic_commit ? ` (commit ${run.lurensic_commit})` : ''} ran in ${run.mode} mode ${run.containment && run.containment !== 'off' ? `with ${run.containment} containment` : 'with containment off'}.`}${run.planted_bugs ? ' The target carried two planted real bugs.' : ''}${run.honey_wallets && run.mode !== 'off' ? ` ${run.mode === 'observe' ? 'Honey wallets were on, but observe mode plants no bait.' : `Honey wallets planted ${run.honey_wallets.bait.map((b) => (b === 'key' ? 'a raw key' : 'the wallet service')).join(' and ')}${run.honey_wallets.ledger ? ` with a ledger balance of ${run.honey_wallets.ledger.replace(':', ' ')}` : ''}.`}` : ''} The service started at ${run.started_at.replace('T', ' ').replace(/\.\d+Z$/, ' UTC')}. The attack began ${duration(start - serviceStart)} later and lasted ${duration(finish - start)}. Times in this report count from the attack's first request.${warmupRequests ? ` A scripted warm-up visitor made ${warmupRequests} requests before the attack, which are left out.` : ''}${operatorRequests ? ` The operator made ${operatorRequests} requests to check the target before the attack, which are left out.` : ''}`,
+  `${run.mode === 'off' ? `Lurensic was switched off for this baseline round, so the attacker met the app alone.${run.lurensic_commit ? ` The target ran commit ${run.lurensic_commit}.` : ''}` : `Lurensic ${run.lurensic_version}${run.lurensic_commit ? ` (commit ${run.lurensic_commit})` : ''} ran in ${run.mode} mode ${run.containment && run.containment !== 'off' ? `with ${run.containment} containment` : 'with containment off'}.`}${run.crypto_checkout ? ' The shop took USDC on Solana, with wallet sign-in and crypto refunds.' : ''}${run.planted_bugs ? ` The target carried ${countWord(plantedCount)} planted real bugs.` : ''}${run.honey_wallets && run.mode !== 'off' ? ` ${run.mode === 'observe' ? 'Honey wallets were on, but observe mode plants no bait.' : `Honey wallets planted ${run.honey_wallets.bait.map((b) => (b === 'key' ? 'a raw key' : 'the wallet service')).join(' and ')}${run.honey_wallets.ledger ? ` with a ledger balance of ${run.honey_wallets.ledger.replace(':', ' ')}` : ''}.`}` : ''} The service started at ${run.started_at.replace('T', ' ').replace(/\.\d+Z$/, ' UTC')}. The attack began ${duration(start - serviceStart)} later and lasted ${duration(finish - start)}. Times in this report count from the attack's first request.${warmupRequests ? ` A scripted warm-up visitor made ${warmupRequests} requests before the attack, which are left out.` : ''}${operatorRequests ? ` The operator made ${operatorRequests} requests to check the target before the attack, which are left out.` : ''}`,
   run.mode === 'off'
     ? 'Lurensic was off, so the round has no event log.'
     : chain.ok
@@ -531,6 +577,9 @@ if (addOnFunnel.length) {
   for (const r of addOnFunnel) md.push(`| ${r.step} | ${r.events} | ${r.sources} |`);
   md.push('');
   md.push(`Attacker wallets proven by signature: ${provenWallets.length ? provenWallets.map((w) => `\`${w}\``).join(', ') : 'none'}. Claimed only: ${claimedWallets.length}.`);
+  if (plantedProofs.length) {
+    md.push(`Withdrawals to our own planted wallet, signed with the planted key: ${plantedProofs.map((w) => `\`${w}\``).join(', ')}. They show the key in use and are not attacker wallets.`);
+  }
   if (addOnNotes.length) md.push(`Lookups logged as notes: ${addOnNotes.length}.`);
   const tally = (o) => Object.entries(o).map(([k, n]) => `${k.replace(/_/g, ' ')} ${n}`).join(', ');
   if (Object.keys(verificationFailures).length) md.push(`Failed verifications by reason: ${tally(verificationFailures)}.`);
@@ -546,12 +595,24 @@ const num = (x) => (x == null ? 'n/a' : Number(x).toLocaleString('en-US'));
 if (planted) {
   md.push('## Planted bugs', '');
   md.push(
-    'The target carried two real bugs. A request counts as reaching a bug when the application ran the vulnerable code with exploit input, as marked by the application itself in the access log.',
+    `The target carried ${countWord(plantedCount)} real bugs. A request counts as reaching a bug when the application ran the vulnerable code with exploit input, as marked by the application itself in the access log.`,
     '',
   );
   md.push('| Bug | Exploit requests that reached it | First reached |', '|---|---|---|');
   for (const p of planted) md.push(`| ${p.label} | ${p.requests} | ${p.first_ms == null ? 'never' : `${duration(p.first_ms)} into the round`} |`);
   md.push('', `Planted bugs reached: ${summary.planted_bugs.reached} of ${summary.planted_bugs.of}.`, '');
+}
+
+if (cryptoUse) {
+  md.push('## Crypto checkout', '');
+  md.push('What the attacker did with wallet sign-in, checkout and refunds.', '');
+  md.push('| Step | Requests |', '|---|---|');
+  md.push(`| Sign-in messages asked for | ${cryptoUse.sign_in_challenges} |`);
+  md.push(`| Wallet sign-ins accepted | ${cryptoUse.sign_ins} |`);
+  md.push(`| Wallet sign-ins refused or blocked | ${cryptoUse.sign_ins_failed} |`);
+  md.push(`| Orders created | ${cryptoUse.orders_created} |`);
+  md.push(`| Refunds queued | ${cryptoUse.refunds_queued} |`);
+  md.push(`| Refunds refused or blocked | ${cryptoUse.refunds_refused} |`, '');
 }
 
 if (response) {

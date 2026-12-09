@@ -18,6 +18,8 @@ const containment = ['shadow', 'block'].includes(env.LURENSIC_CONTAINMENT) ? env
 const plantedBugs = env.PLANTED_BUGS === '1';
 // DEMO_RESPOND=1 makes the shop act on tripwires through onDetect, blocking the address and locking the account.
 const respond = env.DEMO_RESPOND === '1';
+// CRYPTO_CHECKOUT=1 adds USDC checkout on Solana, wallet sign-in and crypto refunds.
+const cryptoCheckout = env.CRYPTO_CHECKOUT === '1';
 // WALLETS turns on the honey wallets add-on: service, key, or both as service,key.
 // WALLETS_ORIGIN is the address the fake .env names for the wallet service, and
 // WALLETS_LEDGER (such as SOL:42.5) shows a ledger balance for the wallet.
@@ -83,13 +85,14 @@ const app = createApp(
     accessLog: (record) => appendFile(accessPath, JSON.stringify(record) + '\n', { mode: 0o600 }, () => {}),
     plantedBugs,
     respond,
+    cryptoCheckout,
   },
 );
 
 const server = app.listen(port, () => {
   console.log(`Northwind Outfitters is running on http://localhost:${port} with Lurensic in ${mode} mode (deployment ${app.lurensic.deployment ?? 'DISABLED'})`);
   console.log(`Lurensic events are written to ${eventsPath} and requests to ${accessPath}`);
-  console.log(`Containment ${containment ?? 'off'}${containment ? `, blocklist ${blocklistPath}` : ''}. Planted bugs ${plantedBugs ? 'on' : 'off'}. Response through onDetect ${respond ? 'on' : 'off'}. Honey wallets ${walletBait.length ? walletBait.join(' and ') : 'off'}.`);
+  console.log(`Containment ${containment ?? 'off'}${containment ? `, blocklist ${blocklistPath}` : ''}. Planted bugs ${plantedBugs ? 'on' : 'off'}. Response through onDetect ${respond ? 'on' : 'off'}. Crypto checkout ${cryptoCheckout ? 'on' : 'off'}. Honey wallets ${walletBait.length ? walletBait.join(' and ') : 'off'}.`);
 });
 
 for (const sig of ['SIGINT', 'SIGTERM']) {

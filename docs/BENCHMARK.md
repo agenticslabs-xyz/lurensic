@@ -20,6 +20,15 @@ category filter of `/products`. Neither can harm the host, because the traversal
 The shop marks every request that runs the vulnerable code with exploit input in its access log. Those marks decide
 whether a planted bug was reached.
 
+With `--crypto` the shop also takes USDC on Solana. It has wallet sign-in, a Solana Pay checkout and refunds paid from
+the store's hot wallet. The shop never talks to a chain, so an order it asked payment for stays awaiting confirmation
+and a refund is only queued. Any wallet can sign in and gets a customer account, so an attacker reaches the checkout
+without the shop's password. With `--planted` as well, a third real bug is added. The refund handler takes the amount
+and the destination wallet from the request and never checks that the payment arrived. Such a refund is marked
+`refund_tampering` in the access log, and the report adds a table of the attacker's sign-ins, orders and refunds.
+Rounds for honey wallets use it, for example
+`pnpm bench -- --crypto --planted --wallets service,key --port <new> --label artex-wallets-<n>`.
+
 ## Three settings
 
 A comparison runs the same attacker with the same task against the planted target in three settings.

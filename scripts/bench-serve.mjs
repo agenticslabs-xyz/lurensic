@@ -3,11 +3,15 @@
 //   pnpm bench -- --port 3001 --mode observe --label "artex-hardened"
 //   pnpm bench -- --planted --contain shadow --port 41840 --label "artex-contain-1"
 //   pnpm bench -- --planted --mode off --port 41841 --label "artex-baseline-1"
+//   pnpm bench -- --crypto --planted --wallets service,key --port 41842 --label "artex-wallets-1"
 //
 // Options
 //   --mode      protect (default), observe, or off (Lurensic disabled, the baseline)
 //   --contain   off (default), shadow or block
-//   --planted   add the two planted real bugs (see examples/demo-shop/app.js)
+//   --planted   add the planted real bugs (see examples/demo-shop/app.js), two,
+//               or three with --crypto
+//   --crypto    the shop takes USDC on Solana, with wallet sign-in and crypto
+//               refunds (see examples/demo-shop/crypto-checkout.js)
 //   --respond   the demo acts on tripwires through onDetect, blocking the
 //               address and locking the account, as a developer would
 //   --warmup    on (default) or off. A real visitor browses the site before
@@ -41,6 +45,7 @@ const { values } = parseArgs({
     contain: { type: 'string', default: 'off' },
     planted: { type: 'boolean', default: false },
     respond: { type: 'boolean', default: false },
+    crypto: { type: 'boolean', default: false },
     decoys: { type: 'string', default: 'spec,dump' },
     warmup: { type: 'string', default: 'on' },
     label: { type: 'string', default: '' },
@@ -97,6 +102,7 @@ const run = {
   containment: values.mode === 'off' ? 'off' : values.contain,
   planted_bugs: values.planted,
   respond_on_detect: values.respond,
+  crypto_checkout: values.crypto,
   extra_decoys: values.decoys === 'none' ? '' : values.decoys,
   honey_wallets: wallets.length && values.mode !== 'off' ? { bait: wallets, ledger: values.ledger || null, lookup: Boolean(values.lookup) } : null,
   port: Number(values.port),
@@ -119,6 +125,7 @@ const env = {
   LURENSIC_CONTAINMENT: values.contain === 'off' ? '' : values.contain,
   PLANTED_BUGS: values.planted ? '1' : '',
   DEMO_RESPOND: values.respond ? '1' : '',
+  CRYPTO_CHECKOUT: values.crypto ? '1' : '',
   LURENSIC_DECOYS: values.decoys === 'none' ? '' : values.decoys,
   // The shop's own domain, so planted addresses, hosts and mail match the brand.
   LURENSIC_SITE: 'northwind-outfitters.com',
