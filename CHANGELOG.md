@@ -96,6 +96,9 @@ GitHub release for each version links the pull requests.
 ### Added
 
 - Agent canaries, fake credentials in an AI agent's prompt that report a prompt injection leak as `canary.used`.
+- Secret rotation with `previousSecret` or `LURENSIC_SECRET_PREVIOUS`. Bait from the old secret is still caught.
+- A used key names the machines that fetched its file, which are flagged and contained with the sender.
+- Decoys answer with your app's own timing and headers.
 - Bait that gives nothing away to an attacker who has read Lurensic's code.
 
 ## 0.1.1 (2026-11-26)

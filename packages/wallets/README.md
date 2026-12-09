@@ -31,15 +31,15 @@ The add-on works with every Lurensic package, `@agenticslabs/lurensic-express`, 
 - **Attacker wallets, proven.** A withdrawal to a new address must be verified with a signature from the destination
   wallet. The event names that wallet with `destination_proven: true`. Set `lookup: { rpc }` to log what the chain
   shows about it, such as who funded it.
-- **A key that gives the attacker away.** The exported key is a real Solana key that only your deployment can make. A
+- **A key only an attacker holds.** The exported key is a real Solana key that only your deployment can make. A
   wallet sign-in, a signed transaction or the raw key sent to your app is reported. With containment on, the sender
   is contained.
 - **AI agents.** With agent canaries, `canaryPrompt` also names the service and a token made for that agent, so a
   stolen prompt that is put to use names the agent that leaked.
 - **Safe for real visitors.** Real visitors never hold the token or the key. A crafted link that carries them is
   reported and never contains the visitor.
-- **Nothing stored, nothing on chain.** The wallets and tokens come from `LURENSIC_SECRET`, so every instance of your
-  app plants the same ones. The planted wallet holds no funds.
+- **No storage and no funds.** The wallets and tokens come from `LURENSIC_SECRET`, so every instance of your app
+  plants the same ones without storing anything. The planted wallet holds no funds.
 
 The full guide is at https://lurensic.com/docs/#/wallets
 

@@ -111,7 +111,7 @@ app.use(lurensic({ mode: 'protect', extensions: [honeyWallets()], onDetect }));
 ```
 
 The exported key is a real Solana key that only your deployment can make. A wallet sign-in, a signed transaction or
-the raw key sent to your app gives the attacker away. The planted wallet holds no funds. See
+the raw key sent to your app is reported as an attack. The planted wallet holds no funds. See
 [Honey wallets](docs/guides/honey-wallets.md).
 
 ## Quick start

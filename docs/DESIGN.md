@@ -407,6 +407,8 @@ a broken body are found as well. `request.absolute_target` fires when the reques
 handles the request exactly like one for the path alone, as the server's router does.
 
 Info level rules add to the score but never produce a standalone event. They appear in the `session.flagged` summary.
+The one info event is `extension.note`, of type `extension`, which an add-on writes for something it learned that is
+not a detection.
 
 ## 6. Deception (protect mode)
 

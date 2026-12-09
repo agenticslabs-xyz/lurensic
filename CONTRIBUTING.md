@@ -39,7 +39,9 @@ with pnpm, which puts out the core before the adapters and the add-on. It create
 publish with plain `npm publish`, which would ship the `workspace:^` ranges as they are.
 
 npm trusts `release.yml` in this repository as the publisher of all four packages, so the workflow needs no
-npm token. Releases from the public repository carry npm provenance. Only repository admins can push `v*` tags.
+npm token. npm can only trust a publisher for a package that already exists. A new package is published once by hand
+with `pnpm publish --access public` from its folder, then `release.yml` is added as its trusted publisher on npmjs.com.
+The workflow publishes only versions that are not on npm yet. Releases from the public repository carry npm provenance. Only repository admins can push `v*` tags.
 
 ## Adding a detection rule
 

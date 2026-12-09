@@ -15,7 +15,8 @@ export interface LurensicEvent {
   deployment: string;
   instance: string;
   mode: Mode;
-  type: 'detection' | 'session' | 'system';
+  /** `extension` is an add-on's note, such as a wallet lookup. It is info severity and never a detection. */
+  type: 'detection' | 'session' | 'system' | 'extension';
   /** Rule id, e.g. `honeytoken.used`, `canary.used`, `payload.sqli`, `session.flagged`. */
   rule: string;
   title: string;

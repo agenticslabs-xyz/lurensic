@@ -105,7 +105,7 @@ fake `.env` names that path.
     "chain": "solana",
     "kind": "service_token",
     "step": "destination_verified",
-    "destination": "FHhQbhA1wHvYQ1GgaKeXiQCrUod8zW5nQWKBzdGqwvKe",
+    "destination": "5WnDKkJKLN9bLvDhkKF9UDQo3dUeK9T66WQ8bmkDCAUf",
     "destination_proven": true,
     "planted_in": "/.env",
     "location": "header"
@@ -119,7 +119,8 @@ last four characters.
 ## Look up the attacker's wallet
 
 With `lookup.rpc` set, Lurensic looks up each wallet an attacker proved, after the request has been answered. The
-result is an `extension.note` event with `evidence.about: "attacker_wallet"`.
+result is an `extension.note` event with `evidence.about: "attacker_wallet"`. Notes are info events of type
+`extension`. `fileDestination` writes them by default. To receive them in `onDetect` too, set `detectSeverity: 'info'`.
 
 ```js
 honeyWallets({ lookup: { rpc: process.env.SOLANA_RPC_URL } })
