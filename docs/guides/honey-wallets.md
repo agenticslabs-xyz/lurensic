@@ -1,13 +1,12 @@
 # Honey wallets
 
 An attacker who breaks into an app that handles crypto goes looking for wallet keys. Honey wallets give them one to
-find. The add-on plants a decoy wallet service and a Solana wallet in the fake `.env` that Lurensic serves. Nobody but
-an attacker reads that file, so every call to the service and every use of the wallet is reported. When the attacker
+find. The add-on plants a decoy wallet service in the fake `.env` that Lurensic serves. Nobody but an attacker reads
+that file, so every call to the service and every use of the wallet is reported. When the attacker
 tries to withdraw, the service asks them to prove they control the destination wallet. Lurensic then logs the
 attacker's own wallet address, checked by signature.
 
-Honey wallets ship as their own package, `@agenticslabs/lurensic-wallets`, from version 0.7.0. The core packages stay
-free of chain code.
+Honey wallets ship as their own package, `@agenticslabs/lurensic-wallets`, from version 0.7.0.
 
 ## How it works
 
@@ -21,8 +20,8 @@ free of chain code.
    attacker to sign with the destination wallet. A valid signature proves the attacker controls that wallet. The event
    names it in `evidence.destination` with `destination_proven: true`.
 4. **The key.** The exported key is a real Solana key that only your deployment can make. Lurensic recognises it
-   anywhere on your site. A wallet sign-in, a signed transaction or the raw key in a request is reported and contains
-   the sender.
+   anywhere on your site. A wallet sign-in, a signed transaction or the raw key in a request is reported. With
+   containment on, the sender is contained.
 
 The service never reports a balance or a transfer the chain could contradict. A withdrawal moves through
 `awaiting_destination_verification`, `pending_approval`, `approved` and `held_for_review`. A signing request waits for
