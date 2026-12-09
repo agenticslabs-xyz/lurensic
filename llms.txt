@@ -18,6 +18,7 @@ with `npx @agenticslabs/lurensic doctor --json`.
 - [Troubleshooting](docs/guides/troubleshooting.md): every doctor result and its fix
 - [Protect an AI agent](docs/guides/protect-an-ai-agent.md): agent canaries that report a prompt injection leak (step 9 of the integration guide)
 - [Agent canary example](examples/agent-canary): an agent platform with a "Secure my agent" switch and tests that walk through a leak
+- [Honey wallets](docs/guides/honey-wallets.md): a decoy wallet service and planted Solana keys for apps that handle crypto (step 10 of the integration guide)
 
 ## Concepts
 
@@ -31,10 +32,12 @@ with `npx @agenticslabs/lurensic doctor --json`.
 - [Writing an adapter](docs/guides/new-adapter.md): the contract for new languages and frameworks
 - [Express package](packages/express/README.md)
 - [Node package](packages/node/README.md)
+- [Honey wallets package](packages/wallets/README.md)
+- [Changelog](CHANGELOG.md): what changed in each release
 
 ## Optional
 
-- [Containment and enforcement](docs/guides/containment.md): optional, off by default. Lurensic cuts attacking machines off by itself
+- [Containment and enforcement](docs/guides/containment.md): recommended in production. Lurensic cuts attacking machines off by itself
 - [Blocking at your firewall or CDN](docs/guides/firewall.md): optional recipes for contained machines
 - [Benchmark method](docs/BENCHMARK.md): how Lurensic is tested against live AI pentest agents
 - [Contributing](CONTRIBUTING.md)

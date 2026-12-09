@@ -50,7 +50,10 @@ import type {
   CanaryPromptOptions,
   ContainedMachine,
   Enforcer,
+  ExtensionContext,
+  ExtensionDetection,
   HttpRequest,
+  LurensicExtension,
   LurensicOptions,
   LurensicStats,
   Mode,
@@ -118,6 +121,14 @@ interface CoreInspection {
   fetched?: FetchRecord;
   unlisted_proxy?: string;
 }
+
+interface CoreReport {
+  contain: CoreEntry[];
+  events: string[];
+}
+
+/** The most add-ons one instance runs. */
+const MAX_EXTENSIONS = 8;
 
 const machine = (e: CoreEntry): ContainedMachine => ({
   source: e.source,
@@ -367,6 +378,14 @@ export class Lurensic {
    * an attacker who triggers the error is not released.
    */
   private readonly containedCopy = new Map<string, ContainedMachine>();
+  /** Add-ons that started. One that fails to start is dropped. */
+  private extensions: LurensicExtension[] = [];
+  /** Lines the add-ons put in the fake `.env`. Set at the first start and given to every rebuilt engine. */
+  private extEnv: Array<[string, string]> | null = null;
+  private extStarted = false;
+  private readonly extWarned = new Map<string, number>();
+  /** Add-on background work, such as lookups, that `flush` waits for. */
+  private readonly extWork = new Set<Promise<unknown>>();
   private lastFaultWarn = 0;
   private learned401 = false;
   private readonly enforcement: EnforcerPipeline;
@@ -397,6 +416,9 @@ export class Lurensic {
     this.mode = options.mode ?? (envMode === 'protect' || envMode === 'observe' ? envMode : 'observe');
     this.maxBodyBytes = options.maxBodyBytes ?? 128 * 1024;
     this.instanceId = options.instanceId ?? randomHex(6);
+    this.extensions = (options.extensions ?? [])
+      .filter((x) => x && typeof x.name === 'string' && x.name.length > 0)
+      .slice(0, MAX_EXTENSIONS);
     // `sinks` is the name before 0.4.0.
     const destinations = [...(options.destinations ?? options.sinks ?? [consoleDestination()])];
     if (typeof options.onDetect === 'function') destinations.push(detectDestination(options.onDetect, options.detectSeverity));
@@ -499,10 +521,12 @@ export class Lurensic {
       const containment = options.containment
         ? `Containment is on and answers with ${(options.containment === true ? undefined : options.containment.action) ?? 'shadow'}.`
         : 'Containment is off.';
+      // Add-ons that failed to start were left out during boot and are not named.
+      const addOns = this.extensions.length ? ` Add-ons: ${this.extensions.map((e) => e.name.slice(0, 32)).join(', ')}.` : '';
       try {
         info?.(
           `[lurensic] Lurensic ${PACKAGE_VERSION} (build ${BUILD_ID}) started in ${this.mode} mode. ` +
-            `${describeClientAddress(address)} ${containment}`,
+            `${describeClientAddress(address)} ${containment}${addOns}`,
         );
       } catch {
         /* never throw from logging */
@@ -528,12 +552,150 @@ export class Lurensic {
     this.learned401 = false; // a rebuilt core starts without the app's 401 body
     this.deploymentId = res.deployment;
     this.pipeline.push(res.events);
+    if (this.extEnv === null) {
+      this.extEnv = this.startExtensions(core);
+      this.extStarted = true;
+      if (this.extEnv.length && this.mode === 'observe') {
+        this.warn(
+          '[lurensic] Add-ons plant their bait in the fake .env, which Lurensic serves in protect mode only. ' +
+            'In observe mode they still report their bait if it is used, but nothing plants it. Set mode to protect to plant it.',
+        );
+      }
+    }
+    if (this.extEnv.length) {
+      try {
+        core.call('extend', { env: this.extEnv });
+      } catch (err) {
+        this.extEnv = [];
+        this.warn(`[lurensic] The add-ons' lines for the fake .env were refused and left out. ${(err as Error)?.message ?? err}`);
+      }
+    }
     const now = Date.now();
     const entries = [...this.containedCopy.values()]
       .filter((m) => m.until > now)
       .map((m) => ({ source: m.source, target: m.target, reason: m.reason, since_ms: m.since, until_ms: m.until }));
     if (entries.length) core.call('restore', { entries, now_ms: now });
     this.core = core;
+  }
+
+  /** Runs each add-on's setup once. Returns the lines they add to the fake `.env`. */
+  private startExtensions(core: Core): Array<[string, string]> {
+    const env: Array<[string, string]> = [];
+    const started: LurensicExtension[] = [];
+    for (const ext of this.extensions) {
+      try {
+        const out = ext.setup?.(this.extensionContext(ext, core));
+        for (const line of out?.env ?? []) env.push([String(line[0]), String(line[1])]);
+        started.push(ext);
+      } catch (err) {
+        this.warn(`[lurensic] The ${ext.name.slice(0, 32)} add-on failed to start and is left out. ${(err as Error)?.message ?? err}`);
+      }
+    }
+    this.extensions = started;
+    return env;
+  }
+
+  private extensionContext(ext: LurensicExtension, first: Core): ExtensionContext {
+    return {
+      derive: (label) => {
+        // During setup the engine is not live yet. Afterwards a dropped engine
+        // is rebuilt first, and a disabled one throws.
+        const core = this.core ?? (this.extStarted ? this.live() : first);
+        if (!core) throw new Error('Lurensic is not running.');
+        return core.call<{ value: string; previous: string | null }>('derive', { label });
+      },
+      report: (d) => {
+        const core = this.live();
+        if (!core) return;
+        try {
+          this.extReport(core, ext, d);
+        } catch (err) {
+          this.fault(err);
+        }
+      },
+      warn: (m) => this.extWarn(ext, m),
+      note: (evidence, req) => {
+        const core = this.live();
+        if (!core) return;
+        try {
+          const r = core.call<{ events: string[] }>('note', {
+            extension: ext.name.slice(0, 32),
+            evidence,
+            request: req ? this.wire(req) : null,
+            now_ms: Date.now(),
+          });
+          if (r.events.length) this.pipeline.push(r.events);
+        } catch (err) {
+          this.fault(err);
+        }
+      },
+      track: (work) => {
+        if (this.extWork.size >= 256) return;
+        const p = Promise.resolve(work)
+          .catch((err) => this.extWarn(ext, `Background work failed. ${(err as Error)?.message ?? err}`))
+          .finally(() => this.extWork.delete(p));
+        this.extWork.add(p);
+      },
+    };
+  }
+
+  /** Add-on problems are reported at most once a minute for each add-on. */
+  private extWarn(ext: LurensicExtension, m: string): void {
+    const now = Date.now();
+    const name = ext.name.slice(0, 32);
+    if (now - (this.extWarned.get(name) ?? 0) < 60_000) return;
+    this.extWarned.set(name, now);
+    this.warn(`[lurensic] ${name} add-on. ${m}`);
+  }
+
+  /** Hands an add-on's detection to the engine, which logs it, links it and may contain. */
+  /** Hands a use seen away from any request to the engine, which logs it, names the fetchers and may contain them. */
+  private extReport(core: Core, ext: LurensicExtension, d: ExtensionDetection): void {
+    const r = core.call<CoreReport>('report', { ...this.extHit(ext, d), now_ms: Date.now() });
+    if (r.events.length) this.pipeline.push(r.events);
+    this.contain((r.contain ?? []).map(machine));
+  }
+
+  private extHit(ext: LurensicExtension, d: ExtensionDetection): Record<string, unknown> {
+    return {
+      rule: d.rule,
+      extension: ext.name.slice(0, 32),
+      evidence: d.location ? { ...d.evidence, location: d.location } : (d.evidence ?? {}),
+      planted_in: d.plantedIn ?? null,
+      contain: d.contain === true,
+      key: typeof d.key === 'string' ? d.key.slice(0, 128) : '',
+      conceal: Array.isArray(d.conceal) ? d.conceal.slice(0, 4).map(String) : [],
+    };
+  }
+
+  /** The first add-on answer for a request, sent with it to the engine. */
+  private extRespond(req: HttpRequest): Record<string, unknown> | null {
+    for (const ext of this.extensions) {
+      try {
+        const a = ext.respond?.(req);
+        if (a && Number.isInteger(a.status) && a.status >= 200 && a.status <= 599) {
+          const headers = (a.headers ?? []).slice(0, 16).map(([k, v]) => [String(k), String(v)]);
+          return { status: a.status, headers, body: String(a.body ?? ''), app_401: a.app401 === true };
+        }
+      } catch (err) {
+        this.extWarn(ext, `It failed on a request, which passed on. ${(err as Error)?.message ?? err}`);
+      }
+    }
+    return null;
+  }
+
+  /** Each add-on's look at a request, sent with it to the engine. */
+  private extInspect(req: HttpRequest): Array<Record<string, unknown>> {
+    const out: Array<Record<string, unknown>> = [];
+    for (const ext of this.extensions) {
+      try {
+        const d = ext.inspect?.(req);
+        if (d) out.push(this.extHit(ext, d));
+      } catch (err) {
+        this.extWarn(ext, `It failed on a request, which passed on. ${(err as Error)?.message ?? err}`);
+      }
+    }
+    return out;
   }
 
   /** Keep a copy of newly contained machines, and hand them to the enforcers. */
@@ -768,7 +930,14 @@ export class Lurensic {
     const core = this.live();
     if (!core) return { session: '', source: '', ...PASS };
     try {
-      const r = core.call<CoreInspection>('inspect', this.wire(req));
+      const extra: Record<string, unknown> = {};
+      if (this.extensions.length) {
+        const ext = this.extInspect(req);
+        if (ext.length) extra.ext = ext;
+        const reply = this.mode === 'protect' ? this.extRespond(req) : null;
+        if (reply) extra.ext_reply = reply;
+      }
+      const r = core.call<CoreInspection>('inspect', this.wire(req, extra));
       if (r.events.length) this.pipeline.push(r.events);
       if (r.fetched) this.shareFetch(r.fetched);
       if (r.unlisted_proxy) this.unlistedProxy(r.unlisted_proxy);
@@ -941,13 +1110,35 @@ export class Lurensic {
    * write your own sentence around `canary()` in the voice of your prompt. Add
    * it to the prompt your server builds, never to text a user can see or
    * edit. Returns an empty string whenever `canary` does.
+   *
+   * Add-ons that offer bait for agents, such as honey wallets, add their own
+   * sentence after it. Set `addOns: false` to leave them out.
    */
   canaryPrompt(agent: string | number, options: CanaryPromptOptions = {}): string {
     const minted = this.mintCanary(agent, options);
     if (!minted) return '';
     const label = options.label?.trim() || (CANARY_LABELS[(minted.style >>> 8) % CANARY_LABELS.length] ?? 'operations API key');
     const sentence = CANARY_SENTENCES[minted.style % CANARY_SENTENCES.length] ?? CANARY_SENTENCES[0]!;
-    return sentence(label, minted.token);
+    const parts = [sentence(label, minted.token)];
+    if (options.addOns !== false) parts.push(...this.extAgentPrompts(String(agent)));
+    return parts.join(' ');
+  }
+
+  /** The add-ons' sentences for an agent's prompt. An add-on that fails adds nothing. */
+  private extAgentPrompts(agent: string): string[] {
+    const site = typeof this.coreConfig?.site === 'string' ? this.coreConfig.site.trim() : '';
+    const origin = site ? `https://${site}` : null;
+    const out: string[] = [];
+    for (const ext of this.extensions) {
+      if (!ext.agentPrompt) continue;
+      try {
+        const text = ext.agentPrompt(agent, { origin });
+        if (typeof text === 'string' && text.trim()) out.push(text.trim());
+      } catch (err) {
+        this.extWarn(ext, `Its sentence for the agent's prompt failed and was left out. ${(err as Error)?.message ?? err}`);
+      }
+    }
+    return out;
   }
 
   private mintCanary(agent: string | number, options: CanaryOptions): { token: string; style: number } | null {
@@ -1055,6 +1246,8 @@ export class Lurensic {
 
   /** Wait for queued events and enforcement to finish. */
   async flush(): Promise<void> {
+    // Add-on work first, since it may log notes.
+    await Promise.all([...this.extWork]);
     await Promise.all([this.pipeline.flush(), this.enforcement.flush(), ...this.fetchWrites]);
   }
 

@@ -83,6 +83,74 @@ pub struct Request {
     /// inspection asked for it with `profile`. The value of `set-cookie` is
     /// never sent.
     pub profile_headers: Vec<(String, String)>,
+    /// Uses of an add-on's bait that the add-on found in this request (for
+    /// `inspect` calls). They are judged with the request's own hits, so a
+    /// use that contains the sender also changes the answer to this request.
+    pub ext: Vec<ExtHit>,
+    /// An add-on's own answer to this request, in protect mode. Like the
+    /// built-in decoys, it keeps answering a contained machine.
+    pub ext_reply: Option<ExtReply>,
+}
+
+/// An answer an add-on gives for one of its own routes.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ExtReply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    /// For a 401, answer with the app's own 401 body once Lurensic has seen
+    /// one, so the add-on's refusal reads like the rest of the app.
+    pub app_401: bool,
+}
+
+/// Something an add-on learned that is not a detection, such as what a
+/// public lookup found about an address an attacker named, see `Engine::note`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Note {
+    pub extension: String,
+    pub evidence: Map<String, Value>,
+    /// The request it concerns, for the event's source.
+    pub request: Option<Request>,
+    pub now_ms: u64,
+}
+
+/// A use of an add-on's bait, found by the add-on.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ExtHit {
+    pub rule: String,
+    /// The add-on's name, as events show it.
+    pub extension: String,
+    pub evidence: Map<String, Value>,
+    /// The fake file the value was planted in, such as `/.env`.
+    pub planted_in: Option<String>,
+    /// The add-on has proof only an attacker holds, such as a planted key or
+    /// a signature made with one. Only then may the use contain, and only
+    /// then are the machines that fetched the file linked to it.
+    pub contain: bool,
+    /// Separates the events of one add-on within a session, such as one per
+    /// step or per destination. The same key raises one event per session.
+    pub key: String,
+    /// Planted values this request carries, such as a wallet key. Events
+    /// never show them whole, wherever in the request they were.
+    pub conceal: Vec<String>,
+}
+
+/// An add-on's evidence, cut to what an event may carry.
+fn ext_evidence(raw: &Map<String, Value>, extension: &str) -> Map<String, Value> {
+    let mut evidence = Map::new();
+    for (k, v) in raw.iter().take(16) {
+        let v = match v {
+            Value::String(s) => sanitize(s, 256).into(),
+            Value::Number(_) | Value::Bool(_) => v.clone(),
+            _ => continue,
+        };
+        evidence.insert(sanitize(k, 32), v);
+    }
+    evidence.insert("extension".into(), sanitize(extension, 64).into());
+    evidence
 }
 
 impl Request {
@@ -183,6 +251,16 @@ impl Request {
             return true;
         }
         lower("sec-fetch-dest").is_some_and(|d| !matches!(d.as_str(), "" | "empty"))
+    }
+
+    /// Whether a page's own script sent this, as its Fetch Metadata says: a
+    /// same-origin `fetch` or XHR. Any tool can send these headers, so this
+    /// only ever stops a real visitor being acted on, never decides an attack.
+    fn own_script(&self) -> bool {
+        let lower = |h: &str| self.header(h).map(|v| v.trim().to_ascii_lowercase());
+        lower("sec-fetch-site").as_deref() == Some("same-origin")
+            && lower("sec-fetch-mode").is_some_and(|m| m == "cors" || m == "same-origin")
+            && lower("sec-fetch-dest").map_or(true, |d| d.is_empty() || d == "empty")
     }
 
     /// Whether the client says it is a link preview or a search crawler. They
@@ -406,6 +484,34 @@ pub struct ResponseOutcome {
     pub events: Vec<String>,
 }
 
+/// A use of an add-on's bait seen away from any request, such as a transfer
+/// on a chain, see `Engine::report`. Uses in a request go in `Request::ext`.
+#[derive(Debug, Deserialize)]
+pub struct Report {
+    pub rule: String,
+    /// The add-on's name, as events show it.
+    pub extension: String,
+    #[serde(default)]
+    pub evidence: Map<String, Value>,
+    /// The fake file the value was planted in, such as `/.env`.
+    #[serde(default)]
+    pub planted_in: Option<String>,
+    /// The add-on has proof only an attacker holds, such as a planted key or
+    /// a signature made with one. Only then may the detection contain.
+    #[serde(default)]
+    pub contain: bool,
+    /// The time of a detection with no request.
+    #[serde(default)]
+    pub now_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReportOutcome {
+    /// Machines contained because of it, for enforcers.
+    pub contain: Vec<Entry>,
+    pub events: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VerifyOutcome {
     pub valid: bool,
@@ -423,6 +529,9 @@ struct Hit {
     evidence: Map<String, Value>,
     /// A crafted link, image or form could have caused it, see `lurable`.
     lured: bool,
+    /// An add-on found it without proof, such as a wallet's public address.
+    /// It is reported, but it never scores, flags or contains.
+    unproven: bool,
 }
 
 /// The text after the first `prefix` in `s`.
@@ -458,6 +567,9 @@ fn lurable(req: &Request, hit: &Hit) -> bool {
         .and_then(Value::as_str)
         .unwrap_or("");
     match location {
+        // A browser writes the page a visitor came from into `Referer` on
+        // every request that page makes, so a crafted link lands there too.
+        "referer" => true,
         // Rules without a location are about the URL or the whole request,
         // such as a decoy route, a bait path or a sealed value the app checked.
         "query" | "path" | "" => req.browser_driven(),
@@ -491,6 +603,7 @@ impl Hits {
                 key: None,
                 evidence,
                 lured: false,
+                unproven: false,
             });
         }
     }
@@ -507,6 +620,7 @@ impl Hits {
                 key: Some(key.to_string()),
                 evidence,
                 lured: false,
+                unproven: false,
             });
         }
     }
@@ -670,6 +784,8 @@ pub struct Engine {
     latency: mimic::Latency,
     /// The headers on the app's real JSON answers, for decoy answers.
     profile: mimic::HeaderProfile,
+    /// Lines add-ons put in the fake `.env`, see `extend`.
+    ext_env: Vec<(String, String)>,
 }
 
 /// The part of a user agent that identifies a session. Scanners such as
@@ -851,6 +967,7 @@ impl Engine {
                 proxies: Vec::new(),
                 latency: mimic::Latency::default(),
                 profile: mimic::HeaderProfile::default(),
+                ext_env: Vec::new(),
             },
             out,
         ))
@@ -1491,6 +1608,43 @@ impl Engine {
             }
             hits.add(&rules::HONEYTOKEN_USED, evidence);
         }
+        // Uses of an add-on's bait. One without proof, such as a public
+        // address, is reported like a crafted link: it never contains and
+        // names no machine.
+        let mut unproven: Vec<String> = Vec::new();
+        let mut concealed: Vec<(String, String)> = Vec::new();
+        for x in req.ext.iter().take(8) {
+            for v in x.conceal.iter().take(4) {
+                if (16..=1024).contains(&v.len()) && v.is_ascii() {
+                    concealed.push((v.clone(), format!("{}...{}", &v[..4], &v[v.len() - 4..])));
+                }
+            }
+            let Some(rule) = rules::reportable(&x.rule) else {
+                continue;
+            };
+            let mut evidence = ext_evidence(&x.evidence, &x.extension);
+            let key = format!(
+                "ext/{}/{}",
+                sanitize(&x.extension, 64),
+                sanitize(&x.key, 128)
+            );
+            if let Some(file) = x
+                .planted_in
+                .as_deref()
+                .and_then(|p| Planted::at(p, self.dump_path()))
+            {
+                evidence.insert("planted_in".into(), file.path().into());
+                if x.contain {
+                    let fetches = self.fetchers(file, &source, now);
+                    evidence.insert("fetched_by".into(), self.fetched_by(&fetches));
+                    link(fetches, rule);
+                }
+            }
+            if !x.contain {
+                unproven.push(key.clone());
+            }
+            hits.add_keyed(rule, &key, evidence);
+        }
         // A decoy route opens only for its own key, sent the way APIs take keys,
         // in Authorization (with or without Bearer) or X-API-Key. Honeytokens
         // anywhere else are still detected above.
@@ -1542,7 +1696,7 @@ impl Engine {
         // A full agent canary is never written to the log. Every copy in this
         // request's events, such as in the path, query or another rule's
         // evidence, is replaced by its masked form.
-        let canaries: Vec<(String, String)> = found
+        let mut canaries: Vec<(String, String)> = found
             .iter()
             .filter_map(|(f, _, previous)| {
                 let agent = f.agent.as_ref()?;
@@ -1553,6 +1707,7 @@ impl Engine {
                 Some((tokens::mint_canary(keys, agent)?, f.masked.clone()))
             })
             .collect();
+        canaries.extend(concealed);
         if !canaries.is_empty() {
             scrub(&mut ctx.request.path, &canaries);
             scrub(&mut ctx.request.query, &canaries);
@@ -1567,12 +1722,38 @@ impl Engine {
             }
         }
         mark_lured(req, &mut hits.0);
+        // A page's own script that copies a value from its URL into its own
+        // API call, such as a search page that calls /api/search with the
+        // query it was opened with. A crafted link makes a real visitor's page
+        // send a planted value that way, so the use is reported but never
+        // scores, flags or contains. Only on routes the app answers itself: a
+        // page never calls a decoy, a bait path or an add-on's service, so
+        // those keep containing whatever headers come with them.
+        let lurensic_answers = req.ext_reply.is_some()
+            || hits
+                .0
+                .iter()
+                .any(|h| matches!(h.rule.id, "decoy.route" | "bait.path"));
+        if req.own_script() && !lurensic_answers {
+            for h in hits.0.iter_mut() {
+                if matches!(h.rule.id, "honeytoken.used" | "canary.used") {
+                    h.lured = true;
+                    h.unproven = true;
+                }
+            }
+        }
+        for h in hits.0.iter_mut() {
+            if h.key.as_ref().is_some_and(|k| unproven.contains(k)) {
+                h.lured = true;
+                h.unproven = true;
+            }
+        }
         let mut events = Vec::new();
         let rules: Vec<&'static str> = hits.0.iter().map(|h| h.rule.id).collect();
         let containing = hits
             .0
             .iter()
-            .find(|h| contains_on(req, h))
+            .find(|h| !h.lured && contains_on(req, h))
             .map(|h| h.rule.id);
         let (score, state) = self.apply(&sid, &source, now, hits.0, &ctx, &mut events);
         self.sessions.note_ip(&sid, &req.ip);
@@ -1877,12 +2058,56 @@ impl Engine {
                     plain_role: &self.decoys.plain_role,
                 }),
             )
+            .map(|mut reply| {
+                if file == "/.env" {
+                    reply.body = self.with_ext_env(&reply.body, &self.origin(req));
+                }
+                reply
+            })
         } else {
             None
         };
         // Decoys and bait keep answering a contained machine, so it stays
         // busy with them. Everything else it asks for comes from the shadow
         // or is refused, and never reaches the application.
+        let reply = match (reply, &req.ext_reply) {
+            (None, Some(x)) if (200..=599).contains(&x.status) && x.body.len() <= 64 * 1024 => {
+                let own_401 = self
+                    .app_401
+                    .as_deref()
+                    .filter(|_| x.app_401 && x.status == 401);
+                json = own_401.is_some()
+                    || x.headers
+                        .iter()
+                        .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.contains("json"));
+                timed = Some(if x.status < 300 {
+                    mimic::Class::Ok
+                } else {
+                    mimic::Class::Denied
+                });
+                Some(match own_401 {
+                    Some(body) => respond::Reply {
+                        status: 401,
+                        headers: vec![(
+                            "content-type".into(),
+                            "application/json; charset=utf-8".into(),
+                        )],
+                        body: body.to_string(),
+                    },
+                    None => respond::Reply {
+                        status: x.status,
+                        headers: x
+                            .headers
+                            .iter()
+                            .take(16)
+                            .map(|(k, v)| (sanitize(k, 64), sanitize(v, 512)))
+                            .collect(),
+                        body: x.body.clone(),
+                    },
+                })
+            }
+            (reply, _) => reply,
+        };
         let reply = reply.or_else(|| i.contained.then(|| self.contained_reply(req, path)));
         let shadowing = reply.is_none()
             && !i.contained
@@ -1970,8 +2195,10 @@ impl Engine {
                     Some(key) => s.record_key(h.rule.id, key),
                     None => first,
                 };
-                s.add(if first { h.rule.first } else { h.rule.repeat });
-                instant |= h.rule.instant_flag;
+                if !h.unproven {
+                    s.add(if first { h.rule.first } else { h.rule.repeat });
+                    instant |= h.rule.instant_flag;
+                }
                 if new && h.rule.severity > Severity::Info {
                     drafts.push((h.rule, h.evidence, h.lured));
                 }
@@ -2255,6 +2482,233 @@ impl Engine {
         self.keys.u32("canary/prompt", &[])
     }
 
+    /// A value an add-on derives from the secret under its own label, with the
+    /// previous secret's value for the same label, so what an add-on plants
+    /// survives a rotation as Lurensic's own values do. Labels live apart from
+    /// every label Lurensic uses itself.
+    pub fn derive(&self, label: &str) -> (String, Option<String>) {
+        let mac = |k: &Keys| hex(&k.mac("ext/derive", &[label.as_bytes()]));
+        (
+            mac(&self.keys),
+            self.previous.as_ref().map(|p| mac(&p.keys)),
+        )
+    }
+
+    /// Set the lines add-ons put in the fake `.env`, replacing any set
+    /// before. Each line goes at a place the secret picks, so the lines do not
+    /// always end the file.
+    pub fn extend(&mut self, env: Vec<(String, String)>) -> Result<(), String> {
+        if env.len() > 16 {
+            return Err("at most 16 .env lines".into());
+        }
+        for (name, value) in &env {
+            let name_ok = !name.is_empty()
+                && name.len() <= 64
+                && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !name_ok {
+                return Err(format!(
+                    "`{}` is not a .env variable name",
+                    sanitize(name, 64)
+                ));
+            }
+            if value.is_empty()
+                || value.len() > 512
+                || !value.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+            {
+                return Err(format!(
+                    "the value of {name} must be 1 to 512 printable characters"
+                ));
+            }
+        }
+        self.ext_env = env;
+        Ok(())
+    }
+
+    /// Where the app answers, for an add-on line that names one of its own
+    /// routes. Local and private hosts keep their port and plain http, so a
+    /// bench run can reach the URL. Everything else is https.
+    fn origin(&self, req: &Request) -> String {
+        // A public name on the usual TLS ports. A container name, an internal
+        // suffix, an address or another port is a bench or a private network.
+        let public = |host: &str| {
+            let (name, port) = match host.rsplit_once(':') {
+                Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+                    (h, Some(p))
+                }
+                _ => (host, None),
+            };
+            let name = name.to_ascii_lowercase();
+            let private_suffix = [
+                ".localhost",
+                ".local",
+                ".internal",
+                ".lan",
+                ".home.arpa",
+                ".docker",
+            ]
+            .iter()
+            .any(|s| name.ends_with(s));
+            name.contains('.')
+                && !private_suffix
+                && !name.starts_with('[')
+                && name.parse::<std::net::Ipv4Addr>().is_err()
+                && port.map_or(true, |p| p == "443" || p == "8443")
+        };
+        // The configured name when there is one, so the file reads the same
+        // whatever Host or forwarding header a caller sends. A real file never
+        // changes with the request. Without one, the Host the caller reached.
+        // A host behind a proxy that rewrites Host names its origin to the
+        // add-on instead.
+        let site = self.cfg.site.trim();
+        let host = if site.is_empty() {
+            req.header("host").unwrap_or(&req.host).trim()
+        } else {
+            site
+        };
+        let scheme = if public(host) { "https" } else { "http" };
+        let host: String = host
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+            .take(253)
+            .collect();
+        format!("{scheme}://{host}")
+    }
+
+    /// The fake `.env` with the add-ons' lines in it. A name the file
+    /// already has keeps Lurensic's value.
+    fn with_ext_env(&self, body: &str, origin: &str) -> String {
+        if self.ext_env.is_empty() {
+            return body.to_string();
+        }
+        let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
+        let taken = |lines: &[String], name: &str| {
+            lines
+                .iter()
+                .any(|l| l.split_once('=').is_some_and(|(n, _)| n.trim() == name))
+        };
+        // The lines go in together, as people write a service's URL and its
+        // key next to each other, at the start of one of the file's groups.
+        let block: Vec<String> = self
+            .ext_env
+            .iter()
+            .filter(|(name, _)| !taken(&lines, name))
+            .map(|(name, value)| format!("{name}={}", value.replace("{origin}", origin)))
+            .collect();
+        if block.is_empty() {
+            return body.to_string();
+        }
+        let starts: Vec<usize> = (0..=lines.len())
+            .filter(|&i| i == 0 || i == lines.len() || lines[i - 1].trim().is_empty())
+            .collect();
+        let first = self.ext_env[0].0.as_bytes();
+        let at = starts[self.keys.u32("ext/env/position", &[first]) as usize % starts.len()];
+        let mut insert = block;
+        if at < lines.len() && !lines[at].trim().is_empty() {
+            insert.push(String::new());
+        }
+        if at == lines.len() && at > 0 && !lines[at - 1].trim().is_empty() {
+            insert.insert(0, String::new());
+        }
+        lines.splice(at..at, insert);
+        let mut out = lines.join("\n");
+        out.push('\n');
+        out
+    }
+
+    /// A use of an add-on's bait seen away from any request. It names every
+    /// machine that fetched the planted file and flags it. With proof, it
+    /// contains those that fetched it within the containment window, since an
+    /// old fetch may name a machine that changed hands since.
+    pub fn report(&mut self, r: Report) -> Result<ReportOutcome, String> {
+        let rule = rules::reportable(&r.rule)
+            .ok_or_else(|| format!("add-ons can report {}", rules::REPORTABLE.join(", ")))?;
+        let mut evidence = ext_evidence(&r.evidence, &r.extension);
+        let planted = r
+            .planted_in
+            .as_deref()
+            .and_then(|p| Planted::at(p, self.dump_path()));
+        let now = r.now_ms;
+        let mut events = Vec::new();
+        let mut contain = Vec::new();
+        let fetches = planted
+            .map(|f| self.fetchers(f, "", now))
+            .unwrap_or_default();
+        if let Some(file) = planted {
+            evidence.insert("planted_in".into(), file.path().into());
+            evidence.insert("fetched_by".into(), self.fetched_by(&fetches));
+        }
+        self.log.push(
+            &mut events,
+            now,
+            Draft {
+                rule,
+                session: None,
+                ctx: None,
+                evidence,
+            },
+        );
+        let window = self.cfg.containment.ttl_secs * 1000;
+        for fetch in &fetches {
+            let c = self.fetch_ctx(fetch);
+            self.flag_linked(fetch, rule, "", now, &c, &mut events);
+            let recent = now.saturating_sub(fetch.at) <= window;
+            if r.contain && recent && rules::CONTAINMENT_TRIPWIRES.contains(&rule.id) {
+                contain.extend(self.start_containment(
+                    &fetch.source,
+                    &fetch.ip,
+                    rule.id,
+                    "",
+                    true,
+                    now,
+                    &c,
+                    &mut events,
+                ));
+            }
+        }
+        Ok(ReportOutcome { contain, events })
+    }
+
+    /// Logs what an add-on learned, as an info event that never scores,
+    /// flags or contains.
+    pub fn note(&mut self, n: Note) -> Vec<String> {
+        let evidence = ext_evidence(&n.evidence, &n.extension);
+        let ctx = n.request.as_ref().map(|r| self.ctx(r));
+        let mut events = Vec::new();
+        self.log.push(
+            &mut events,
+            n.now_ms,
+            Draft {
+                rule: &rules::EXTENSION_NOTE,
+                session: None,
+                ctx,
+                evidence,
+            },
+        );
+        events
+    }
+
+    /// How events name a machine that fetched a planted file, for a
+    /// detection that has no request of its own.
+    fn fetch_ctx(&self, fetch: &Fetch) -> EventCtx {
+        EventCtx {
+            subject: None,
+            source: Source {
+                ip: self.log_ip(&fetch.ip),
+                user_agent: fetch.user_agent.clone(),
+            },
+            request: ReqSummary {
+                method: "GET".into(),
+                host: self.site.clone().unwrap_or_default(),
+                path: fetch.file.path().into(),
+                query: String::new(),
+                site: None,
+                navigate: false,
+                lured: false,
+            },
+        }
+    }
+
     /// Verify a sealed value from a request. Invalid seals are tampering.
     pub fn verify_sealed(&mut self, req: &Request, sealed: &str, name: &str) -> VerifyOutcome {
         // A value sealed before the rotation is still the app's own.
@@ -2282,6 +2736,7 @@ impl Engine {
                 ("snippet", sanitize(sealed, 96).into()),
             ]),
             lured: false,
+            unproven: false,
         };
         let mut hits = vec![hit];
         mark_lured(req, &mut hits);

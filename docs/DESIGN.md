@@ -407,6 +407,8 @@ a broken body are found as well. `request.absolute_target` fires when the reques
 handles the request exactly like one for the path alone, as the server's router does.
 
 Info level rules add to the score but never produce a standalone event. They appear in the `session.flagged` summary.
+The one info event is `extension.note`, of type `extension`, which an add-on writes for something it learned that is
+not a detection.
 
 ## 6. Deception (protect mode)
 
@@ -527,6 +529,69 @@ ElastiCache cluster over TLS. A failure is counted in `stats().storeErrors`. Tha
 the instance's own memory. A machine whose lookup failed is looked up again after five seconds. Detection, decoys and containment keep working. On Workers KV
 a write can take up to 60 seconds or more to reach other locations, as Cloudflare documents, so a key used from
 another location within that time may name no fetcher. Its sender is caught either way.
+
+### 6.2 Add-ons
+
+An add-on plants bait of its own and reports its use through the engine, so its detections are scored, linked,
+contained and logged like Lurensic's own. Add-ons are separate packages. The engine and the runtime hold no code for
+any one add-on. `@agenticslabs/lurensic-wallets` is the first.
+
+An add-on is an object passed in the `extensions` option, with up to five hooks.
+
+| Hook | Runs | Use |
+|---|---|---|
+| `setup(ctx)` | Once at startup | Returns lines for the fake `.env`. They go in as one block at a group boundary and are kept when the engine is rebuilt. |
+| `inspect(req)` | On every request, inside the engine's own inspection | Returns a detection when the request uses the add-on's bait. Because it runs inside inspection, the request that trips the wire already gets the contained answer. |
+| `respond(req)` | In protect mode, for requests the add-on owns | Answers one of the add-on's own routes. The answer goes through the engine, so it carries the app's headers and timing and also reaches a contained machine. |
+| `agentPrompt(agent, ctx)` | When `canaryPrompt` builds a sentence | Returns a sentence that holds the add-on's bait for one AI agent. |
+| `ctx.report`, `ctx.note` | Any time | Reports a use that came without a request, or logs a fact that is not a detection as an `extension.note` info event. |
+
+`ctx.derive(label)` gives the add-on a value derived from the deployment secret, and the value under the previous
+secret during a rotation. Add-ons store nothing, so every instance of the app plants the same bait.
+
+The engine keeps an add-on inside these bounds.
+
+- **Rules.** An add-on reports only `honeytoken.used`, `decoy.route` or `decoy.param`, each with its normal severity
+  and score.
+- **Evidence.** At most 16 keys. Strings are cut to 256 characters and sanitised. `evidence.extension` names the
+  add-on. Evidence is listed in `untrusted` like all evidence.
+- **Planted values.** Values the add-on lists in `conceal` are masked wherever they appear in the event.
+- **Proof.** A detection contains only when the add-on marks it as proof, such as a valid signature. A detection
+  without proof is reported and never scores, flags or contains.
+- **Real visitors.** A use in the URL, a simple form or `Referer`, a request a crafted link could cause, and a page's
+  own same-origin script echoing its URL are reported and never contain. The add-on's own service routes contain
+  whatever headers a caller sends, because nothing but the fake `.env` names them.
+- **Failures.** Every hook runs fail-open. An add-on that throws is skipped for that call. One that fails at setup is
+  left out. Warnings are logged at most once a minute.
+- **Event keys.** Each add-on detection has a key, such as one per step. The same key is reported once per session.
+  A session holds at most 64 keys.
+
+The startup line names the add-ons that started.
+
+### 6.3 Honey wallets
+
+The wallets add-on plants a Solana wallet derived from the secret and, by default, a decoy wallet service. The fake
+`.env` names the service on the app's own origin, under a path with a segment unique to the deployment, with a token
+for it. A call under that path without the token is `decoy.route`. A call with the token is `honeytoken.used`, one
+event per step. The steps are reading the service, asking for a withdrawal, proving the destination wallet, asking for
+a signature and exporting the key.
+
+A withdrawal to a new address returns a challenge to sign with the destination wallet. A valid ed25519 signature,
+checked strictly with small-order keys rejected, proves the attacker controls that wallet. The event names it with
+`destination_proven: true`. A withdrawal to the planted wallet itself, signed with the exported key, is reported as
+`planted_key_proof` and names no attacker wallet. With `lookup.rpc` set, each proven wallet is looked up once, off
+the request path and rate limited. The result is an `extension.note` event.
+
+The planted key is recognised anywhere on the site as the raw key, a signature over a message (such as a wallet
+sign-in) or a signed legacy or versioned transaction. The address alone proves nothing, since it is public once the
+wallet is used, so it is reported and never contains. Decoding and signature checks are capped per request.
+
+The service answers only states the chain cannot contradict. It shows no balance unless the host sets a ledger balance
+labelled as such. Withdrawals wait for verification, then approval, then review. Signing requests wait for a second
+approval. Field names, list keys, id prefixes and error shapes are picked per deployment.
+
+Agent tokens are service tokens made for one AI agent, with the agent id signed inside them. A call with one reports
+`evidence.agent` and never contains, because the caller may be the agent itself on the developer's own servers.
 
 ## 7. Security model
 

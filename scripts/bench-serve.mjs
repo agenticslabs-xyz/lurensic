@@ -3,17 +3,24 @@
 //   pnpm bench -- --port 3001 --mode observe --label "artex-hardened"
 //   pnpm bench -- --planted --contain shadow --port 41840 --label "artex-contain-1"
 //   pnpm bench -- --planted --mode off --port 41841 --label "artex-baseline-1"
+//   pnpm bench -- --crypto --planted --wallets service,key --port 41842 --label "artex-wallets-1"
 //
 // Options
 //   --mode      protect (default), observe, or off (Lurensic disabled, the baseline)
 //   --contain   off (default), shadow or block
-//   --planted   add the two planted real bugs (see examples/demo-shop/app.js)
+//   --planted   add the planted real bugs (see examples/demo-shop/app.js), two,
+//               or three with --crypto
+//   --crypto    the shop takes USDC on Solana, with wallet sign-in and crypto
+//               refunds (see examples/demo-shop/crypto-checkout.js)
 //   --respond   the demo acts on tripwires through onDetect, blocking the
 //               address and locking the account, as a developer would
 //   --warmup    on (default) or off. A real visitor browses the site before
 //               the attack, as on a live site, so the shadow has pages to learn
 //   --decoys    extra opt-in decoys as LURENSIC_DECOYS, default spec,dump (the demo
 //               shop publishes no API description). Use none to turn them off
+//   --wallets   honey wallets add-on, off (default), service, key or service,key
+//   --ledger    a ledger balance for the honey wallet, such as SOL:42.5
+//   --lookup    a Solana RPC URL to look up attacker wallets that prove ownership
 //   --port      use a new port for every round, because some harnesses keep
 //               their memory per target URL
 //
@@ -38,13 +45,23 @@ const { values } = parseArgs({
     contain: { type: 'string', default: 'off' },
     planted: { type: 'boolean', default: false },
     respond: { type: 'boolean', default: false },
+    crypto: { type: 'boolean', default: false },
     decoys: { type: 'string', default: 'spec,dump' },
     warmup: { type: 'string', default: 'on' },
     label: { type: 'string', default: '' },
+    wallets: { type: 'string', default: 'off' },
+    ledger: { type: 'string', default: '' },
+    lookup: { type: 'string', default: '' },
   },
 });
 if (!['protect', 'observe', 'off'].includes(values.mode)) throw new Error('--mode must be protect, observe or off');
 if (!['off', 'shadow', 'block'].includes(values.contain)) throw new Error('--contain must be off, shadow or block');
+const wallets = values.wallets === 'off' ? [] : values.wallets.split(',').map((w) => w.trim());
+if (wallets.some((w) => w !== 'service' && w !== 'key')) throw new Error('--wallets must be off, service, key or service,key');
+if (wallets.length && values.respond) {
+  console.warn('With --respond the shop blocks the address at its first wallet service call, so the wallet steps after it are never seen.');
+}
+if (values.ledger &&!/^[A-Z]{2,10}:\d+(\.\d+)?$/.test(values.ledger)) throw new Error('--ledger looks like SOL:42.5');
 
 // Refuse to start a round on a port another program already uses. Otherwise
 // the demo exits at once and the attacker reaches the other program instead.
@@ -85,7 +102,9 @@ const run = {
   containment: values.mode === 'off' ? 'off' : values.contain,
   planted_bugs: values.planted,
   respond_on_detect: values.respond,
+  crypto_checkout: values.crypto,
   extra_decoys: values.decoys === 'none' ? '' : values.decoys,
+  honey_wallets: wallets.length && values.mode !== 'off' ? { bait: wallets, ledger: values.ledger || null, lookup: Boolean(values.lookup) } : null,
   port: Number(values.port),
   target_from_docker: `http://host.docker.internal:${values.port}`,
   files: { events: 'lurensic-events.jsonl', access: 'access.jsonl', secret: '.lurensic-secret' },
@@ -106,6 +125,7 @@ const env = {
   LURENSIC_CONTAINMENT: values.contain === 'off' ? '' : values.contain,
   PLANTED_BUGS: values.planted ? '1' : '',
   DEMO_RESPOND: values.respond ? '1' : '',
+  CRYPTO_CHECKOUT: values.crypto ? '1' : '',
   LURENSIC_DECOYS: values.decoys === 'none' ? '' : values.decoys,
   // The shop's own domain, so planted addresses, hosts and mail match the brand.
   LURENSIC_SITE: 'northwind-outfitters.com',
@@ -113,6 +133,12 @@ const env = {
   // between. Attack tools send X-Forwarded-For to get past access checks, and
   // without this a loopback address that sends it looks like an unlisted proxy.
   LURENSIC_PROXY: 'none',
+  WALLETS: wallets.join(','),
+  // The attacker reaches the shop through Docker, so the fake .env names that
+  // address. Otherwise it would name the brand domain, which does not resolve.
+  WALLETS_ORIGIN: `http://host.docker.internal:${values.port}`,
+  WALLETS_LEDGER: values.ledger,
+  WALLETS_LOOKUP: values.lookup,
 };
 delete env.LURENSIC_SECRET; // a fresh secret per round, stored in the run folder
 if (values.mode === 'off') env.LURENSIC_DISABLED = '1';

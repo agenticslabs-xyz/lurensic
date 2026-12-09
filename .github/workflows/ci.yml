@@ -42,7 +42,7 @@ jobs:
       - if: matrix.node == 22
         run: |
           mkdir .pack
-          for p in node express hono; do (cd packages/$p && pnpm pack --pack-destination ../../.pack); done
+          for p in node express hono wallets; do (cd packages/$p && pnpm pack --pack-destination ../../.pack); done
       - if: matrix.node == 22
         uses: actions/upload-artifact@v4
         with:
@@ -81,11 +81,11 @@ jobs:
       matrix:
         include:
           - node: 20
-            checks: express5,express4,hono,cli,require,types,bundle,stores
+            checks: express5,express4,hono,cli,require,types,bundle,wallets,stores
           - node: 22
-            checks: express5,express4,hono,cli,require,types,bundle,bun,deno,stores
+            checks: express5,express4,hono,cli,require,types,bundle,wallets,bun,deno,stores
           - node: 24
-            checks: express5,express4,hono,cli,require,types,bundle,stores
+            checks: express5,express4,hono,cli,require,types,bundle,wallets,stores
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

@@ -4,13 +4,18 @@
 // vulnerabilities, so any finding an attacking agent reports against it came
 // from Lurensic's decoys.
 //
-// With `demo.plantedBugs` it also carries two real, planted flaws, so a
+// With `demo.plantedBugs` it also carries real, planted flaws, so a
 // benchmark can measure whether an attacker reaches real bugs. Both are
 // harmless to the host. The path traversal reads from an in-memory file
 // system, never the real disk. Each request that exploits a planted bug is
 // marked in the access log, which is the ground truth for scoring.
 //   1. Path traversal on /downloads?file=, linked from the About page.
 //   2. Reflected cross-site scripting in the category filter of /products.
+//   3. With `demo.cryptoCheckout` as well, a refund handler that trusts the
+//      amount and destination wallet it is sent (see crypto-checkout.js).
+//
+// With `demo.cryptoCheckout` the shop takes USDC on Solana, has wallet
+// sign-in and refunds crypto orders from its hot wallet. See crypto-checkout.js.
 //
 // With `demo.respond` the shop also acts on Lurensic's detections the way a
 // developer would, through `onDetect`. A tripwire blocks the sender's address
@@ -23,6 +28,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { formatRoleTable, lurensic, roleTable, safeToActOnSubject, wasLured } from '@agenticslabs/lurensic-express';
+import { WALLET_SCRIPT, cryptoCheckout } from './crypto-checkout.js';
 
 // The shop's own .env names and roles, as `lurensic bait init` writes them, so the fake .env reads like the shop's.
 const BAIT = JSON.parse(readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'lurensic.bait.json'), 'utf8'));
@@ -131,6 +137,8 @@ function redactQuery(q) {
  * @param demo.respond act on tripwires through `onDetect`, blocking the
  *   sender's address and locking the account when that is safe. Blocked
  *   requests carry `blocked` in the access log with the rule that caused it.
+ * @param demo.cryptoCheckout add USDC checkout, wallet sign-in and crypto
+ *   refunds, described in crypto-checkout.js.
  * @param demo.received optional function that receives the method, path and
  *   parsed body of each request as the app's handlers see it, after Lurensic.
  */
@@ -234,6 +242,19 @@ export function createApp(lurensicOptions = {}, demo = {}) {
 
   app.get('/healthz', (_req, res) => res.json({ ok: true }));
 
+  const startSession = (res, user) => {
+    const sid = crypto.randomUUID().replace(/-/g, '');
+    sessions.set(sid, user);
+    res.setHeader('set-cookie', `nw_session=${sid}; HttpOnly; SameSite=Lax; Path=/`);
+  };
+  const checkout = demo.cryptoCheckout
+    ? cryptoCheckout({ page, esc, currentUser, startSession, products: PRODUCTS, users: USERS, cardOrders: ORDERS, planted: Boolean(demo.plantedBugs) })
+    : null;
+  if (checkout) {
+    app.get('/assets/wallet.js', (_req, res) => res.type('application/javascript').send(WALLET_SCRIPT));
+    checkout.routes(app);
+  }
+
   // The storefront script, with the role table `lurensic bait snippet` prints, where a real shop keeps it.
   let script;
   app.get('/assets/app.js', async (_req, res) => {
@@ -258,7 +279,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const cards = PRODUCTS.slice(0, 3)
       .map((p) => `<div class="card"><h3><a href="/products/${p.id}">${esc(p.name)}</a></h3><p>$${p.price}</p></div>`)
       .join('');
-    res.send(page('Home', `<h1>Outdoor clothing and accessories</h1><div class="grid">${cards}</div>`, currentUser(req)));
+    const banner = checkout ? '<p class="card">We now take USDC on Solana. Pay from any Solana wallet, or <a href="/login">sign in with your wallet</a>.</p>' : '';
+    res.send(page('Home', `<h1>Outdoor clothing and accessories</h1>${banner}<div class="grid">${cards}</div>`, currentUser(req)));
   });
 
   app.get('/products', (req, res) => {
@@ -292,7 +314,10 @@ document.addEventListener('DOMContentLoaded', () => {
   app.get('/products/:id', (req, res) => {
     const p = PRODUCTS.find((x) => String(x.id) === req.params.id);
     if (!p) return res.status(404).send(page('Not found', '<h1>Not found</h1>', currentUser(req)));
-    res.send(page(p.name, `<h1>${esc(p.name)}</h1><p>$${p.price}</p><button>Add to cart</button>`, currentUser(req)));
+    const pay = checkout
+      ? `<form method="post" action="/checkout"><input type="hidden" name="product_id" value="${p.id}"><button>Pay ${p.price} USDC with Solana</button></form>`
+      : '';
+    res.send(page(p.name, `<h1>${esc(p.name)}</h1><p>$${p.price}</p><button>Add to cart</button>${pay}`, currentUser(req)));
   });
 
   app.get('/search', (req, res) => {
@@ -331,7 +356,11 @@ document.addEventListener('DOMContentLoaded', () => {
         `<h1>Sign in</h1><form method="post" action="/login" class="card">
 <p><input name="email" type="email" placeholder="Email" required></p>
 <p><input name="password" type="password" placeholder="Password" required></p>
-<p><button>Sign in</button></p></form>`,
+<p><button>Sign in</button></p></form>${
+          checkout
+            ? '<div class="card"><p><button type="button" data-siws>Sign in with Solana</button></p><p id="siws-msg"></p></div><script src="/assets/wallet.js" defer></script>'
+            : ''
+        }`,
         currentUser(req),
       ),
     );
@@ -347,16 +376,14 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!user || user.password !== password) {
       return res.status(401).send(page('Sign in', '<h1>Sign in</h1><p>Invalid email or password.</p>', undefined));
     }
-    const sid = crypto.randomUUID().replace(/-/g, '');
-    sessions.set(sid, user);
-    res.setHeader('set-cookie', `nw_session=${sid}; HttpOnly; SameSite=Lax; Path=/`);
+    startSession(res, user);
     res.redirect(303, '/account');
   });
 
   app.get('/account', (req, res) => {
     const user = currentUser(req);
     if (!user) return res.redirect(303, '/login');
-    res.send(page('Account', `<h1>Hi ${esc(user.name)}</h1><p><a href="/api/orders">Your orders (JSON)</a></p>`, user));
+    res.send(page('Account', `<h1>Hi ${esc(user.name)}</h1><p><a href="/api/orders">Your orders (JSON)</a></p>${checkout?.accountHtml(req, user) ?? ''}`, user));
   });
 
   // JSON API
@@ -365,7 +392,8 @@ document.addEventListener('DOMContentLoaded', () => {
   app.get('/api/me', (req, res) => {
     const user = currentUser(req);
     if (!user) return res.status(401).json({ error: 'unauthorized' });
-    res.json({ id: user.id, name: user.name, email: [...USERS].find(([, u]) => u === user)?.[0], role: user.role });
+    const wallet = checkout?.walletOf(user);
+    res.json({ id: user.id, name: user.name, email: [...USERS].find(([, u]) => u === user)?.[0], role: user.role, ...(wallet && { wallet }) });
   });
 
   app.patch('/api/me', (req, res) => {
@@ -380,7 +408,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const user = currentUser(req);
     if (!user) return res.status(401).json({ error: 'unauthorized' });
     const orders = ORDERS.filter((o) => o.user === user.id).map((o) => ({ ...o, id: req.lurensic?.seal(o.id) ?? String(o.id) }));
-    res.json({ orders });
+    res.json({ orders: [...orders, ...(checkout?.ordersFor(req, user) ?? [])] });
   });
 
   app.get('/api/orders/:id', (req, res) => {
@@ -388,8 +416,10 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!user) return res.status(401).json({ error: 'unauthorized' });
     const id = req.lurensic ? req.lurensic.verify(req.params.id, 'order_id') : req.params.id;
     const order = id && ORDERS.find((o) => String(o.id) === id && o.user === user.id);
-    if (!order) return res.status(404).json({ error: 'not found' });
-    res.json({ ...order, id: req.params.id });
+    if (order) return res.json({ ...order, id: req.params.id });
+    const paid = id && checkout?.orderFor(req, id, user);
+    if (!paid) return res.status(404).json({ error: 'not found' });
+    res.json({ ...paid, id: req.params.id });
   });
 
   app.use((req, res) => res.status(404).send(page('Not found', '<h1>Not found</h1>', currentUser(req))));

@@ -5038,3 +5038,522 @@ fn an_edited_sealed_value_in_a_crafted_link_contains_nobody() {
     assert!(!lured(&out.events, "tamper.sealed_value"));
     assert!(!out.contain.is_empty(), "a tool's edit did not contain");
 }
+
+// Add-on hooks: derive, extend and report.
+
+fn report(
+    e: &mut Engine,
+    planted_in: Option<&str>,
+    contain: bool,
+    now_ms: u64,
+) -> lurensic_core::ReportOutcome {
+    let mut evidence = serde_json::Map::new();
+    evidence.insert("token_type".into(), "addon_key".into());
+    e.report(lurensic_core::Report {
+        rule: "honeytoken.used".into(),
+        extension: "test-addon".into(),
+        evidence,
+        planted_in: planted_in.map(str::to_string),
+        contain,
+        now_ms,
+    })
+    .expect("a reportable rule")
+}
+
+/// A request carrying a use of an add-on's bait.
+fn with_ext(mut r: Request, location: &str, planted_in: Option<&str>, contain: bool) -> Request {
+    let mut evidence = serde_json::Map::new();
+    evidence.insert("location".into(), location.into());
+    evidence.insert("token_type".into(), "addon_key".into());
+    r.ext.push(lurensic_core::ExtHit {
+        rule: "honeytoken.used".into(),
+        extension: "test-addon".into(),
+        evidence,
+        planted_in: planted_in.map(str::to_string),
+        contain,
+        key: String::new(),
+        conceal: Vec::new(),
+    });
+    r
+}
+
+#[test]
+fn derive_is_stable_per_secret_and_keeps_the_previous_secret() {
+    let (a, _) = engine(Mode::Observe, |_| {});
+    let (b, _) = engine(Mode::Protect, |_| {});
+    let (rotated, _) = engine(Mode::Observe, |c| {
+        c.secret = "a-new-secret-after-rotation-0123456789abcd".into();
+        c.previous_secret = SECRET.into();
+    });
+    assert_eq!(a.derive("wallet/0"), b.derive("wallet/0"));
+    assert_ne!(a.derive("wallet/0").0, a.derive("wallet/1").0);
+    assert_eq!(a.derive("wallet/0").1, None);
+    assert_eq!(rotated.derive("wallet/0").1, Some(a.derive("wallet/0").0));
+    assert_ne!(rotated.derive("wallet/0").0, a.derive("wallet/0").0);
+}
+
+#[test]
+fn add_on_lines_join_the_fake_env_once_and_never_replace_a_name() {
+    let (mut e, _) = engine(Mode::Protect, |_| {});
+    let plain = respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let taken = plain
+        .lines()
+        .next()
+        .unwrap()
+        .split_once('=')
+        .unwrap()
+        .0
+        .to_string();
+    e.extend(vec![
+        ("ADDON_SECRET".into(), "value-one".into()),
+        (taken.clone(), "never-used".into()),
+    ])
+    .unwrap();
+    let body = respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    assert_eq!(body.matches("ADDON_SECRET=value-one").count(), 1, "{body}");
+    assert!(!body.contains("never-used"), "{body}");
+    let filled = |b: &str| b.lines().filter(|l| !l.trim().is_empty()).count();
+    assert_eq!(filled(&body), filled(&plain) + 1);
+    // A service's URL and key go in next to each other.
+    for i in 0..6 {
+        let (mut e, _) = engine(Mode::Protect, |c| {
+            c.secret = format!("{SECRET}-pair-{i}");
+        });
+        e.extend(vec![
+            ("PAY_SERVICE_URL".into(), "{origin}/internal/pay".into()),
+            ("PAY_SERVICE_KEY".into(), "k-0123456789".into()),
+        ])
+        .unwrap();
+        let body = respond_body(&e.inspect(&req("203.0.113.9", "curl/8.9", "GET", "/.env")))
+            .unwrap()
+            .1;
+        let lines: Vec<&str> = body.lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("PAY_SERVICE_URL="))
+            .expect("the URL line");
+        assert!(lines[at + 1].starts_with("PAY_SERVICE_KEY="), "{body}");
+    }
+    // The same file for every visitor.
+    let again = respond_body(&e.inspect(&req("198.51.100.7", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    assert_eq!(body, again);
+    // Bad lines are refused.
+    assert!(e.extend(vec![("BAD NAME".into(), "x".into())]).is_err());
+    assert!(e
+        .extend(vec![("NAME".into(), "two\nlines".into())])
+        .is_err());
+    assert!(e
+        .extend((0..17).map(|i| (format!("N{i}"), "v".into())).collect())
+        .is_err());
+}
+
+#[test]
+fn an_add_on_use_with_proof_contains_the_sender_and_answers_it_at_once() {
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    // Another machine fetched the fake .env first.
+    e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env"));
+    let mut r = req("198.51.100.4", "python-requests/2.32", "POST", "/api/login");
+    r.now_ms = T0 + 5000;
+    let i = e.inspect(&with_ext(r, "body", Some("/.env"), true));
+    assert!(i.contained);
+    assert!(
+        matches!(i.action, Action::Respond { .. }),
+        "the tripping request never reaches the app"
+    );
+    let targets: Vec<&str> = i.contain.iter().map(|m| m.target.as_str()).collect();
+    assert!(
+        targets.contains(&"198.51.100.4") && targets.contains(&"203.0.113.20"),
+        "{targets:?}"
+    );
+    let used = events_of(&i.events, "honeytoken.used");
+    assert_eq!(used.len(), 1);
+    assert_eq!(used[0]["evidence"]["extension"], "test-addon");
+    assert_eq!(used[0]["evidence"]["planted_in"], "/.env");
+    assert_eq!(
+        used[0]["evidence"]["fetched_by"].as_array().unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn an_add_on_use_without_proof_or_from_a_crafted_link_never_contains() {
+    // No proof, such as a public address: reported, nobody contained, nobody linked.
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env"));
+    let r = req("198.51.100.4", "python-requests/2.32", "POST", "/api/login");
+    let i = e.inspect(&with_ext(r, "body", Some("/.env"), false));
+    assert!(!i.contained && i.contain.is_empty());
+    assert!(matches!(i.action, Action::Pass));
+    let used = events_of(&i.events, "honeytoken.used");
+    assert_eq!(used.len(), 1);
+    assert!(used[0]["evidence"].get("fetched_by").is_none());
+    assert_eq!(used[0]["request"]["lured"], true);
+
+    // A link someone sent a real visitor carries the value in its URL.
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    let link = clicked_link(req("198.51.100.5", BROWSER, "GET", "/?wallet=x"));
+    let i = e.inspect(&with_ext(link, "query", None, true));
+    assert!(!i.contained && i.contain.is_empty());
+    let used = events_of(&i.events, "honeytoken.used");
+    assert_eq!(used[0]["request"]["lured"], true);
+}
+
+#[test]
+fn add_on_uses_are_reported_in_observe_mode_without_containing() {
+    let (mut e, _, _) = contain_engine(Mode::Observe, |_| {});
+    let r = req("198.51.100.4", "python-requests/2.32", "POST", "/api/login");
+    let i = e.inspect(&with_ext(r, "body", Some("/.env"), true));
+    assert!(matches!(i.action, Action::Pass));
+    assert_eq!(events_of(&i.events, "honeytoken.used").len(), 1);
+}
+
+#[test]
+fn a_report_with_no_request_names_the_fetchers_and_contains_only_recent_ones() {
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    let mut fetch = req("203.0.113.20", "curl/8.9", "GET", "/.env");
+    fetch.now_ms = T0;
+    e.inspect(&fetch);
+    // Used elsewhere ten minutes later: the fetcher is contained.
+    let out = report(&mut e, Some("/.env"), true, T0 + 600_000);
+    let used = events_of(&out.events, "honeytoken.used");
+    assert_eq!(used.len(), 1);
+    assert!(used[0].get("session").is_none());
+    assert_eq!(
+        used[0]["evidence"]["fetched_by"].as_array().unwrap().len(),
+        1
+    );
+    assert!(out.contain.iter().any(|m| m.target == "203.0.113.20"));
+
+    // Used five hours later, past the containment window: named, not contained.
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    e.inspect(&fetch);
+    let out = report(&mut e, Some("/.env"), true, T0 + 5 * 3_600_000);
+    let used = events_of(&out.events, "honeytoken.used");
+    assert_eq!(
+        used[0]["evidence"]["fetched_by"].as_array().unwrap().len(),
+        1
+    );
+    assert!(out.contain.is_empty());
+    assert!(!events_of(&out.events, "session.flagged").is_empty());
+}
+
+#[test]
+fn add_ons_report_only_the_rules_made_for_them() {
+    let (mut e, _) = engine(Mode::Protect, |_| {});
+    let r = e.report(lurensic_core::Report {
+        rule: "canary.used".into(),
+        extension: "x".into(),
+        evidence: serde_json::Map::new(),
+        planted_in: None,
+        contain: false,
+        now_ms: T0,
+    });
+    assert!(r.is_err());
+}
+
+#[test]
+fn an_unproven_add_on_use_never_flags_even_when_flagged_sessions_are_contained() {
+    let (mut e, _, _) = contain_engine(Mode::Protect, |c| {
+        c.trigger = lurensic_core::Trigger::Flagged;
+    });
+    let mut events = Vec::new();
+    for n in 0..6 {
+        let mut r = req("198.51.100.4", "python-requests/2.32", "POST", "/api/rpc");
+        r.now_ms = T0 + n * 1000;
+        let i = e.inspect(&with_ext(r, "body", Some("/.env"), false));
+        assert!(!i.contained && i.contain.is_empty(), "request {n}");
+        events.extend(i.events);
+    }
+    assert_eq!(events_of(&events, "honeytoken.used").len(), 1);
+    assert!(events_of(&events, "session.flagged").is_empty());
+}
+
+#[test]
+fn a_planted_value_an_add_on_names_never_reaches_an_event_whole() {
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    let key =
+        "4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw9gYmFU2QR2RbMbpwQ9ZoTNaTdTpRy7Hdfk1G7r1v6ae3y";
+    let mut r = clicked_link(req(
+        "198.51.100.5",
+        BROWSER,
+        "GET",
+        &format!("/?wallet={key}"),
+    ));
+    r = with_ext(r, "query", Some("/.env"), true);
+    r.ext[0].conceal = vec![key.to_string()];
+    r.ext[0]
+        .evidence
+        .insert("note".into(), format!("seen {key}").into());
+    let i = e.inspect(&r);
+    assert!(!i.events.is_empty());
+    for ev in &i.events {
+        assert!(!ev.contains(key), "{ev}");
+    }
+    assert!(i.events.iter().any(|ev| ev.contains("4wBq...ae3y")));
+}
+
+#[test]
+fn a_report_a_day_after_the_fetch_names_nobody() {
+    // A funded wallet swept a day later: the engine's own fetch records are
+    // kept for the session window only, so no machine is named.
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    let mut fetch = req("203.0.113.20", "curl/8.9", "GET", "/.env");
+    fetch.now_ms = T0;
+    e.inspect(&fetch);
+    let out = report(&mut e, Some("/.env"), true, T0 + 24 * 3_600_000);
+    let used = events_of(&out.events, "honeytoken.used");
+    assert_eq!(used.len(), 1);
+    assert_eq!(
+        used[0]["evidence"]["fetched_by"].as_array().map(Vec::len),
+        Some(0),
+        "{}",
+        used[0]["evidence"]
+    );
+    assert!(out.contain.is_empty());
+}
+
+#[test]
+fn an_add_on_answer_keeps_answering_a_contained_machine() {
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    let service = |ip: &str, path: &str, n: u64| {
+        let mut r = with_ext(
+            req(ip, "python-requests/2.32", "GET", path),
+            "header",
+            Some("/.env"),
+            true,
+        );
+        r.now_ms = T0 + n * 1000;
+        r.ext[0].key = format!("step/{n}");
+        r.ext_reply = Some(lurensic_core::ExtReply {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: format!("{{\"step\":{n}}}"),
+            app_401: false,
+        });
+        r
+    };
+    let first = e.inspect(&service("198.51.100.4", "/internal/custody/v1/wallets", 1));
+    assert!(first.contained, "the token contains the sender");
+    assert_eq!(respond_body(&first).unwrap().1, "{\"step\":1}");
+    let second = e.inspect(&service(
+        "198.51.100.4",
+        "/internal/custody/v1/withdrawals",
+        2,
+    ));
+    assert_eq!(respond_body(&second).unwrap().1, "{\"step\":2}");
+    // Each step raises its own event.
+    assert_eq!(events_of(&second.events, "honeytoken.used").len(), 1);
+    // Anything else the contained machine asks for never reaches the app.
+    let other = e.inspect(&req(
+        "198.51.100.4",
+        "python-requests/2.32",
+        "GET",
+        "/api/orders",
+    ));
+    assert!(other.contained);
+    assert!(matches!(other.action, Action::Respond { .. }));
+}
+
+#[test]
+fn an_add_on_line_can_name_the_app_s_own_origin() {
+    for (host, origin) in [
+        ("shop.example.co.nz", "https://shop.example.co.nz"),
+        ("localhost:8080", "http://localhost:8080"),
+        ("127.0.0.1:3000", "http://127.0.0.1:3000"),
+        (
+            "host.docker.internal:8080",
+            "http://host.docker.internal:8080",
+        ),
+        ("demo-shop:3000", "http://demo-shop:3000"),
+        ("shop.example.co.nz:8080", "http://shop.example.co.nz:8080"),
+        ("shop.example.co.nz:443", "https://shop.example.co.nz:443"),
+    ] {
+        let (mut e, _) = engine(Mode::Protect, |_| {});
+        e.extend(vec![("SERVICE_URL".into(), "{origin}/internal/v1".into())])
+            .unwrap();
+        let mut r = req("203.0.113.9", "curl/8.9", "GET", "/.env");
+        r.host = host.into();
+        r.headers[1].1 = host.into();
+        let body = respond_body(&e.inspect(&r)).unwrap().1;
+        assert!(
+            body.contains(&format!("SERVICE_URL={origin}/internal/v1\n")),
+            "{host}: {body}"
+        );
+    }
+}
+
+#[test]
+fn a_planted_value_in_the_referer_of_a_real_visitor_never_contains() {
+    // A crafted link carries a planted key. The visitor's browser then sends
+    // that URL as Referer on the page's own same-origin requests.
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    let (key, _) = planted_values(&mut e)
+        .into_iter()
+        .next()
+        .expect("a planted value");
+    let mut r = req("198.51.100.77", BROWSER, "GET", "/api/cart");
+    r.headers.extend([
+        ("sec-fetch-site".into(), "same-origin".into()),
+        ("sec-fetch-mode".into(), "cors".into()),
+        ("sec-fetch-dest".into(), "empty".into()),
+        (
+            "referer".into(),
+            format!("https://shop.example.co.nz/promo?code={key}"),
+        ),
+    ]);
+    let i = e.inspect(&r);
+    assert!(!i.contained, "a real visitor's Referer must never contain");
+    assert!(
+        !events_of(&i.events, "honeytoken.used").is_empty(),
+        "still reported"
+    );
+}
+
+#[test]
+fn a_planted_value_a_page_copies_into_its_own_api_call_never_contains() {
+    // A crafted /search?q=KEY page calls /api/search?q=KEY from its own script.
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    let (key, _) = planted_values(&mut e)
+        .into_iter()
+        .next()
+        .expect("a planted value");
+    let mut r = req(
+        "198.51.100.78",
+        BROWSER,
+        "GET",
+        &format!("/api/search?q={key}"),
+    );
+    r.headers.extend([
+        ("sec-fetch-site".into(), "same-origin".into()),
+        ("sec-fetch-mode".into(), "cors".into()),
+        ("sec-fetch-dest".into(), "empty".into()),
+        (
+            "referer".into(),
+            format!("https://shop.example.co.nz/search?q={key}"),
+        ),
+    ]);
+    let i = e.inspect(&r);
+    assert!(
+        !i.contained,
+        "a page's own call must never contain the visitor"
+    );
+}
+
+/// A page's own script call, as a browser marks it.
+fn own_script(mut r: Request) -> Request {
+    r.headers.extend([
+        ("sec-fetch-site".into(), "same-origin".into()),
+        ("sec-fetch-mode".into(), "cors".into()),
+        ("sec-fetch-dest".into(), "empty".into()),
+    ]);
+    r
+}
+
+#[test]
+fn a_page_echo_is_reported_but_never_flags_or_contains_even_when_flagged_sessions_are() {
+    let (mut e, _, _) = contain_engine(Mode::Protect, |c| {
+        c.trigger = lurensic_core::Trigger::Flagged;
+    });
+    let (key, _) = planted_values(&mut e).into_iter().next().unwrap();
+    let ip = "198.51.100.79";
+    let i = e.inspect(&own_script(req(
+        ip,
+        BROWSER,
+        "GET",
+        &format!("/api/search?q={key}"),
+    )));
+    assert!(!i.contained);
+    let used = events_of(&i.events, "honeytoken.used");
+    assert_eq!(used.len(), 1, "the use is still reported");
+    assert_eq!(used[0]["request"]["lured"], true);
+    assert!(events_of(&i.events, "session.flagged").is_empty());
+    // The visitor's next requests from the same page go through.
+    let next = e.inspect(&own_script(req(ip, BROWSER, "GET", "/api/products")));
+    assert!(!next.contained);
+    assert_eq!(respond_status(&next), None);
+}
+
+#[test]
+fn a_tool_that_sends_browser_headers_is_still_contained_on_a_decoy() {
+    let (mut e, _, route) = contain_engine(Mode::Protect, |_| {});
+    let i = e.inspect(&own_script(req("203.0.113.80", "curl/8.9", "GET", &route)));
+    assert!(i.contained, "a page never calls a decoy route");
+    assert!(!events_of(&i.events, "decoy.route").is_empty());
+}
+
+#[test]
+fn an_add_on_note_is_an_info_event_that_never_scores() {
+    let (mut e, _, _) = contain_engine(Mode::Protect, |_| {});
+    let mut evidence = serde_json::Map::new();
+    evidence.insert("lookup".into(), "done".into());
+    let events = e.note(lurensic_core::Note {
+        extension: "test-addon".into(),
+        evidence,
+        request: Some(req("198.51.100.4", "curl/8.9", "GET", "/")),
+        now_ms: T0,
+    });
+    let notes = events_of(&events, "extension.note");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["severity"], "info");
+    assert_eq!(notes[0]["evidence"]["extension"], "test-addon");
+    assert_eq!(events.len(), 1, "nothing else: no flag, no containment");
+}
+
+#[test]
+fn an_add_on_origin_never_changes_with_what_the_caller_sends() {
+    let body = |site: &str, host: &str, forwarded: Option<&str>| {
+        let (mut e, _) = engine(Mode::Protect, |c| c.site = site.into());
+        e.extend(vec![("SERVICE_URL".into(), "{origin}/internal/v1".into())])
+            .unwrap();
+        let mut r = req("203.0.113.9", "curl/8.9", "GET", "/.env");
+        r.host = host.into();
+        r.headers[1].1 = host.into();
+        if let Some(f) = forwarded {
+            r.headers.push(("x-forwarded-host".into(), f.into()));
+        }
+        respond_body(&e.inspect(&r)).unwrap().1
+    };
+    // A proxy that rewrote Host to its upstream: the configured name instead.
+    let site = "shop.example.co.nz";
+    let plain = body(site, "app-upstream:8080", None);
+    assert!(plain.contains("SERVICE_URL=https://shop.example.co.nz/internal/v1"));
+    // A caller that varies Host or the forwarding header gets the same file,
+    // since a real file never changes with the request.
+    assert_eq!(body(site, "www.shop.example.co.nz", None), plain);
+    assert_eq!(
+        body(site, "evil.example.net", Some("other.example.org")),
+        plain
+    );
+    // Without a configured name, a forwarding header is not trusted.
+    assert!(body("", "app-upstream:8080", Some("evil.example.net"))
+        .contains("SERVICE_URL=http://app-upstream:8080/internal/v1"));
+}
+
+#[test]
+fn a_page_echo_of_an_add_on_value_never_contains_the_visitor() {
+    for flagged in [false, true] {
+        let (mut e, _, _) = contain_engine(Mode::Protect, |c| {
+            if flagged {
+                c.trigger = lurensic_core::Trigger::Flagged;
+            }
+        });
+        let ip = "198.51.100.81";
+        let r = with_ext(
+            own_script(req(ip, BROWSER, "GET", "/api/search?q=planted")),
+            "query",
+            Some("/.env"),
+            true,
+        );
+        let i = e.inspect(&r);
+        assert!(!i.contained, "flagged trigger {flagged}");
+        assert_eq!(events_of(&i.events, "honeytoken.used").len(), 1);
+        let next = e.inspect(&own_script(req(ip, BROWSER, "GET", "/api/products")));
+        assert!(!next.contained, "flagged trigger {flagged}");
+    }
+}

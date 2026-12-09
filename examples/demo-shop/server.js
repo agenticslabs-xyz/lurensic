@@ -18,6 +18,28 @@ const containment = ['shadow', 'block'].includes(env.LURENSIC_CONTAINMENT) ? env
 const plantedBugs = env.PLANTED_BUGS === '1';
 // DEMO_RESPOND=1 makes the shop act on tripwires through onDetect, blocking the address and locking the account.
 const respond = env.DEMO_RESPOND === '1';
+// CRYPTO_CHECKOUT=1 adds USDC checkout on Solana, wallet sign-in and crypto refunds.
+const cryptoCheckout = env.CRYPTO_CHECKOUT === '1';
+// WALLETS turns on the honey wallets add-on: service, key, or both as service,key.
+// WALLETS_ORIGIN is the address the fake .env names for the wallet service, and
+// WALLETS_LEDGER (such as SOL:42.5) shows a ledger balance for the wallet.
+const walletBait = (env.WALLETS ?? '').split(',').map((b) => b.trim()).filter((b) => b === 'service' || b === 'key');
+const walletLedger = /^([A-Z]{2,10}):(\d+(\.\d+)?)$/.exec(env.WALLETS_LEDGER ?? '');
+const extensions = [];
+if (walletBait.length) {
+  const { honeyWallets } = await import('@agenticslabs/lurensic-wallets');
+  extensions.push(
+    honeyWallets({
+      bait: walletBait,
+      service: {
+        ...(env.WALLETS_ORIGIN && { origin: env.WALLETS_ORIGIN }),
+        ...(walletLedger && { ledger: { asset: walletLedger[1], amount: walletLedger[2] } }),
+      },
+      // A lookup reads the attacker wallet's history from a public Solana RPC.
+      ...(env.WALLETS_LOOKUP && { lookup: { rpc: env.WALLETS_LOOKUP } }),
+    }),
+  );
+}
 
 // The secret comes from LURENSIC_SECRET, or else from a file created once in the data folder.
 function loadSecret() {
@@ -47,6 +69,7 @@ const app = createApp(
     secret: loadSecret(),
     mode,
     destinations: [consoleDestination({ minSeverity: 'medium' }), fileDestination({ path: eventsPath })],
+    ...(extensions.length && { extensions }),
     ...(containment && {
       containment: { action: containment },
       // A provider-neutral enforcer. The bench runs on loopback, so private
@@ -62,13 +85,14 @@ const app = createApp(
     accessLog: (record) => appendFile(accessPath, JSON.stringify(record) + '\n', { mode: 0o600 }, () => {}),
     plantedBugs,
     respond,
+    cryptoCheckout,
   },
 );
 
 const server = app.listen(port, () => {
   console.log(`Northwind Outfitters is running on http://localhost:${port} with Lurensic in ${mode} mode (deployment ${app.lurensic.deployment ?? 'DISABLED'})`);
   console.log(`Lurensic events are written to ${eventsPath} and requests to ${accessPath}`);
-  console.log(`Containment ${containment ?? 'off'}${containment ? `, blocklist ${blocklistPath}` : ''}. Planted bugs ${plantedBugs ? 'on' : 'off'}. Response through onDetect ${respond ? 'on' : 'off'}.`);
+  console.log(`Containment ${containment ?? 'off'}${containment ? `, blocklist ${blocklistPath}` : ''}. Planted bugs ${plantedBugs ? 'on' : 'off'}. Response through onDetect ${respond ? 'on' : 'off'}. Crypto checkout ${cryptoCheckout ? 'on' : 'off'}. Honey wallets ${walletBait.length ? walletBait.join(' and ') : 'off'}.`);
 });
 
 for (const sig of ['SIGINT', 'SIGTERM']) {

@@ -285,6 +285,35 @@ agent refused, because the canary is in place either way.
 
 The full guide is [Protect an AI agent](../guides/protect-an-ai-agent.md).
 
+## Step 10. Honey wallets, only if the app handles crypto
+
+Do this step when the app holds or moves crypto, such as a wallet, an exchange, a payment app or an app with wallet
+sign-in. Do it only when the owner agrees. It needs protect mode and version 0.7.0 or newer of the packages.
+
+1. Install the add-on with the app's package manager, `npm install @agenticslabs/lurensic-wallets`.
+2. Add it to the options of the existing `lurensic(...)` call. Do not create a second middleware.
+
+   ```js
+   import { honeyWallets } from '@agenticslabs/lurensic-wallets';
+
+   app.use(lurensic({ mode: 'protect', extensions: [honeyWallets()], subject, onDetect }));
+   ```
+
+3. Set `site` or `LURENSIC_SITE` to the app's public host name, so the fake `.env` names the wallet service on the
+   right origin. Behind a proxy that rewrites the host, pass `honeyWallets({ service: { origin: 'https://<host>' } })`.
+4. In `onDetect`, treat `honeytoken.used` with `evidence.extension === 'wallets'` like any honeytoken. When
+   `evidence.destination_proven` is true, `evidence.destination` is a wallet the attacker controls. Log it for the
+   owner. Calls with `evidence.agent` came from an agent's leaked prompt, so notify that agent's owner as in step 9.
+5. Ask the owner whether they want lookups of proven wallets. If so, pass `lookup: { rpc: process.env.SOLANA_RPC_URL }`
+   and have the owner set that variable to their own provider URL.
+
+**Check.** Restart the app and confirm the startup line ends with `Add-ons: wallets.` Fetch `/.env` with a script user
+agent, such as `curl -A python-requests/2.32 http://localhost:3000/.env`. It must hold a URL with `/internal/` and a
+token named after the same service. Do not call that URL with the token from your own machine on a shared or
+production deployment, because the call is reported as an attack.
+
+The full guide is [Honey wallets](../guides/honey-wallets.md).
+
 ## Reading doctor output
 
 `lurensic doctor --json` prints `{"checks":[{"id","status","message","fix"}]}`. Statuses are `pass`, `info`, `warn` and
@@ -297,6 +326,7 @@ The full guide is [Protect an AI agent](../guides/protect-an-ai-agent.md).
 - What `onDetect` does and what `subject` identifies.
 - Whether agent canaries are in place, where the prompt is built and that a canary reports a leak but does not stop
   prompt injection.
+- Whether honey wallets are in place and whether lookups are on.
 - Where events and the blocklist are written.
 - How to switch Lurensic off in an emergency, `LURENSIC_DISABLED=1`.
 - Anything you did not do and why.

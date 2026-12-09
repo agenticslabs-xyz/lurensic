@@ -448,6 +448,33 @@ pub const CONTAINMENT_TRIPWIRES: &[&str] = &[
     "decoy.route",
     "tamper.sealed_value",
 ];
+
+/// The rules an add-on may report through `Engine::report`. Add-ons plant
+/// their own values and decoys, so a detection of theirs is one of these, and
+/// a host's `onDetect` handles it like Lurensic's own.
+pub const REPORTABLE: &[&str] = &["honeytoken.used", "decoy.route", "decoy.param"];
+
+/// The rule an add-on reports, if it may report it.
+pub fn reportable(id: &str) -> Option<&'static RuleDef> {
+    match id {
+        "honeytoken.used" => Some(&HONEYTOKEN_USED),
+        "decoy.route" => Some(&DECOY_ROUTE),
+        "decoy.param" => Some(&DECOY_PARAM),
+        _ => None,
+    }
+}
+rule!(
+    EXTENSION_NOTE,
+    "extension.note",
+    "Add-on note",
+    "extension",
+    Info,
+    High,
+    0,
+    0,
+    false,
+    []
+);
 rule!(
     SYSTEM_STARTED,
     "system.started",
@@ -889,9 +916,11 @@ pub fn payload_rules(p: &Param) -> Vec<&'static RuleDef> {
     if any_word(&m, &set, NOSQLI_VALUES) && !hits.iter().any(|r| r.id == PAYLOAD_NOSQLI.id) {
         hits.push(&PAYLOAD_NOSQLI);
     }
-    if matches!(p.loc, Loc::Query | Loc::Path | Loc::Header) {
+    if matches!(p.loc, Loc::Query | Loc::Path | Loc::Header | Loc::Referer) {
         let decoded = crate::normalize::deep_decode(&p.value);
-        if decoded.contains("\r\n") || (decoded.contains('\n') && p.loc != Loc::Header) {
+        if decoded.contains("\r\n")
+            || (decoded.contains('\n') && !matches!(p.loc, Loc::Header | Loc::Referer))
+        {
             hits.push(&PAYLOAD_CRLF);
         }
     }

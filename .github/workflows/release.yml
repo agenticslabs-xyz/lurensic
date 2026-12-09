@@ -1,6 +1,6 @@
 name: release
 
-# Publishes the three packages to npm when a version tag such as v0.2.0 is
+# Publishes the four packages to npm when a version tag such as v0.2.0 is
 # pushed. Set the version first with `pnpm release:version 0.2.0`, commit, then
 # tag and push the tag. CONTRIBUTING.md has the full steps.
 on:
@@ -36,7 +36,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: node scripts/release.mjs check "$GITHUB_REF_NAME"
       - run: pnpm test
-      - run: node scripts/compat.mjs --only express5,express4,hono,cli,require,types,bundle
+      - run: node scripts/compat.mjs --only express5,express4,hono,cli,require,types,bundle,wallets
       # pnpm publishes the core before the adapters and replaces workspace:^
       # with the real version. npm authenticates this workflow through trusted
       # publishing, so no token is stored. Provenance is only possible from a

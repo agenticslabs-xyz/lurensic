@@ -15,7 +15,8 @@ export interface LurensicEvent {
   deployment: string;
   instance: string;
   mode: Mode;
-  type: 'detection' | 'session' | 'system';
+  /** `extension` is an add-on's note, such as a wallet lookup. It is info severity and never a detection. */
+  type: 'detection' | 'session' | 'system' | 'extension';
   /** Rule id, e.g. `honeytoken.used`, `canary.used`, `payload.sqli`, `session.flagged`. */
   rule: string;
   title: string;
@@ -228,6 +229,90 @@ export interface ContainmentOptions {
   shadowCacheBytes?: number;
 }
 
+/** Rules an add-on may report. Each one is a rule the engine already has. */
+export type ExtensionRule = 'honeytoken.used' | 'decoy.route' | 'decoy.param';
+
+/** A use of an add-on's bait. */
+export interface ExtensionDetection {
+  rule: ExtensionRule;
+  /** Short facts for the event. Strings are cut to 256 characters, at most 16 keys. Never put a full secret here. */
+  evidence?: Record<string, string | number | boolean>;
+  /** The planted file the bait was in, such as `/.env`. Machines that fetched it are named and linked. */
+  plantedIn?: string;
+  /**
+   * Where the request carried the bait. A value in the URL or a simple form
+   * could come from a crafted link a real visitor followed, so the engine
+   * never contains on it, nor on one only in `Referer`, which a browser fills
+   * in. Leave it out for a use the request as a whole made.
+   */
+  location?: 'query' | 'path' | 'header' | 'cookie' | 'body' | 'referer';
+  /** Separates this add-on's events within a session, such as one per step. The same key is reported once per session. */
+  key?: string;
+  /** Planted values the request carries, such as a key. Events never show them whole. At most 4. */
+  conceal?: string[];
+  /**
+   * The use proves an attacker, for example a signature only the planted key
+   * could make. Without it the engine reports but never contains. Detections
+   * with no request contain only machines that fetched the planted file
+   * shortly before.
+   */
+  contain?: boolean;
+}
+
+/** An answer an add-on gives for a request, in protect mode only. */
+export interface ExtensionResponse {
+  status: number;
+  headers?: Array<[string, string]>;
+  body: string;
+  /** For a 401, use the app's own 401 body once Lurensic has seen one. */
+  app401?: boolean;
+}
+
+export interface ExtensionContext {
+  /**
+   * A value derived from LURENSIC_SECRET and the label. The same secret gives
+   * the same value. `previous` is the value under the previous secret.
+   */
+  derive(label: string): { value: string; previous: string | null };
+  /** Report a use that came without a request, such as a transfer seen on a chain. */
+  report(detection: ExtensionDetection): void;
+  /**
+   * Log something the add-on learned that is not a detection, such as what a
+   * public lookup found. It becomes an `extension.note` info event.
+   */
+  note(evidence: Record<string, string | number | boolean>, req?: HttpRequest): void;
+  /** Background work, such as a lookup. `flush` waits for it. */
+  track(work: Promise<unknown>): void;
+  warn(message: string): void;
+}
+
+/**
+ * An add-on, such as `@agenticslabs/lurensic-wallets`. Every call runs
+ * fail-open. An add-on that throws is skipped and the request goes on.
+ */
+export interface LurensicExtension {
+  /** Short name, shown in the evidence of the events it reports. */
+  name: string;
+  /** Runs once at startup. Returns lines to add to the fake `.env`. */
+  setup?(ctx: ExtensionContext): { env?: Array<[string, string]> } | void;
+  /** Looks at each request for a use of the add-on's bait. */
+  inspect?(req: HttpRequest): ExtensionDetection | null | undefined;
+  /**
+   * Answers one of the add-on's own routes, in protect mode. The answer also
+   * goes to a contained machine, as Lurensic's own decoys do. Answer only
+   * requests that carry something only an attacker has, so a real route on
+   * the same path keeps working for real visitors.
+   */
+  respond?(req: HttpRequest): ExtensionResponse | null | undefined;
+  /**
+   * A sentence for an AI agent's system prompt that holds the add-on's bait
+   * for that agent. `canaryPrompt` adds it after the canary's sentence.
+   * `origin` is the app's public origin, such as `https://shop.example.com`,
+   * when the site is configured. Return nothing to add nothing.
+   */
+  agentPrompt?(agent: string, ctx: { origin: string | null }): string | null | undefined;
+}
+
 export interface LurensicOptions {
   /**
    * Called with each detection, so your code decides what happens next, such
@@ -404,6 +489,8 @@ export interface LurensicOptions {
   env?: Record<string, string | undefined>;
   /** Where Lurensic reports its own problems, and with `info`, one line at startup. Defaults to `console`. */
   logger?: { warn(message: string): void; info?(message: string): void };
+  /** Add-ons that plant their own bait and report its use, such as `@agenticslabs/lurensic-wallets`. */
+  extensions?: LurensicExtension[];
 }
 
 export interface LurensicStats {
@@ -438,6 +525,8 @@ export interface CanaryOptions {
 export interface CanaryPromptOptions extends CanaryOptions {
   /** What the prompt calls the canary. By default a label chosen from your secret, such as `operations API key`. */
   label?: string;
+  /** Add the add-ons' sentences for the agent, such as a honey wallet service. Default true. */
+  addOns?: boolean;
 }
 
 /** A response, as passed to `Lurensic.response`. */

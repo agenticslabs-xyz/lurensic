@@ -1,0 +1,68 @@
+{
+  "name": "@agenticslabs/lurensic-wallets",
+  "version": "0.7.0",
+  "description": "Honey wallets for Lurensic. A decoy wallet service and planted Solana keys that only an attacker would use. Every step toward the key is reported, and a wallet the attacker proves they control is logged.",
+  "license": "Apache-2.0",
+  "author": "Agentics Labs (https://agenticslabs.xyz)",
+  "homepage": "https://lurensic.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/agenticslabs-xyz/lurensic.git",
+    "directory": "packages/wallets"
+  },
+  "bugs": {
+    "url": "https://github.com/agenticslabs-xyz/lurensic/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "security",
+    "deception",
+    "honeypot",
+    "honeytoken",
+    "honey-wallet",
+    "solana",
+    "web3",
+    "crypto",
+    "wallet",
+    "ai-agents",
+    "ai-agent-security"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test \"test/**/*.test.mjs\""
+  },
+  "dependencies": {
+    "@noble/curves": "^2.5.0",
+    "@noble/hashes": "^2.5.0",
+    "@scure/base": "^2.4.0"
+  },
+  "peerDependencies": {
+    "@agenticslabs/lurensic": "workspace:^"
+  },
+  "devDependencies": {
+    "@agenticslabs/lurensic": "workspace:^",
+    "@solana/web3.js": "^1.99.0",
+    "@agenticslabs/lurensic-express": "workspace:^",
+    "express": "^5.1.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
