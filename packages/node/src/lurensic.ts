@@ -521,10 +521,12 @@ export class Lurensic {
       const containment = options.containment
         ? `Containment is on and answers with ${(options.containment === true ? undefined : options.containment.action) ?? 'shadow'}.`
         : 'Containment is off.';
+      // Add-ons that failed to start were left out during boot and are not named.
+      const addOns = this.extensions.length ? ` Add-ons: ${this.extensions.map((e) => e.name.slice(0, 32)).join(', ')}.` : '';
       try {
         info?.(
           `[lurensic] Lurensic ${PACKAGE_VERSION} (build ${BUILD_ID}) started in ${this.mode} mode. ` +
-            `${describeClientAddress(address)} ${containment}`,
+            `${describeClientAddress(address)} ${containment}${addOns}`,
         );
       } catch {
         /* never throw from logging */

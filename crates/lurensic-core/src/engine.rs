@@ -260,7 +260,7 @@ impl Request {
         let lower = |h: &str| self.header(h).map(|v| v.trim().to_ascii_lowercase());
         lower("sec-fetch-site").as_deref() == Some("same-origin")
             && lower("sec-fetch-mode").is_some_and(|m| m == "cors" || m == "same-origin")
-            && lower("sec-fetch-dest").is_none_or(|d| d.is_empty() || d == "empty")
+            && lower("sec-fetch-dest").map_or(true, |d| d.is_empty() || d == "empty")
     }
 
     /// Whether the client says it is a link preview or a search crawler. They
@@ -2553,7 +2553,7 @@ impl Engine {
                 && !private_suffix
                 && !name.starts_with('[')
                 && name.parse::<std::net::Ipv4Addr>().is_err()
-                && port.is_none_or(|p| p == "443" || p == "8443")
+                && port.map_or(true, |p| p == "443" || p == "8443")
         };
         // The configured name when there is one, so the file reads the same
         // whatever Host or forwarding header a caller sends. A real file never

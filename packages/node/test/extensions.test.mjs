@@ -160,8 +160,11 @@ test('an add-on that throws is skipped and requests pass on', () => {
     },
     respond: () => ({ status: 200, body: 'should not answer' }),
   };
-  const k = new Lurensic({ secret: SECRET, mode: 'protect', destinations: [], logger: { warn: (m) => warnings.push(m) }, extensions: [broken, failsToStart] });
+  const infos = [];
+  const k = new Lurensic({ secret: SECRET, mode: 'protect', destinations: [], logger: { warn: (m) => warnings.push(m), info: (m) => infos.push(m) }, extensions: [broken, failsToStart] });
   assert.equal(k.isEnabled, true);
+  // The startup line names the add-ons that started, and only those.
+  assert.ok(infos[0]?.endsWith(' Add-ons: broken.'), infos[0]);
   const v = k.inspect(request('9.9.9.9', '/'));
   assert.equal(v.action.type, 'pass');
   assert.ok(warnings.some((w) => w.includes('no-start add-on failed to start')), warnings.join('\n'));
