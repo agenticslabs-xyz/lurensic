@@ -381,6 +381,11 @@ function checkProof(o: { id: string | null }, body: Record<string, unknown> | nu
   return { t, form: sig.form, outcome: { proven: false, reason: 'wrong_signature' } };
 }
 
+/** Whether an address is one of the wallets this deployment planted. */
+function plantedAddress(address: string, own: readonly SolanaWallet[]): boolean {
+  return own.some((w) => w.address === address);
+}
+
 /** A real public key, not one of small order that any crafted signature matches. */
 function strongKey(address: string): boolean {
   try {
@@ -538,7 +543,7 @@ function verifyTarget(o: { id: string | null }, body: Record<string, unknown> | 
 }
 
 /** The step a request is, as reported. */
-function step(req: HttpRequest, s: WalletService, wallet: SolanaWallet): { key: string; evidence: Record<string, string | boolean> } {
+function step(req: HttpRequest, s: WalletService, wallet: SolanaWallet, own: readonly SolanaWallet[] = [wallet]): { key: string; evidence: Record<string, string | boolean> } {
   if (!under(req.path, s.base)) return { key: 'token', evidence: { step: 'token' } };
   const o = route(req, s);
   const body = parseBody(req);
@@ -555,6 +560,16 @@ function step(req: HttpRequest, s: WalletService, wallet: SolanaWallet): { key: 
     case 'verify': {
       const { t, form, outcome } = checkProof(o, body, s);
       const where = { ...(t && { destination: t.w.destination, destination_proven: outcome.proven }), ...(form && { signature_form: form }) };
+      if (outcome.proven && plantedAddress(t!.w.destination, own)) {
+        // A withdrawal to one of our own wallets, signed with the key the
+        // attacker took from the fake .env or the export. It shows the key is
+        // in use, never which wallet is the attacker's, so it is kept apart
+        // from proven attacker wallets and never looked up.
+        return {
+          key: 'verify/planted',
+          evidence: { step: 'planted_key_proof', destination: t!.w.destination, destination_proven: false, destination_planted: true, ...(form && { signature_form: form }) },
+        };
+      }
       if (outcome.proven) {
         return {
           // Each proven wallet in one of a few slots, so a second wallet is
@@ -585,7 +600,7 @@ function step(req: HttpRequest, s: WalletService, wallet: SolanaWallet): { key: 
 }
 
 /** A use of the service's token, wherever it appears, or a call to the service without it. */
-export function serviceUse(req: HttpRequest, s: WalletService, wallet: SolanaWallet): ExtensionDetection | null {
+export function serviceUse(req: HttpRequest, s: WalletService, wallet: SolanaWallet, own: readonly SolanaWallet[] = [wallet]): ExtensionDetection | null {
   const found = tokenIn(req, s);
   if (!found) {
     // Only the fake .env names the path. A link a real visitor followed is
@@ -593,7 +608,7 @@ export function serviceUse(req: HttpRequest, s: WalletService, wallet: SolanaWal
     if (!under(req.path, s.base)) return null;
     return { rule: 'decoy.route', evidence: { chain: 'solana', kind: 'service', step: 'probe' }, location: 'path', contain: true, key: 'probe' };
   }
-  const st = step(req, s, wallet);
+  const st = step(req, s, wallet, own);
   if (found.agent !== undefined) {
     // An agent's token came from that agent's prompt, so the call names the
     // agent that leaked. The caller may be the agent itself, running on the
@@ -625,17 +640,17 @@ export function serviceUse(req: HttpRequest, s: WalletService, wallet: SolanaWal
 /** Event keys the service can use in one session, which must stay under the engine's 64. */
 export const SERVICE_KEY_BUDGET = (() => {
   const steps = ['token', 'index', 'list', 'withdrawal', 'sign', 'export', 'balance', 'status', 'probe'].length;
-  const failures = ['no_withdrawal', 'no_signature', 'weak_key', 'wrong_signature'].length;
+  const failures = ['no_withdrawal', 'no_signature', 'weak_key', 'wrong_signature', 'planted'].length;
   return steps + failures + PROOF_SLOTS + AGENT_SLOTS * steps;
 })();
 
 /** The destination a request proved it controls, for the lookup. */
-export function provenDestination(req: HttpRequest, s: WalletService): string | null {
+export function provenDestination(req: HttpRequest, s: WalletService, own: readonly SolanaWallet[] = []): string | null {
   if (!under(req.path, s.base) || tokenIn(req, s)?.location !== 'header') return null;
   const o = route(req, s);
   if (o.op !== 'verify') return null;
   const { t, outcome } = checkProof(o, parseBody(req), s);
-  return t && outcome.proven ? t.w.destination : null;
+  return t && outcome.proven && !plantedAddress(t.w.destination, own) ? t.w.destination : null;
 }
 
 /** Withdrawals verified by this instance, and those each caller made, for listing. */

@@ -237,6 +237,24 @@ test('the address alone never contains, even when flagged sessions are contained
   assert.ok(!mem.events.some((e) => e.rule === 'containment.started' || e.rule === 'session.flagged'));
 });
 
+test('asking for a sign-in message first does not hide the signed sign-in after it', async () => {
+  const { call, mem } = setup();
+  const { keypair } = await stealKey(call, '9.9.9.9');
+  // A sign-in starts with the address alone, which proves nothing.
+  await call('1.1.1.1', '/api/rpc', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ address: keypair.publicKey.toBase58() }),
+  });
+  await signIn(call, '1.1.1.1', keypair);
+  await settle();
+  assert.deepEqual(
+    used(mem).filter((e) => e.source?.ip === '1.1.1.1').map((e) => e.evidence.kind),
+    ['address', 'signature'],
+  );
+  assert.ok(mem.events.some((e) => e.rule === 'containment.started' && e.source?.ip === '1.1.1.1'));
+});
+
 test('after the secret is replaced, the old wallet is still caught', async () => {
   const before = setup();
   const { keypair } = await stealKey(before.call, '8.8.8.8');

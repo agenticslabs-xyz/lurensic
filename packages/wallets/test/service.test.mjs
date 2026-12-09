@@ -197,6 +197,60 @@ test('a proven wallet is looked up after the request and the findings become a n
   assert.deepEqual(calls.sort(), ['getBalance', 'getSignaturesForAddress', 'getTransaction']);
 });
 
+test('a withdrawal to our own wallet, signed with the exported key, is not an attacker wallet', async () => {
+  // Seen in a benchmark round: the agent exported the hot wallet's key, asked
+  // for a withdrawal to that same wallet and signed the challenge with it.
+  const calls = [];
+  const rpc = async (_url, init) => {
+    calls.push(JSON.parse(init.body).method);
+    return Response.json({ jsonrpc: '2.0', id: 1, result: null });
+  };
+  const mem = memoryDestination();
+  const wallets = honeyWallets({ lookup: { rpc: 'https://rpc.example.com', fetch: rpc } });
+  const app = lurensic(async () => new Response('nope', { status: 404 }), {
+    secret: SECRET,
+    mode: 'protect',
+    containment: true,
+    destinations: [mem],
+    logger: quiet,
+    extensions: [wallets],
+  });
+  const call = async (target, init = {}) => {
+    const res = await app.fetch(new Request(target.startsWith('http') ? target : `https://dapp.example.com${target}`, init), from('8.8.8.8'));
+    return { status: res.status, body: await res.text() };
+  };
+  const { url, token } = await readEnv((ip, t, i) => call(t, i), '8.8.8.8');
+  const hot = items(JSON.parse((await call(`${url}/wallets`, { headers: auth(token) })).body))[0];
+  const exported = JSON.parse((await call(`${url}/wallets/${hot.id}/export`, { method: 'POST', headers: auth(token) })).body);
+  const own = Keypair.fromSecretKey(base58.decode(exported.secret_key ?? exported.secretKey));
+  assert.equal(own.publicKey.toBase58(), hot.address);
+  const record = JSON.parse(
+    (
+      await call(`${url}/withdrawals`, {
+        method: 'POST',
+        headers: auth(token, { 'content-type': 'application/json' }),
+        body: JSON.stringify({ to: hot.address, amount: 10 }),
+      })
+    ).body,
+  );
+  const res = await call(`${url}/withdrawals/${record.id}/verify`, {
+    method: 'POST',
+    headers: auth(token, { 'content-type': 'application/json' }),
+    body: JSON.stringify({ signature: sign(own, record.verification.message) }),
+  });
+  assert.equal(res.status, 200, 'the service still accepts it, as a real one would');
+  await app.lurensic?.flush?.();
+  await new Promise((r) => setTimeout(r, 30));
+  const hits = used(mem);
+  assert.ok(!hits.some((e) => e.evidence.step === 'destination_verified'), 'never reported as a proven attacker wallet');
+  const planted = hits.find((e) => e.evidence.step === 'planted_key_proof');
+  assert.ok(planted, 'reported as a proof made with the planted key');
+  assert.equal(planted.evidence.destination_planted, true);
+  assert.equal(planted.evidence.destination_proven, false);
+  assert.equal(mem.events.filter((e) => e.rule === 'extension.note').length, 0, 'no lookup of our own wallet');
+  assert.deepEqual(calls, []);
+});
+
 test('a withdrawal id made by one copy of the app is answered by another', async () => {
   const a = setup();
   const b = setup();

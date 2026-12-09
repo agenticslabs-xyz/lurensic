@@ -237,12 +237,16 @@ export function findUse(req: HttpRequest, wallets: SolanaWallet[]): ExtensionDet
     address: mask(w.address),
     ...(w.previous && { previous_secret: true }),
   });
+  // One event per kind of use and place in a session. Without it the address
+  // in a sign-in message request, which proves nothing, would hide the signed
+  // sign-in that follows it in the same session, and nobody would be contained.
+  const key = (w: SolanaWallet, kind: string, location: Location) => `solana/${w.previous ? 'previous' : 'current'}/${kind}/${location}`;
 
   // The key itself, as planted.
   for (const w of wallets) {
     const hit = all.find((p) => p.text.includes(w.secretKey));
     if (hit) {
-      return { rule: 'honeytoken.used', evidence: evidence(w, 'secret_key'), plantedIn: '/.env', location: hit.location, contain: true, conceal: [w.secretKey] };
+      return { rule: 'honeytoken.used', evidence: evidence(w, 'secret_key'), plantedIn: '/.env', location: hit.location, key: key(w, 'secret_key', hit.location), contain: true, conceal: [w.secretKey] };
     }
   }
 
@@ -255,7 +259,7 @@ export function findUse(req: HttpRequest, wallets: SolanaWallet[]): ExtensionDet
       if (!tx) continue;
       for (const w of wallets) {
         if (includes(tx, w.publicKey) && signedTransaction(tx, w)) {
-          return { rule: 'honeytoken.used', evidence: evidence(w, 'transaction'), plantedIn: '/.env', location: 'body', contain: true };
+          return { rule: 'honeytoken.used', evidence: evidence(w, 'transaction'), plantedIn: '/.env', location: 'body', key: key(w, 'transaction', 'body'), contain: true };
         }
       }
     }
@@ -289,14 +293,14 @@ export function findUse(req: HttpRequest, wallets: SolanaWallet[]): ExtensionDet
         if (verify(sig.value, msg, w.publicKey)) {
           // Reported where the signature came from, so one in a link a real
           // visitor followed never contains.
-          return { rule: 'honeytoken.used', evidence: evidence(w, 'signature'), plantedIn: '/.env', location: sig.location, contain: true };
+          return { rule: 'honeytoken.used', evidence: evidence(w, 'signature'), plantedIn: '/.env', location: sig.location, key: key(w, 'signature', sig.location), contain: true };
         }
       }
     }
   }
   const w = named[0]!;
   const hit = all.find((p) => p.text.includes(w.address))!;
-  return { rule: 'honeytoken.used', evidence: evidence(w, 'address'), plantedIn: '/.env', location: hit.location, contain: false };
+  return { rule: 'honeytoken.used', evidence: evidence(w, 'address'), plantedIn: '/.env', location: hit.location, key: key(w, 'address', hit.location), contain: false };
 }
 
 /** The `.env` names for one deployment, picked with a derived value. */
@@ -386,10 +390,10 @@ export function honeyWallets(options: HoneyWalletsOptions = {}): LurensicExtensi
     },
     inspect(req) {
       if (!wallets.length) return null;
-      const found = (service && serviceUse(req, service, wallets[0]!)) || findUse(req, wallets);
+      const found = (service && serviceUse(req, service, wallets[0]!, wallets)) || findUse(req, wallets);
       // A wallet the attacker proved is theirs: look it up after the request.
       if (lookup && context && service && found?.evidence?.step === 'destination_verified') {
-        const address = provenDestination(req, service);
+        const address = provenDestination(req, service, wallets);
         const ctx = context;
         if (address && lookup.admit(address)) {
           ctx.track(
