@@ -3,6 +3,24 @@
 Every Lurensic package shares one version. This file lists the changes that matter to people who use Lurensic. The
 GitHub release for each version links the pull requests.
 
+## 0.8.0 (unreleased)
+
+### Added
+
+- **Planted values in other forms.** Canary keys and honeytokens are recognised when they arrive as Basic auth
+  (`curl -u KEY:`), percent-encoded more than once, in base64 or hex, as HTML character references, in full-width or
+  lookalike characters, with zero-width characters between them, or split by spaces or dashes. Every candidate still
+  has to pass the secret-keyed check, so none of this can raise an event for a value Lurensic did not mint.
+
+### Changed
+
+- A planted value in Basic auth that a browser sends is marked `request.lured` and never contains the visitor. A link
+  such as `https://KEY:@site/` can make a browser send it.
+
+### Fixed
+
+- Agent canaries are masked in the log in more places.
+
 ## 0.7.0 (2026-12-09)
 
 ### Added

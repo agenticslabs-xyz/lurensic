@@ -5,6 +5,7 @@ use crate::contain::{Contained, Entry, ResponseMeta, Shadow};
 use crate::crypto::{hex, Keys};
 use crate::decoys::{self, Decoys};
 use crate::event::{Draft, EventCtx, EventLog, ReqSummary, SessionInfo, Source};
+use crate::forms;
 use crate::mimic;
 use crate::net::{self, Cidr};
 use crate::normalize::{self, is_sensitive, sanitize, Loc, Param};
@@ -573,6 +574,17 @@ fn lurable(req: &Request, hit: &Hit) -> bool {
         // Rules without a location are about the URL or the whole request,
         // such as a decoy route, a bait path or a sealed value the app checked.
         "query" | "path" | "" => req.browser_driven(),
+        // A link such as `https://KEY:@site/` makes a browser send the key as
+        // Basic auth once the site asks for it, and keep sending it with the
+        // page's images and frames. So a header hit beside a Basic credential
+        // is as lurable as the URL.
+        "header"
+            if req
+                .header("authorization")
+                .is_some_and(|v| forms::basic(v).is_some()) =>
+        {
+            req.browser_driven()
+        }
         _ => req.forgeable(),
     }
 }
@@ -633,12 +645,48 @@ fn ev(pairs: &[(&str, Value)]) -> Map<String, Value> {
         .collect()
 }
 
-/// Replace each secret in `text` with its masked form.
+/// A token found in a request, where it was found, and whether the previous
+/// secret minted it.
+type TokenHit = (tokens::Found, &'static str, bool);
+
+/// A copy of a secret shorter than this is not masked when the log cut it
+/// short. It is too little of the secret to use.
+const SCRUB_MIN: usize = 16;
+
+/// The most texts a canary sent in other forms is masked by, per request.
+/// The log holds at most 32 query values, a path of 512 characters and a few
+/// other fields, so this covers every copy it can hold while a body of
+/// thousands of copies costs no more.
+const MAX_SOURCES: usize = 64;
+
+/// Replaces every copy of each secret with its masked form. The log cuts long
+/// values from the end, so a copy is also found by the secret's first
+/// `SCRUB_MIN` characters, and as much of the secret as follows is masked.
 fn scrub(text: &mut String, secrets: &[(String, String)]) {
     for (secret, masked) in secrets {
-        if text.contains(secret.as_str()) {
-            *text = text.replace(secret.as_str(), masked);
+        let lead = secret
+            .char_indices()
+            .nth(SCRUB_MIN)
+            .map_or(secret.as_str(), |(i, _)| &secret[..i]);
+        if lead.is_empty() || !text.contains(lead) {
+            continue;
         }
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(lead) {
+            out.push_str(&rest[..at]);
+            let tail = &rest[at..];
+            let shared = tail
+                .char_indices()
+                .zip(secret.chars())
+                .take_while(|((_, a), b)| a == b)
+                .last()
+                .map_or(0, |((i, c), _)| i + c.len_utf8());
+            out.push_str(masked);
+            rest = &tail[shared..];
+        }
+        out.push_str(rest);
+        *text = out;
     }
 }
 
@@ -1202,33 +1250,72 @@ impl Engine {
         req: &Request,
         params: &[Param],
     ) -> Vec<(tokens::Found, &'static str, bool)> {
+        self.tokens_with_sources(req, params).0
+    }
+
+    /// The tokens in the request, and for each canary sent in another form
+    /// (see `forms`), the text it was read from with the canary's masked
+    /// form, so the log can mask that text too. A source is kept for every
+    /// place a canary is read from, as the log holds the path raw and the
+    /// query decoded once.
+    fn tokens_with_sources(
+        &self,
+        req: &Request,
+        params: &[Param],
+    ) -> (Vec<TokenHit>, Vec<(String, String)>) {
         let mut found: Vec<(tokens::Found, &'static str, bool)> = Vec::new();
+        let mut sources: Vec<(String, String)> = Vec::new();
         let old = self.previous.as_ref().map(|p| &p.keys);
-        let mut scan = |text: &str, location: &'static str| {
+        let mut check = |text: &str, source: Option<&str>, location: &'static str| {
             for (keys, previous) in
                 std::iter::once((&self.keys, false)).chain(old.map(|k| (k, true)))
             {
                 let mut here = Vec::new();
                 tokens::scan(keys, text, &mut here);
                 for f in here {
+                    if let (Some(s), Some(_)) = (source, &f.agent) {
+                        let s = forms::head(s, forms::MAX_SPAN).to_string();
+                        if sources.len() < MAX_SOURCES && !sources.iter().any(|(t, _)| *t == s) {
+                            sources.push((s, f.masked.clone()));
+                        }
+                    }
                     if !found.iter().any(|(g, _, _)| *g == f) {
                         found.push((f, location, previous));
                     }
                 }
             }
         };
+        let mut scan = |text: &str, source: Option<&str>, location: &'static str| {
+            check(text, source, location);
+            let mut read = |source: &str, reading: &str| check(reading, Some(source), location);
+            if location == "path" {
+                forms::each_in_path(text, &mut read);
+            } else {
+                forms::each(text, &mut read);
+            }
+        };
+        // The raw query and path first. Padding past the parameter caps hides
+        // nothing there, and the log holds the path raw, so its sources are
+        // kept before a body full of copies could use up `MAX_SOURCES`. A
+        // token in either is reported at the same location as its parameter.
+        scan(&req.query, None, "query");
+        scan(&req.path, None, "path");
         for p in params {
-            scan(&p.value, p.loc.as_str());
+            scan(&p.value, None, p.loc.as_str());
         }
         for h in ["authorization", "proxy-authorization"] {
             if let Some(v) = req.header(h) {
-                scan(v, "header");
+                scan(v, None, "header");
+                // `curl -u KEY:` sends a key as Basic auth, in base64.
+                if let Some((creds, source)) = forms::basic(v) {
+                    scan(&creds, Some(source), "header");
+                }
             }
         }
-        // The raw text as well, so padding past the parameter caps hides nothing.
-        scan(&req.query, "query");
-        scan(&req.body, "body");
-        found
+        // The body's values are already read in every form as parameters, so
+        // the raw body is only scanned as it is.
+        check(&req.body, None, "body");
+        (found, sources)
     }
 
     /// A cookie or token signed with the session secret planted in the fake
@@ -1560,7 +1647,7 @@ impl Engine {
             }
         }
 
-        let found = self.tokens_in(req, &params);
+        let (found, sources) = self.tokens_with_sources(req, &params);
         // The machines tied to this request by a planted value it carries,
         // each with the rule that ties it.
         let mut linked: Vec<(Fetch, &'static RuleDef)> = Vec::new();
@@ -1695,7 +1782,9 @@ impl Engine {
         let mut ctx = self.ctx(req);
         // A full agent canary is never written to the log. Every copy in this
         // request's events, such as in the path, query or another rule's
-        // evidence, is replaced by its masked form.
+        // evidence, is replaced by its masked form. So is the text a canary
+        // sent in another form was read from, as the log writes it and as
+        // the query is logged, decoded once.
         let mut canaries: Vec<(String, String)> = found
             .iter()
             .filter_map(|(f, _, previous)| {
@@ -1707,6 +1796,14 @@ impl Engine {
                 Some((tokens::mint_canary(keys, agent)?, f.masked.clone()))
             })
             .collect();
+        for (source, masked) in &sources {
+            for text in [source.clone(), normalize::pct_decode(source, true)] {
+                let logged = sanitize(&text, forms::MAX_SPAN);
+                if !canaries.iter().any(|(s, _)| *s == logged) {
+                    canaries.push((logged, masked.clone()));
+                }
+            }
+        }
         canaries.extend(concealed);
         if !canaries.is_empty() {
             scrub(&mut ctx.request.path, &canaries);

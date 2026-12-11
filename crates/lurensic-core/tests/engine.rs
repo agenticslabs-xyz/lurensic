@@ -4970,6 +4970,77 @@ fn a_signed_in_visitor_sent_a_crafted_link_is_marked_lured_and_never_contained()
 }
 
 #[test]
+fn a_planted_key_a_crafted_link_puts_in_basic_auth_never_contains_a_visitor() {
+    // A link such as https://KEY:@shop.example.co.nz/ makes a browser send the
+    // key as Basic auth once the site asks for it, then with every image,
+    // frame and script the page loads.
+    let (mut e, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
+    let env = respond_body(&e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env")))
+        .unwrap()
+        .1;
+    let key = env_credential(&env).to_string();
+    let basic = format!("Basic {}", b64url_encode(format!("{key}:").as_bytes()));
+    let visitors = [
+        (
+            "the link opened",
+            clicked_link(req("198.51.100.44", BROWSER, "GET", "/")),
+        ),
+        (
+            "an image on the page",
+            with_header(
+                with_header(
+                    req("198.51.100.45", BROWSER, "GET", "/logo.png"),
+                    "sec-fetch-dest",
+                    "image",
+                ),
+                "sec-fetch-mode",
+                "no-cors",
+            ),
+        ),
+        (
+            "the page's own script",
+            with_header(
+                with_header(
+                    with_header(
+                        req("198.51.100.46", BROWSER, "GET", "/api/me"),
+                        "sec-fetch-site",
+                        "same-origin",
+                    ),
+                    "sec-fetch-mode",
+                    "cors",
+                ),
+                "sec-fetch-dest",
+                "empty",
+            ),
+        ),
+    ];
+    for (who, r) in visitors {
+        let ip = r.ip.clone();
+        let i = e.inspect(&with_header(r, "authorization", &basic));
+        assert!(
+            rules_of(&i.events).contains(&"honeytoken.used".to_string()),
+            "{who} was missed"
+        );
+        assert!(
+            lured(&i.events, "honeytoken.used"),
+            "{who} is not marked lured"
+        );
+        assert!(
+            i.contain.iter().all(|m| !m.target.contains(&ip)),
+            "{who} was contained"
+        );
+    }
+    // A tool that sends the same header is contained.
+    let i = e.inspect(&with_header(
+        req("203.0.113.61", "curl/8.9", "GET", "/v1/charges"),
+        "authorization",
+        &basic,
+    ));
+    assert!(!lured(&i.events, "honeytoken.used"));
+    assert!(i.contain.iter().any(|m| m.target.contains("203.0.113.61")));
+}
+
+#[test]
 fn a_planted_key_a_tool_sends_is_not_marked_lured_and_contains() {
     let (mut e, _) = engine(Mode::Protect, |c| c.containment.enabled = true);
     let env = respond_body(&e.inspect(&req("203.0.113.20", "curl/8.9", "GET", "/.env")))
