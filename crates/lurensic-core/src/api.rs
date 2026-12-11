@@ -227,6 +227,10 @@ impl Runtime {
                 let a: crate::engine::Report = parse(env.args)?;
                 json!(engine.report(a).map_err(|m| err("invalid_args", m))?)
             }
+            "inspect_output" => {
+                let a: crate::engine::Output = parse(env.args)?;
+                json!(engine.inspect_output(a))
+            }
             "release" => {
                 let a: ReleaseArgs = parse(env.args)?;
                 json!({"released": engine.release(&a.key)})

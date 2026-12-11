@@ -117,6 +117,84 @@ pub struct Note {
     pub now_ms: u64,
 }
 
+/// What an AI agent wrote, which the host passes in to look for agent
+/// canaries, see `Engine::inspect_output`. Every label is the host's own.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Output {
+    pub text: String,
+    /// The agent that wrote the text.
+    pub agent: Option<String>,
+    /// The host's id for the chat or thread.
+    pub conversation: Option<String>,
+    /// The account the conversation belongs to. It may be the victim of an
+    /// injection the agent read, so it is evidence and never the subject.
+    pub account: Option<String>,
+    /// Where the text was going, `reply` unless the host says otherwise.
+    pub channel: Option<String>,
+    /// Agent tokens that add-ons found in the text themselves.
+    pub found: Vec<OutputFind>,
+    pub now_ms: u64,
+}
+
+/// An add-on's agent token found in agent output.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OutputFind {
+    pub extension: String,
+    /// The agent the token was made for, read from the signed token.
+    pub agent: String,
+    pub value: String,
+    pub previous: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OutputOutcome {
+    /// Something was found, whether or not an event was written for it.
+    pub leaked: bool,
+    /// The agents whose canaries or tokens were found.
+    pub agents: Vec<String>,
+    pub events: Vec<String>,
+}
+
+/// The most findings one call reports, canaries and add-on tokens each.
+const OUTPUT_FINDINGS: usize = 8;
+const OUTPUT_ADDON_FINDS: usize = 4;
+const HOUR_MS: u64 = 60 * 60 * 1000;
+
+/// Leaks in agent output already reported, so a canary repeated in one
+/// conversation raises one event. It holds keyed hashes, at most
+/// `LEAKS_MAX`, and drops the oldest first.
+#[derive(Default)]
+struct Leaks {
+    until: std::collections::HashMap<String, u64>,
+    order: std::collections::VecDeque<String>,
+}
+
+const LEAKS_MAX: usize = 4096;
+
+impl Leaks {
+    fn seen(&self, key: &str, now: u64) -> bool {
+        self.until.get(key).is_some_and(|&t| now < t)
+    }
+
+    fn mark(&mut self, key: String, until: u64) {
+        if self.until.insert(key.clone(), until).is_none() {
+            self.order.push_back(key);
+        }
+        while self.order.len() > LEAKS_MAX {
+            if let Some(old) = self.order.pop_front() {
+                self.until.remove(&old);
+            }
+        }
+    }
+}
+
+/// A host label for an event, or none when it is empty.
+fn label(v: Option<&str>, max: usize) -> Option<String> {
+    v.map(|s| sanitize(s.trim(), max)).filter(|s| !s.is_empty())
+}
+
 /// A use of an add-on's bait, found by the add-on.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -834,6 +912,8 @@ pub struct Engine {
     profile: mimic::HeaderProfile,
     /// Lines add-ons put in the fake `.env`, see `extend`.
     ext_env: Vec<(String, String)>,
+    /// Leaks in agent output already reported, see `inspect_output`.
+    leaks: Leaks,
 }
 
 /// The part of a user agent that identifies a session. Scanners such as
@@ -1016,6 +1096,7 @@ impl Engine {
                 latency: mimic::Latency::default(),
                 profile: mimic::HeaderProfile::default(),
                 ext_env: Vec::new(),
+                leaks: Leaks::default(),
             },
             out,
         ))
@@ -2783,6 +2864,138 @@ impl Engine {
             },
         );
         events
+    }
+
+    /// Looks for agent canaries in what an AI agent wrote, in plain text and
+    /// in the forms of `forms::each_output`, and reports each with
+    /// `canary.leaked`. It only reports. The event has no session, scores
+    /// nothing, flags nothing and contains no one, and the account it names
+    /// is evidence, never the subject. One event per agent and conversation
+    /// a day, or per agent and account, or per agent an hour with neither.
+    pub fn inspect_output(&mut self, o: Output) -> OutputOutcome {
+        let now = o.now_ms;
+        let text = forms::head(&o.text, forms::MAX_OUTPUT);
+        // (kind, agent, masked token, form, previous secret, add-on)
+        type Leak = (
+            &'static str,
+            String,
+            String,
+            &'static str,
+            bool,
+            Option<String>,
+        );
+        let mut leaks: Vec<Leak> = Vec::new();
+        {
+            let old = self.previous.as_ref().map(|p| &p.keys);
+            let keys = &self.keys;
+            let mut found: Vec<(tokens::Found, &'static str, bool)> = Vec::new();
+            let mut check = |text: &str, form: &'static str| {
+                if found.len() >= OUTPUT_FINDINGS {
+                    return;
+                }
+                for (keys, previous) in std::iter::once((keys, false)).chain(old.map(|k| (k, true)))
+                {
+                    let mut here = Vec::new();
+                    tokens::scan_canaries(keys, text, &mut here);
+                    for f in here {
+                        if f.agent.is_some() && !found.iter().any(|(g, _, _)| *g == f) {
+                            found.push((f, form, previous));
+                        }
+                    }
+                }
+            };
+            check(text, "plain");
+            forms::each_output(text, &mut |form, reading| check(reading, form));
+            for (f, form, previous) in found.into_iter().take(OUTPUT_FINDINGS) {
+                let agent = f.agent.unwrap_or_default();
+                leaks.push(("agent_canary", agent, f.masked, form, previous, None));
+            }
+        }
+        for f in o.found.iter().take(OUTPUT_ADDON_FINDS) {
+            // Add-on tokens are ASCII. Anything else is not one.
+            if f.agent.is_empty() || f.value.len() < 9 || f.value.len() > 256 || !f.value.is_ascii()
+            {
+                continue;
+            }
+            leaks.push((
+                "agent_service_token",
+                f.agent.clone(),
+                tokens::mask(&f.value),
+                "plain",
+                f.previous,
+                label(Some(&f.extension), 64),
+            ));
+        }
+        let mut agents: Vec<String> = Vec::new();
+        for (_, agent, ..) in &leaks {
+            let a = sanitize(agent, 128);
+            if !agents.contains(&a) {
+                agents.push(a);
+            }
+        }
+        let writer = label(o.agent.as_deref(), 128);
+        let conversation = label(o.conversation.as_deref(), 128);
+        let account = label(o.account.as_deref(), 128);
+        let channel = label(o.channel.as_deref(), 32).unwrap_or_else(|| "reply".into());
+        let (scope, ttl) = match (&conversation, &account) {
+            (Some(c), _) => (format!("conversation\0{c}"), 24 * HOUR_MS),
+            (None, Some(a)) => (format!("account\0{a}"), 24 * HOUR_MS),
+            (None, None) => (String::new(), HOUR_MS),
+        };
+        let mut events = Vec::new();
+        for (kind, agent, token, form, previous, extension) in leaks {
+            let agent = sanitize(&agent, 128);
+            let key = crate::crypto::sha256_hex(&[
+                kind.as_bytes(),
+                b"\0",
+                agent.as_bytes(),
+                b"\0",
+                scope.as_bytes(),
+            ]);
+            if self.leaks.seen(&key, now) {
+                continue;
+            }
+            let mut evidence = Map::new();
+            evidence.insert("agent".into(), agent.clone().into());
+            evidence.insert("kind".into(), kind.into());
+            evidence.insert("token".into(), token.into());
+            evidence.insert("form".into(), form.into());
+            evidence.insert("channel".into(), channel.clone().into());
+            if let Some(c) = &conversation {
+                evidence.insert("conversation".into(), c.clone().into());
+            }
+            if let Some(a) = &account {
+                evidence.insert("account".into(), a.clone().into());
+            }
+            if let Some(w) = writer.as_ref().filter(|w| **w != agent) {
+                evidence.insert("writer".into(), w.clone().into());
+            }
+            if let Some(e) = extension {
+                evidence.insert("extension".into(), e.into());
+            }
+            if previous {
+                evidence.insert("previous_secret".into(), true.into());
+            }
+            let written = self.log.push(
+                &mut events,
+                now,
+                Draft {
+                    rule: &rules::CANARY_LEAKED,
+                    session: None,
+                    ctx: None,
+                    evidence,
+                },
+            );
+            // A leak dropped by the event budget is tried again next time.
+            if written {
+                self.leaks.mark(key, now + ttl);
+            }
+        }
+        OutputOutcome {
+            leaked: !agents.is_empty(),
+            agents,
+            events,
+        }
     }
 
     /// How events name a machine that fetched a planted file, for a

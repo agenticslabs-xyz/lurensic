@@ -11,7 +11,7 @@ import { ed25519 } from '@noble/curves/ed25519.js';
 import { hexToBytes } from '@noble/hashes/utils.js';
 import { base58, base64 } from '@scure/base';
 import { WalletLookup, type LookupOptions } from './lookup.js';
-import { agentSentence, agentToken, provenWallet, serviceAnswer, serviceEnv, serviceUse, walletService, type ServiceOptions, type WalletService } from './service.js';
+import { agentSentence, agentToken, agentTokensIn, provenWallet, serviceAnswer, serviceEnv, serviceUse, walletService, type ServiceOptions, type WalletService } from './service.js';
 
 export { AGENT_ID_MAX, SERVICE_KEY_BUDGET, allowlistChallenge, challenge, walletService, type ServiceOptions, type WalletService } from './service.js';
 export { WalletLookup, type LookupEvidence, type LookupOptions } from './lookup.js';
@@ -372,6 +372,10 @@ export function honeyWallets(options: HoneyWalletsOptions = {}): LurensicExtensi
       const text = agentSentence(service, origin, String(agent));
       if (!text) context?.warn(`An agent id must be 1 to 48 bytes. No sentence was added.`);
       return text ?? '';
+    },
+    /** An agent's wallet service token in what an agent wrote, for `inspectOutput`. */
+    inspectOutput(text) {
+      return service ? agentTokensIn(service, text) : [];
     },
     setup(ctx) {
       context = ctx;

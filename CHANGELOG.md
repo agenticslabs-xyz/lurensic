@@ -17,6 +17,12 @@ GitHub release for each version links the pull requests.
   adding one takes a signature from that address. Requests are queued and never land on chain. Proven wallets are
   reported and looked up like withdrawal destinations. The withdrawal flow is unchanged.
 
+- **A check of what an AI agent writes.** `inspectOutput(text, context)` reports an agent canary in a reply or a tool
+  call with the new rule `canary.leaked`, in plain text or the usual disguises such as base64, spelled out or written
+  backwards. It names the agent and the conversation and returns what it found, so a canary drawn out by an injection
+  is reported even if nobody ever uses it. It never blocks, flags or contains, and the account goes in the evidence,
+  never in `subject`. The honey wallets add-on reports its agent token the same way.
+
 ### Changed
 
 - A planted value in Basic auth that a browser sends is marked `request.lured` and never contains the visitor. A link

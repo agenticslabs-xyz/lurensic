@@ -122,6 +122,9 @@ pub struct EventLog {
     minute: u64,
     count: u32,
     critical_count: u32,
+    /// Events about agent output, which only the host's own calls raise. Request
+    /// traffic cannot spend this budget, so a flood of requests never hides a leak.
+    output_count: u32,
     suppressed: u32,
 }
 
@@ -137,18 +140,21 @@ impl EventLog {
             minute: 0,
             count: 0,
             critical_count: 0,
+            output_count: 0,
             suppressed: 0,
         }
     }
 
     /// Queue an event, enforcing the per-minute budget. Critical events have a
-    /// separate budget, so a large volume of lower-severity events cannot suppress them.
-    pub fn push(&mut self, out: &mut Vec<String>, now_ms: u64, draft: Draft) {
+    /// separate budget, so a large volume of lower-severity events cannot suppress them,
+    /// and so do events about agent output. Returns whether the event was written.
+    pub fn push(&mut self, out: &mut Vec<String>, now_ms: u64, draft: Draft) -> bool {
         let minute = now_ms / 60_000;
         if minute != self.minute {
             self.minute = minute;
             self.count = 0;
             self.critical_count = 0;
+            self.output_count = 0;
             if self.suppressed > 0 {
                 let mut ev = Map::new();
                 ev.insert("count".into(), Value::from(self.suppressed));
@@ -168,15 +174,18 @@ impl EventLog {
         let critical = draft.rule.severity == Severity::Critical;
         let budget = if critical {
             &mut self.critical_count
+        } else if draft.rule.id == "canary.leaked" {
+            &mut self.output_count
         } else {
             &mut self.count
         };
         if *budget >= self.max_per_minute && draft.rule.kind != "system" {
             self.suppressed += 1;
-            return;
+            return false;
         }
         *budget += 1;
         self.write(out, now_ms, draft);
+        true
     }
 
     fn write(&mut self, out: &mut Vec<String>, now_ms: u64, d: Draft) {

@@ -34,6 +34,8 @@ export type {
   Bait,
   CanaryOptions,
   CanaryPromptOptions,
+  OutputContext,
+  OutputFinding,
   ContainedMachine,
   ContainmentOptions,
   CoreAction,

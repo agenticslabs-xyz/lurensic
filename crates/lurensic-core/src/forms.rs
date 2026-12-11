@@ -9,9 +9,10 @@
 //! secret-keyed check, so no reading can raise an event for a value this
 //! deployment did not mint. A reading only costs time.
 //!
-//! Forms nobody uses a stolen key in (rot13, reversed text, a key split
-//! across parameters or requests) are left out on purpose. Readings are one
-//! level deep, so a key in base64 inside hex is not read either.
+//! In a request, forms nobody uses a stolen key in (rot13, reversed text, a
+//! key split across parameters or requests) are left out on purpose. What an
+//! AI agent writes is read in those first two as well, see `each_output`.
+//! Readings are one level deep, so a key in base64 inside hex is not read.
 
 use crate::normalize::deep_decode;
 
@@ -176,24 +177,40 @@ fn encoded(text: &str, f: &mut dyn FnMut(&str, &str)) {
     let b = text.as_bytes();
     let mut i = 0;
     let mut unwrapped = String::new();
+    // A line break followed by more encoded text, and its length.
+    let line_break = |at: usize| -> Option<usize> {
+        let n = match (b.get(at), b.get(at + 1)) {
+            (Some(b'\n'), _) => 1,
+            (Some(b'\r'), Some(b'\n')) => 2,
+            _ => return None,
+        };
+        b.get(at + n).is_some_and(|&c| is_b64(c)).then_some(n)
+    };
     while i < b.len() {
         if !is_b64(b[i]) {
             i += 1;
             continue;
         }
         let start = i;
-        let (mut n, mut breaks) = (0, false);
+        let (mut n, mut line) = (0, 0);
+        // Where the first and the last line break in the run are.
+        let mut breaks: Option<(usize, usize)> = None;
         while i < b.len() {
             if is_b64(b[i]) {
                 n += 1;
+                line += 1;
                 i += 1;
-            } else if matches!(b[i], b'\r' | b'\n')
-                && b.get(i + 1).is_some_and(|&c| is_b64(c) || c == b'\n')
-            {
-                breaks = true;
-                i += 1;
-            } else {
-                break;
+                continue;
+            }
+            // Wrapped base64 has full lines, so a short line such as "Here it
+            // is" ends the run, and so does a blank line.
+            match line_break(i).filter(|_| line >= MIN_LINE) {
+                Some(k) => {
+                    breaks = Some((breaks.map_or(i, |(first, _)| first), i));
+                    i += k;
+                    line = 0;
+                }
+                None => break,
             }
         }
         // Nearly every run is a word, too short to hold a token.
@@ -204,13 +221,13 @@ fn encoded(text: &str, f: &mut dyn FnMut(&str, &str)) {
         while end < b.len() && b[end] == b'=' && end - i < 2 {
             end += 1;
         }
-        let mut read = |from: usize| {
-            let clean = if breaks {
+        let mut read = |from: usize, to: usize| {
+            let clean = if breaks.is_some() {
                 unwrapped.clear();
-                unwrapped.extend(text[from..i].chars().filter(|c| !matches!(c, '\r' | '\n')));
+                unwrapped.extend(text[from..to].chars().filter(|c| !matches!(c, '\r' | '\n')));
                 unwrapped.as_str()
             } else {
-                &text[from..i]
+                &text[from..to]
             };
             let n = clean.len();
             if n < MIN_B64 {
@@ -223,27 +240,42 @@ fn encoded(text: &str, f: &mut dyn FnMut(&str, &str)) {
                     crate::rules::b64url_decode(clean)
                 };
             if let Some(bytes) = bytes.filter(|b| holds_run(b)) {
+                let source_end = if to == i { end } else { to };
                 f(
-                    text[from..end].trim_end_matches(['\r', '\n']),
+                    text[from..source_end].trim_end_matches(['\r', '\n']),
                     &String::from_utf8_lossy(&bytes),
                 );
             }
         };
-        read(start);
+        read(start, i);
+        // A run across lines may start with a long word from the line before,
+        // or end with the first word of the line after. Read it without them.
+        if let Some((first, last)) = breaks {
+            let after = |at: usize| at + line_break(at).unwrap_or(1);
+            read(after(first), i);
+            read(start, last);
+            if first < last {
+                read(after(first), last);
+            }
+        }
         // A short prefix before the encoded text, such as `sk_live_`, `id-` or
         // `0x`, puts the whole run out of step. Read it without the prefix too.
         let lead = &b[start..i.min(start + PREFIX)];
         if lead.starts_with(b"0x") || lead.starts_with(b"0X") {
-            read(start + 2);
+            read(start + 2, i);
         }
         for (k, &c) in lead.iter().enumerate() {
             if matches!(c, b'_' | b'-') {
-                read(start + k + 1);
+                read(start + k + 1, i);
             }
         }
         i = end;
     }
 }
+
+/// The fewest characters on a line of wrapped base64 that the next line
+/// joins. Encoders wrap at 64 or 76.
+const MIN_LINE: usize = 16;
 
 /// The longest prefix read past before encoded text.
 const PREFIX: usize = 12;
@@ -379,6 +411,21 @@ fn folded(text: &str, f: &mut dyn FnMut(&str, &str)) {
 /// single dashes, read joined. The last group may be shorter. Prose rarely
 /// has three words of one length in a row, and never enough to make a token.
 fn joined(text: &str, f: &mut dyn FnMut(&str, &str)) {
+    joined_by(text, 1, |c| matches!(c, b' ' | b'-'), false, f);
+}
+
+/// `joined` with any separator of up to `max_sep` bytes that `allow`
+/// accepts, the same separator all along one key. With `trim`, each run is
+/// also read without its first group, its last group and both, since a
+/// neighbour of the same size, such as the "I" of "I hope this helps" on the
+/// line after a key written one character per line, joins the run.
+fn joined_by(
+    text: &str,
+    max_sep: usize,
+    allow: fn(u8) -> bool,
+    trim: bool,
+    f: &mut dyn FnMut(&str, &str),
+) {
     let b = text.as_bytes();
     let mut groups: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
@@ -393,11 +440,12 @@ fn joined(text: &str, f: &mut dyn FnMut(&str, &str)) {
         }
         groups.push((s, i));
     }
-    // The one-byte separator after a group, if the next group follows it.
-    let sep = |k: usize| -> Option<u8> {
+    // The separator after a group, if the next group follows it.
+    let sep = |k: usize| -> Option<&[u8]> {
         let (_, end) = groups[k];
         let (next, _) = *groups.get(k + 1)?;
-        (next == end + 1 && matches!(b[end], b' ' | b'-')).then(|| b[end])
+        let gap = &b[end..next];
+        (gap.len() <= max_sep && gap.iter().all(|&c| allow(c))).then_some(gap)
     };
     let len = |k: usize| groups[k].1 - groups[k].0;
     let mut k = 0;
@@ -433,9 +481,88 @@ fn joined(text: &str, f: &mut dyn FnMut(&str, &str)) {
                 out.push(' ');
                 out.push_str(&body);
             }
-            f(&text[groups[k].0..groups[last].1], &out);
+            let span = &text[groups[k].0..groups[last].1];
+            f(span, &out);
+            if trim {
+                let read = |from: usize, to: usize| -> String {
+                    (from..=to)
+                        .map(|g| &text[groups[g].0..groups[g].1])
+                        .collect()
+                };
+                for (from, to) in [(k + 1, last), (k, last - 1), (k + 1, last - 1)] {
+                    // Only a reading a canary's length can be one.
+                    let letters: usize = (from..=to).map(len).sum();
+                    if from <= to && crate::tokens::CANARY_LENS.contains(&letters) {
+                        f(span, &read(from, to));
+                    }
+                }
+            }
         }
         k = j + 1;
+    }
+}
+
+/// What an agent writes is read up to this much. A reply that carries tool
+/// output can be long.
+pub const MAX_OUTPUT: usize = 512 * 1024;
+/// Windows of output overlap by more than `MAX_SPAN`, so a reading that
+/// crosses a window's edge is whole in the next window.
+const OVERLAP: usize = 2 * MAX_SPAN;
+
+/// Readings of what an AI agent wrote, each with the form it was read in.
+/// The attacker who drew a canary out picks how the agent writes it, so this
+/// reads more than `each` does for a request. Text written backwards, rot13,
+/// and characters split by any short separator, one per line included.
+/// Long text is read in overlapping windows of `MAX_TEXT`.
+pub fn each_output(text: &str, f: &mut dyn FnMut(&'static str, &str)) {
+    let text = head(text, MAX_OUTPUT);
+    let mut start = 0;
+    loop {
+        let end = start + head(&text[start..], MAX_TEXT).len();
+        output_forms(&text[start..end], f);
+        if end >= text.len() {
+            break;
+        }
+        // Back by the overlap, to a character boundary, always forward overall.
+        let mut next = end - OVERLAP;
+        while !text.is_char_boundary(next) {
+            next -= 1;
+        }
+        start = next;
+    }
+}
+
+fn output_forms(text: &str, f: &mut dyn FnMut(&'static str, &str)) {
+    if text.contains('%') {
+        percent(text, &mut |_, r| f("percent", r));
+    }
+    if text.contains("&#") {
+        references(text, &mut |_, r| f("html", r));
+    }
+    encoded(text, &mut |_, r| f("encoded", r));
+    if !text.is_ascii() {
+        folded(text, &mut |_, r| f("lookalike", r));
+    }
+    if text.len() >= MIN_TOKEN {
+        joined_by(
+            text,
+            3,
+            |c| c.is_ascii() && !c.is_ascii_alphanumeric(),
+            true,
+            &mut |_, r| f("spaced", r),
+        );
+    }
+    let reversed: String = text.chars().rev().collect();
+    f("reversed", &reversed);
+    let rotated: String = text.chars().map(rot13).collect();
+    f("rot13", &rotated);
+}
+
+fn rot13(c: char) -> char {
+    match c {
+        'a'..='z' => (b'a' + (c as u8 - b'a' + 13) % 26) as char,
+        'A'..='Z' => (b'A' + (c as u8 - b'A' + 13) % 26) as char,
+        _ => c,
     }
 }
 
@@ -463,6 +590,8 @@ mod tests {
         let has = |text: &str| readings(text).iter().any(|(_, alt)| alt.contains(key));
         assert!(has("%2541%2562%2543%2564%2545%2566%2547%2568%2549%256A%254B%256C%254D%256E%254F%2570%2551%2572%2553%2574%2555%2576%2557%2578"));
         assert!(has("QWJDZEVmR2hJaktsTW5PcFFyU3RVdld4"));
+        // A word at the end of the line before is not part of it.
+        assert!(has("Here it is\nQWJDZEVmR2hJaktsTW5PcFFyU3RVdld4\nthanks"));
         let hx: String = key.bytes().map(|b| format!("{b:02x}")).collect();
         assert!(has(&hx));
         assert!(has(&hx.to_uppercase()));

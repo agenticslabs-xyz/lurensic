@@ -56,6 +56,8 @@ import type {
   LurensicExtension,
   LurensicOptions,
   LurensicStats,
+  OutputContext,
+  OutputFinding,
   Mode,
   ResponseFacts,
   ResponseSample,
@@ -64,6 +66,14 @@ import type {
 
 /** The longest agent id a canary can carry, in UTF-8 bytes. It matches the engine. */
 const CANARY_ID_MAX = 48;
+/** Agent output sent to the core, in UTF-16 units. The core reads at most 512 KB of it. */
+const OUTPUT_MAX_CHARS = 512 * 1024;
+
+/** Text with every lone surrogate replaced by U+FFFD, as JSON for the core must be. */
+function wellFormed(s: string): string {
+  const own = (s as { toWellFormed?: () => string }).toWellFormed;
+  return typeof own === 'function' ? own.call(s) : s.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+}
 
 /**
  * Wordings for `canaryPrompt`. The secret picks one per deployment. Each one
@@ -1122,6 +1132,71 @@ export class Lurensic {
     const parts = [sentence(label, minted.token)];
     if (options.addOns !== false) parts.push(...this.extAgentPrompts(String(agent)));
     return parts.join(' ');
+  }
+
+  /**
+   * Looks for agent canaries in what an AI agent wrote, such as its reply or
+   * a tool call's arguments, and raises `canary.leaked` for each one it finds.
+   * That reports a canary an injection drew out even if nobody ever uses it.
+   * It reads the canary in plain text and in the usual disguises, such as
+   * base64, hex, spaced out, one character per line or written backwards.
+   * Add-ons with agent bait, such as honey wallets, look for theirs too.
+   *
+   * It only reports. Lurensic never blocks, redacts or contains for it, and
+   * letting the reply go out costs nothing, because the canary is fake and
+   * whoever uses it later is caught again by `canary.used`. The account you
+   * pass goes in `evidence.account`, never in `subject`, since an injection
+   * hidden in a page or file the agent read makes that account the victim.
+   *
+   * Pass the whole text, after a streamed reply ends. On Workers, Vercel or
+   * Netlify, hand `flush()` to `waitUntil` after the call so the event is
+   * delivered. It never throws, and returns `{ leaked: false, agents: [] }`
+   * when Lurensic is disabled.
+   */
+  inspectOutput(text: string, context: OutputContext = {}): OutputFinding {
+    const none: OutputFinding = { leaked: false, agents: [] };
+    if (typeof text !== 'string' || text.length === 0) return none;
+    const core = this.live();
+    if (!core) return none;
+    // The core reads at most 512 KB. A reply cut by the host, or here, can end
+    // in half a surrogate pair, which the core cannot read, so it becomes U+FFFD.
+    const cut = wellFormed(text.length > OUTPUT_MAX_CHARS ? text.slice(0, OUTPUT_MAX_CHARS) : text);
+    const label = (v: unknown, max: number) => (v === undefined || v === null || v === '' ? null : wellFormed(String(v).slice(0, max)));
+    try {
+      const r = core.call<{ leaked: boolean; agents: string[]; events: string[] }>('inspect_output', {
+        text: cut,
+        agent: label(context.agent, 256),
+        conversation: label(context.conversation, 256),
+        account: label(context.account, 256),
+        channel: label(context.channel, 64),
+        found: this.extOutput(cut),
+        now_ms: Date.now(),
+      });
+      if (r.events.length) this.pipeline.push(r.events);
+      return { leaked: r.leaked, agents: r.agents };
+    } catch (err) {
+      this.fault(err);
+      return none;
+    }
+  }
+
+  /** The add-ons' agent bait in agent output. An add-on that fails adds nothing. */
+  private extOutput(text: string): Array<{ extension: string; agent: string; value: string; previous: boolean }> {
+    const out: Array<{ extension: string; agent: string; value: string; previous: boolean }> = [];
+    for (const ext of this.extensions) {
+      if (!ext.inspectOutput) continue;
+      try {
+        const found = ext.inspectOutput(text);
+        if (!Array.isArray(found)) continue;
+        for (const f of found.slice(0, 4)) {
+          if (!f || typeof f.agent !== 'string' || typeof f.value !== 'string') continue;
+          out.push({ extension: ext.name.slice(0, 32), agent: f.agent, value: f.value, previous: f.previous === true });
+        }
+      } catch (err) {
+        this.extWarn(ext, `Its check of agent output failed and was skipped. ${(err as Error)?.message ?? err}`);
+      }
+    }
+    return out.slice(0, 4);
   }
 
   /** The add-ons' sentences for an agent's prompt. An add-on that fails adds nothing. */

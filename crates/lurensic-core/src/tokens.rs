@@ -226,7 +226,7 @@ pub struct Found {
     pub agent: Option<String>,
 }
 
-fn mask(s: &str) -> String {
+pub(crate) fn mask(s: &str) -> String {
     let n = s.len();
     if n <= 8 {
         return "****".into();
@@ -260,6 +260,24 @@ pub fn scan(keys: &Keys, text: &str, out: &mut Vec<Found>) {
             verify_mixed(keys, run)
         };
         if let Some(f) = found {
+            if !out.contains(&f) {
+                out.push(f);
+            }
+        }
+    }
+}
+
+/// `scan` for agent canaries only. A canary has one length per deployment, so
+/// every other run is skipped without a keyed check, which keeps a long text
+/// full of key-shaped words cheap to read.
+pub fn scan_canaries(keys: &Keys, text: &str, out: &mut Vec<Found>) {
+    let n = keys.shape.canary;
+    for run in text
+        .as_bytes()
+        .split(|b| !b.is_ascii_alphanumeric())
+        .filter(|r| r.len() == n)
+    {
+        if let Some(f) = verify_canary(keys, run) {
             if !out.contains(&f) {
                 out.push(f);
             }
