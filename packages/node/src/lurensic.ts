@@ -47,6 +47,7 @@ const FETCH_WRITES_PER_DAY = 500;
 import type {
   Bait,
   CanaryOptions,
+  BodyKind,
   CanaryPromptOptions,
   ContainedMachine,
   Enforcer,
@@ -68,6 +69,9 @@ import type {
 const CANARY_ID_MAX = 48;
 /** Agent output sent to the core, in UTF-16 units. The core reads at most 512 KB of it. */
 const OUTPUT_MAX_CHARS = 512 * 1024;
+/** The kinds of body the core accepts as unread, and how the warning names them. */
+const BODY_KINDS: readonly BodyKind[] = ['json', 'form', 'text', 'xml'];
+const BODY_LABEL: Record<BodyKind, string> = { json: 'JSON', form: 'form data', text: 'plain text', xml: 'XML' };
 
 /** Text with every lone surrogate replaced by U+FFFD, as JSON for the core must be. */
 function wellFormed(s: string): string {
@@ -377,6 +381,8 @@ export class Lurensic {
   private deploymentId: string | null = null;
   private readonly pipeline: Pipeline;
   private readonly warn: (m: string) => void;
+  /** Information for the host's log. A custom logger without `info` stays quiet. */
+  private readonly inform: (m: string) => void;
   private readonly coreConfig: Record<string, unknown> | null = null;
   private readonly instanceId: string;
   private faults = 0;
@@ -417,6 +423,14 @@ export class Lurensic {
     this.warn = (m) => {
       try {
         logger.warn(m);
+      } catch {
+        /* never throw from logging */
+      }
+    };
+    const infoLog = options.logger ? options.logger.info?.bind(options.logger) : console.info;
+    this.inform = (m) => {
+      try {
+        infoLog?.(m);
       } catch {
         /* never throw from logging */
       }
@@ -1240,6 +1254,61 @@ export class Lurensic {
   }
 
   private ownFieldsCache: string[] | undefined;
+  private readonly unreadReported = new Set<BodyKind>();
+
+  /**
+   * For `lurensic doctor`. The `x-lurensic-doctor` header for one request,
+   * keyed with this deployment's secret and good for that method, path and
+   * query for a few minutes. A probe that carries it logs a bait path or the
+   * decoy description without scoring, so the doctor never gets its own
+   * machine flagged or contained. Returns null when Lurensic is off.
+   */
+  doctorHeader(method: string, path: string, query = ''): string | null {
+    const core = this.live();
+    if (!core) return null;
+    try {
+      return core.call<{ value: string }>('doctor_header', { method, path, query, now_ms: Date.now() }).value;
+    } catch (err) {
+      this.fault(err);
+      return null;
+    }
+  }
+
+  /**
+   * For adapters. A body of this kind reached Lurensic before any body parser
+   * read it, so Lurensic could not inspect it. For each kind, logs one line
+   * ending in `advice`, a warning for JSON and forms and information for plain
+   * text and XML, and writes one `system.body_unread` event that names only
+   * the kind. A signed `lurensic doctor` probe in `req` writes its own event
+   * every time, marked as the doctor's, which is how the doctor tells a missing
+   * parser from a route that reads its own body.
+   */
+  bodyUnread(kind: BodyKind, advice: string, req?: HttpRequest): void {
+    if (!BODY_KINDS.includes(kind)) return;
+    const probe = req?.headers.some(([name]) => name.toLowerCase() === 'x-lurensic-doctor') ?? false;
+    const reported = this.unreadReported.has(kind);
+    if (reported && !probe) return;
+    const core = this.live();
+    if (!core) return;
+    try {
+      const r = core.call<{ written: boolean; doctor: boolean; events: string[] }>('body_unread', {
+        kind,
+        request: probe && req ? this.wire(req) : null,
+        only_doctor: reported,
+        now_ms: Date.now(),
+      });
+      if (!r.written) return;
+      if (r.events.length) this.pipeline.push(r.events);
+      // The doctor reports its own probes.
+      if (r.doctor) return;
+      this.unreadReported.add(kind);
+      const line = `[lurensic] Request bodies sent as ${BODY_LABEL[kind]} reach Lurensic before any body parser reads them, so Lurensic cannot inspect them. ${advice}`;
+      if (kind === 'json' || kind === 'form') this.warn(line);
+      else this.inform(line);
+    } catch (err) {
+      this.fault(err);
+    }
+  }
 
   /**
    * The field names Lurensic adds to JSON responses and forms. The adapters

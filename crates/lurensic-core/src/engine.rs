@@ -2,7 +2,7 @@
 
 use crate::config::{Config, ConfigError, ContainAction, IpLogging, Mode, Trigger};
 use crate::contain::{Contained, Entry, ResponseMeta, Shadow};
-use crate::crypto::{hex, Keys};
+use crate::crypto::{ct_eq, hex, Keys};
 use crate::decoys::{self, Decoys};
 use crate::event::{Draft, EventCtx, EventLog, ReqSummary, SessionInfo, Source};
 use crate::forms;
@@ -104,6 +104,31 @@ pub struct ExtReply {
     /// one, so the add-on's refusal reads like the rest of the app.
     pub app_401: bool,
 }
+
+/// The header `lurensic doctor` signs its probes with, see
+/// `Engine::doctor_header`.
+pub const DOCTOR_HEADER: &str = "x-lurensic-doctor";
+/// How far the doctor's clock may be from the app's.
+const DOCTOR_SKEW_MS: u64 = 10 * 60 * 1000;
+const DOCTOR_MAC_HEX: usize = 32;
+
+fn doctor_mac(keys: &Keys, method: &str, path: &str, query: &str, ts: &str) -> String {
+    let method = method.to_ascii_uppercase();
+    let mac = keys.mac(
+        "doctor/probe",
+        &[
+            method.as_bytes(),
+            path.as_bytes(),
+            query.as_bytes(),
+            ts.as_bytes(),
+        ],
+    );
+    hex(&mac[..DOCTOR_MAC_HEX / 2])
+}
+
+/// The kinds of request body an adapter can report as unread, see
+/// `Engine::body_unread`.
+pub const BODY_KINDS: &[&str] = &["json", "form", "text", "xml"];
 
 /// Something an add-on learned that is not a detection, such as what a
 /// public lookup found about an address an attacker named, see `Engine::note`.
@@ -611,6 +636,9 @@ struct Hit {
     /// An add-on found it without proof, such as a wallet's public address.
     /// It is reported, but it never scores, flags or contains.
     unproven: bool,
+    /// A signed `lurensic doctor` probe raised it. It never scores, and it
+    /// is logged on every run, so the log always shows the latest one.
+    doctor: bool,
 }
 
 /// The text after the first `prefix` in `s`.
@@ -694,6 +722,7 @@ impl Hits {
                 evidence,
                 lured: false,
                 unproven: false,
+                doctor: false,
             });
         }
     }
@@ -711,6 +740,7 @@ impl Hits {
                 evidence,
                 lured: false,
                 unproven: false,
+                doctor: false,
             });
         }
     }
@@ -1920,6 +1950,20 @@ impl Engine {
                 }
             }
         }
+        // `lurensic doctor` signs its probes. Its own two rules, a bait path
+        // and the decoy description, are still logged, marked as the doctor's,
+        // but never score, so running it any number of times never flags or
+        // contains its machine. Every other rule on the request scores as
+        // usual, and a tripwire still contains.
+        if self.doctor_probe(req) {
+            for h in hits.0.iter_mut() {
+                if matches!(h.rule.id, "bait.path" | "decoy.spec") {
+                    h.unproven = true;
+                    h.doctor = true;
+                    h.evidence.insert("doctor".into(), Value::Bool(true));
+                }
+            }
+        }
         for h in hits.0.iter_mut() {
             if h.key.as_ref().is_some_and(|k| unproven.contains(k)) {
                 h.lured = true;
@@ -1928,6 +1972,8 @@ impl Engine {
         }
         let mut events = Vec::new();
         let rules: Vec<&'static str> = hits.0.iter().map(|h| h.rule.id).collect();
+        // The doctor's own hits never keep a contained machine contained.
+        let renewing = hits.0.iter().find(|h| !h.doctor).map(|h| h.rule.id);
         let containing = hits
             .0
             .iter()
@@ -2001,9 +2047,9 @@ impl Engine {
         }
         let contained = self.contained_now(req, &source, now);
         // A contained machine that keeps attacking stays contained. Its window
-        // starts again with every detection it raises.
+        // starts again with every detection it raises, except the doctor's.
         if contained {
-            if let Some(rule) = rules.first() {
+            if let Some(rule) = renewing {
                 let ttl = self.cfg.containment.ttl_secs * 1000;
                 self.contained.contain(&source, "", false, rule, now, ttl);
             }
@@ -2377,7 +2423,7 @@ impl Engine {
                     s.add(if first { h.rule.first } else { h.rule.repeat });
                     instant |= h.rule.instant_flag;
                 }
-                if new && h.rule.severity > Severity::Info {
+                if (new || h.doctor) && h.rule.severity > Severity::Info {
                     drafts.push((h.rule, h.evidence, h.lured));
                 }
             }
@@ -2559,9 +2605,13 @@ impl Engine {
             self.cfg.auth_failure_threshold as usize,
         );
         let mut hits = Hits::default();
+        // The doctor's probes go to paths the app may not have, or behind its
+        // login, so their 401, 403 and 404 answers are not counted.
+        let doctor = self.doctor_probe(req);
         {
             let s = self.sessions.get_mut(&sid, &source, now);
             let queue = match req.status {
+                _ if doctor => None,
                 404 => Some((&mut s.not_found, enum_t, &rules::BEHAVIOR_ENUM)),
                 401 | 403 => Some((&mut s.auth_fail, auth_t, &rules::BEHAVIOR_AUTH)),
                 _ => None,
@@ -2866,6 +2916,89 @@ impl Engine {
         events
     }
 
+    /// The value `lurensic doctor` puts in its `x-lurensic-doctor` header for
+    /// one request. It is keyed with the deployment secret and covers the
+    /// method, path, query and time, so a copy is good for that one probe for
+    /// a few minutes and for nothing else.
+    pub fn doctor_header(&self, method: &str, path: &str, query: &str, now_ms: u64) -> String {
+        let ts = now_ms.to_string();
+        format!(
+            "v1.{ts}.{}",
+            doctor_mac(&self.keys, method, path, query, &ts)
+        )
+    }
+
+    /// A request `lurensic doctor` signed with this deployment's secret, or
+    /// the previous one, within a few minutes of now either way. Anything
+    /// else, a malformed header included, is an ordinary request.
+    fn doctor_probe(&self, req: &Request) -> bool {
+        let Some(value) = req.header(DOCTOR_HEADER) else {
+            return false;
+        };
+        let Some((ts, mac)) = value
+            .strip_prefix("v1.")
+            .and_then(|rest| rest.split_once('.'))
+        else {
+            return false;
+        };
+        let shaped = (1..=16).contains(&ts.len())
+            && ts.bytes().all(|b| b.is_ascii_digit())
+            && mac.len() == DOCTOR_MAC_HEX
+            && mac.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let Some(at) = shaped.then(|| ts.parse::<u64>().ok()).flatten() else {
+            return false;
+        };
+        if at.abs_diff(req.now_ms) > DOCTOR_SKEW_MS {
+            return false;
+        }
+        std::iter::once(&self.keys)
+            .chain(self.previous.as_ref().map(|p| &p.keys))
+            .any(|keys| {
+                let want = doctor_mac(keys, &req.method, &req.path, &req.query, ts);
+                ct_eq(want.as_bytes(), mac.as_bytes())
+            })
+    }
+
+    /// Logs that the host's adapter saw a body of this kind that no body
+    /// parser had read. Only the fixed kinds are accepted, and the event has
+    /// no request, session or subject, so nothing the client sent reaches it.
+    /// When `request` is a signed `lurensic doctor` probe the event is marked
+    /// `doctor`, and the doctor judges the setup by those alone. With
+    /// `only_doctor`, any other request writes nothing, which is how the host
+    /// reports each kind once while still logging every doctor probe.
+    /// Returns the events and whether it was the doctor's, or `None` when
+    /// nothing was written.
+    pub fn body_unread(
+        &mut self,
+        kind: &str,
+        request: Option<&Request>,
+        only_doctor: bool,
+        now_ms: u64,
+    ) -> Option<(Vec<String>, bool)> {
+        let kind = BODY_KINDS.iter().find(|k| **k == kind)?;
+        let doctor = request.is_some_and(|r| self.doctor_probe(r));
+        if only_doctor && !doctor {
+            return None;
+        }
+        let mut evidence = Map::new();
+        evidence.insert("body".into(), Value::from(*kind));
+        if doctor {
+            evidence.insert("doctor".into(), Value::Bool(true));
+        }
+        let mut events = Vec::new();
+        let written = self.log.push(
+            &mut events,
+            now_ms,
+            Draft {
+                rule: &rules::SYSTEM_BODY_UNREAD,
+                session: None,
+                ctx: None,
+                evidence,
+            },
+        );
+        written.then_some((events, doctor))
+    }
+
     /// Looks for agent canaries in what an AI agent wrote, in plain text and
     /// in the forms of `forms::each_output`, and reports each with
     /// `canary.leaked`. It only reports. The event has no session, scores
@@ -3047,6 +3180,7 @@ impl Engine {
             ]),
             lured: false,
             unproven: false,
+            doctor: false,
         };
         let mut hits = vec![hit];
         mark_lured(req, &mut hits);

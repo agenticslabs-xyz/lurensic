@@ -33,6 +33,7 @@ export { baitProblem, envNames, MAX_BAIT_ENV } from './bait-rules.js';
 export type {
   Bait,
   CanaryOptions,
+  BodyKind,
   CanaryPromptOptions,
   OutputContext,
   OutputFinding,

@@ -10,7 +10,7 @@
  * the request continues to your app untouched.
  */
 import type { ErrorRequestHandler, Request, RequestHandler, Response } from 'express';
-import { hostWaitUntil, Lurensic, subjectOf, type HttpRequest, type LurensicOptions, type Verdict } from '@agenticslabs/lurensic';
+import { hostWaitUntil, Lurensic, subjectOf, type BodyKind, type HttpRequest, type LurensicOptions, type Verdict } from '@agenticslabs/lurensic';
 
 export * from '@agenticslabs/lurensic';
 
@@ -104,6 +104,45 @@ function toHttpRequest(
     ...(body !== undefined && { body }),
     ...(contentType !== undefined && { contentType }),
   };
+}
+
+/**
+ * What to mount for each kind of body. JSON and forms are what the usual
+ * setup parses. Plain text and XML matter only to an app that reads them. A
+ * route that reads its own raw body, such as a webhook, is expected to show
+ * up here and needs nothing moved.
+ */
+const RAW_ROUTE = 'If no route reads them, or only one that reads or forwards its own raw body, such as a webhook or a proxy, nothing needs to change.';
+const ADVICE: Record<BodyKind, string> = {
+  json: `If the app's routes read JSON, mount express.json() before Lurensic, and give a webhook that checks a signature its raw body with express.json({ verify: (req, _res, buf) => { req.rawBody = buf } }). ${RAW_ROUTE}`,
+  form: `If the app's routes read forms, mount express.urlencoded({ extended: false }) before Lurensic. ${RAW_ROUTE}`,
+  text: `If the app's routes read plain text, mount express.text() before Lurensic. ${RAW_ROUTE}`,
+  xml: `If the app's routes read XML, mount express.text({ type: ['application/xml', 'text/xml'] }) before Lurensic. ${RAW_ROUTE}`,
+};
+
+/**
+ * The kind of a body, from its content type. Only the exact types the advised
+ * parser reads by default count, so following the advice always helps.
+ * Uploads and binary bodies are none.
+ */
+function bodyKind(contentType: string | undefined): BodyKind | null {
+  const media = String(contentType ?? '').split(';')[0]!.trim().toLowerCase();
+  if (media === 'application/json') return 'json';
+  if (media === 'application/x-www-form-urlencoded') return 'form';
+  if (media === 'text/plain') return 'text';
+  if (media === 'application/xml' || media === 'text/xml') return 'xml';
+  return null;
+}
+
+/**
+ * A body that no parser read before Lurensic ran. The stream is only looked
+ * at, never read, so a parser mounted later still gets the whole body.
+ */
+function unreadBody(req: Request, info: HttpRequest): BodyKind | null {
+  if (info.body !== undefined || req.readableEnded) return null;
+  const length = Number(req.headers['content-length'] ?? 0);
+  if (!(length > 0) && req.headers['transfer-encoding'] === undefined) return null;
+  return bodyKind(req.headers['content-type']);
 }
 
 function looksLikeHtml(s: string): boolean {
@@ -307,6 +346,12 @@ export function lurensic(options: LurensicExpressOptions = {}): LurensicMiddlewa
     } catch {
       next();
       return;
+    }
+    try {
+      const kind = unreadBody(req, info);
+      if (kind) k.bodyUnread(kind, ADVICE[kind], info);
+    } catch {
+      /* fail open */
     }
     const run = (): void => {
       let verdict: Verdict;

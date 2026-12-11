@@ -320,6 +320,9 @@ export interface LurensicExtension {
   inspectOutput?(text: string): Array<{ agent: string; value: string; previous?: boolean }> | null | undefined;
 }
 
+/** A kind of request body that an adapter can report as unread. */
+export type BodyKind = 'json' | 'form' | 'text' | 'xml';
+
 /** Labels for `inspectOutput`. Every field is optional and is your own id. */
 export interface OutputContext {
   /** The agent that wrote the text. */

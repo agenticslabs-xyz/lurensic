@@ -503,6 +503,21 @@ rule!(
     false,
     []
 );
+// The host's adapter saw a request body that no body parser had read, so
+// Lurensic could not inspect it. A setup warning with no request, session or
+// subject, raised at most once for each kind of body.
+rule!(
+    SYSTEM_BODY_UNREAD,
+    "system.body_unread",
+    "Request body not read",
+    "system",
+    Info,
+    High,
+    0,
+    0,
+    false,
+    []
+);
 rule!(
     SYSTEM_SUPPRESSED,
     "system.events_suppressed",
