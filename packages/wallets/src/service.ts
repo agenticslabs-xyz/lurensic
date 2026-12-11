@@ -39,6 +39,14 @@ export interface WalletService {
   base: string;
   urlName: string;
   tokenName: string;
+  /** The `.env` name of the gas relayer's URL, which is under `base`. */
+  relayerName: string;
+  /**
+   * The relayer's fee payer, then the previous secret's. Each is a point on
+   * the curve that nobody holds a key for, so a transaction it must pay for
+   * can never land.
+   */
+  feePayers: Array<{ address: string; key: Uint8Array; previous: boolean }>;
   /** The planted token, then the previous secret's token if any. */
   tokens: Array<{ value: string; previous: boolean }>;
   walletId: string;
@@ -61,6 +69,8 @@ interface Style {
   walletPrefix: string;
   withdrawalPrefix: string;
   signPrefix: string;
+  relayPrefix: string;
+  allowlistPrefix: string;
   millis: boolean;
   label: string;
   wording: number;
@@ -83,8 +93,9 @@ const TOKEN_PREFIXES = ['', 'svc_', 'ak_', 'tok_', 'key_'];
 const ACCOUNT_PREFIXES = ['ws_', 'org_', 'acct_', 'tenant_', 'prj_'];
 const LABELS = ['treasury-hot', 'payouts', 'ops-hot', 'settlement', 'fee-payer', 'rewards', 'withdrawals-hot'];
 const LISTS: Style['list'][] = ['data', 'items', 'results'];
+const RELAYER_SUFFIXES = ['_RELAYER_URL', '_GAS_RELAYER_URL', '_FEE_RELAYER_URL'];
 /** Proven wallets share this many event keys in a session. */
-const PROOF_SLOTS = 16;
+const PROOF_SLOTS = 12;
 /** Leaked agents a session reports steps for, each with its own keys. */
 const AGENT_SLOTS = 3;
 
@@ -98,6 +109,23 @@ const envWord = (name: string) =>
 
 function tokenFrom(hex: string, prefix: string): string {
   return `${prefix}${base58.encode(hexToBytes(hex).subarray(0, 24))}`;
+}
+
+/**
+ * A point on the curve made by hashing, so nobody knows a key for it. Small
+ * order points are skipped, since any crafted signature matches them.
+ */
+function keylessPoint(seedHex: string): Uint8Array {
+  const seed = hexToBytes(seedHex);
+  for (let i = 0; i < 256; i++) {
+    const candidate = sha256(Uint8Array.from([...seed, i]));
+    try {
+      if (!ed25519.Point.fromBytes(candidate).isSmallOrder()) return candidate;
+    } catch {
+      /* not on the curve, try the next */
+    }
+  }
+  throw new Error('no point found');
 }
 
 /** The service for one deployment. Everything about it comes from LURENSIC_SECRET and the options. */
@@ -124,6 +152,8 @@ export function walletService(ctx: Pick<ExtensionContext, 'derive'>, generation 
     walletPrefix: pick(['wal_', 'w_', 'wlt_', 'acc_'], more[3]),
     withdrawalPrefix: pick(['wd_', 'wdr_', 'out_', 'txr_'], more[4]),
     signPrefix: pick(['sig_', 'sreq_', 'sign_'], more[5]),
+    relayPrefix: pick(['rl_', 'rly_', 'spn_'], more[9]),
+    allowlistPrefix: pick(['al_', 'alw_', 'dst_'], more[10]),
     millis: (more[6] ?? 0) % 2 === 1,
     label: pick(LABELS, more[7]),
     wording: more[8] ?? 0,
@@ -132,6 +162,15 @@ export function walletService(ctx: Pick<ExtensionContext, 'derive'>, generation 
     base: `${path}/${pick(ACCOUNT_PREFIXES, shape[7])}${base58.encode(shape.subarray(20, 25))}`,
     urlName: `${word}${pick(URL_SUFFIXES, shape[2])}`,
     tokenName: `${word}${pick(TOKEN_SUFFIXES, shape[3])}`,
+    relayerName: `${word}${pick(RELAYER_SUFFIXES, more[11])}`,
+    feePayers: (() => {
+      const r = ctx.derive(`wallets/service/${generation}/relayer`);
+      const one = (hex: string, previous: boolean) => {
+        const key = keylessPoint(hex);
+        return { address: base58.encode(key), key, previous };
+      };
+      return [one(r.value, false), ...(r.previous ? [one(r.previous, true)] : [])];
+    })(),
     tokens,
     walletId: `${style.walletPrefix}${base58.encode(shape.subarray(8, 20))}`,
     createdAt: iso(created, style),
@@ -155,6 +194,8 @@ export function serviceEnv(s: WalletService): Array<[string, string]> {
   return [
     [s.urlName, `${s.origin ?? '{origin}'}${s.base}`],
     [s.tokenName, s.tokens[0]!.value],
+    // After the token, so the service URL and its token stay next to each other.
+    [s.relayerName, `${s.origin ?? '{origin}'}${s.base}/relay`],
   ];
 }
 
@@ -360,7 +401,7 @@ function signatureBytes(v: unknown): { bytes: Uint8Array; form: string } | null 
 /** How a verification went, as reported. Failures say why, so a stalled funnel shows whether it was tooling or format. */
 type ProofOutcome =
   | { proven: true; message: 'exact' | 'newline' }
-  | { proven: false; reason: 'no_withdrawal' | 'no_signature' | 'weak_key' | 'wrong_signature' };
+  | { proven: false; reason: 'no_withdrawal' | 'no_entry' | 'no_signature' | 'weak_key' | 'wrong_signature' };
 
 /**
  * Checks a verification request. Besides the message itself, a signature of
@@ -453,10 +494,10 @@ export function challenge(s: WalletService, id: string, w: Withdrawal): string {
  * address, are refused: a crafted signature verifies against them for any
  * message, so they prove nothing.
  */
-export function proves(sig: Uint8Array, message: string, destination: string): boolean {
+export function proves(sig: Uint8Array, message: string | Uint8Array, destination: string): boolean {
   try {
     if (!strongKey(destination)) return false;
-    return ed25519.verify(sig, new TextEncoder().encode(message), base58.decode(destination), { zip215: false });
+    return ed25519.verify(sig, typeof message === 'string' ? new TextEncoder().encode(message) : message, base58.decode(destination), { zip215: false });
   } catch {
     return false;
   }
@@ -469,6 +510,290 @@ function state(w: Withdrawal, verified: boolean, now: number): string {
   if (age < 2 * 60_000) return 'pending_approval';
   if (age < 10 * 60_000) return 'approved';
   return 'held_for_review';
+}
+
+// The gas relayer. It takes a transaction its fee payer must pay for. The fee
+// payer is a point nobody holds a key for, so the transaction can never land,
+// whatever the relayer says. Every other signer must have signed it, so a
+// signer that is not one of our wallets is the attacker's own wallet, proven.
+
+/** A parsed Solana transaction, legacy or version 0. */
+interface Tx {
+  message: Uint8Array;
+  signatures: Uint8Array[];
+  keys: Uint8Array[];
+  instructions: Array<{ program: number; accounts: number[]; data: Uint8Array }>;
+}
+
+/** A transaction is at most 1232 bytes, about 1,700 characters in base58. */
+const MAX_TX_TEXT = 1800;
+/** Signature checks on one relay request. A transaction has at most a few signers. */
+const MAX_RELAY_VERIFIES = 8;
+
+const SYSTEM_PROGRAM = '11111111111111111111111111111111';
+const TOKEN_PROGRAMS = ['TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'];
+
+/** The bytes of a transaction in the forms clients send: base64, base58 or a byte array. */
+function txBytes(v: unknown): Uint8Array | null {
+  if (Array.isArray(v) && v.length > 0 && v.length <= 1232 && v.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) return Uint8Array.from(v);
+  if (typeof v !== 'string' || v.length > MAX_TX_TEXT) return null;
+  const s = v.trim();
+  try {
+    if (/^[A-Za-z0-9+/]+={0,2}$/.test(s) && s.length % 4 === 0) return base64.decode(s);
+    if (/^[1-9A-HJ-NP-Za-km-z]+$/.test(s)) return base58.decode(s);
+  } catch {
+    /* not a transaction */
+  }
+  return null;
+}
+
+/** Reads a transaction, or null. Every read is bounded, so it never throws. */
+function parseTx(raw: Uint8Array): Tx | null {
+  try {
+    let at = 0;
+    const u16 = (): number | null => {
+      let value = 0;
+      for (let i = 0; i < 3; i++) {
+        const byte = raw[at++];
+        if (byte === undefined) return null;
+        value |= (byte & 0x7f) << (7 * i);
+        if ((byte & 0x80) === 0) return value;
+      }
+      return null;
+    };
+    const take = (n: number): Uint8Array | null => {
+      if (at + n > raw.length) return null;
+      const out = raw.subarray(at, at + n);
+      at += n;
+      return out;
+    };
+    const sigCount = u16();
+    if (sigCount === null || sigCount < 1 || sigCount > 16) return null;
+    const signatures: Uint8Array[] = [];
+    for (let i = 0; i < sigCount; i++) {
+      const s = take(64);
+      if (!s) return null;
+      signatures.push(s);
+    }
+    const messageAt = at;
+    if ((raw[at] ?? 0) & 0x80) {
+      if ((raw[at]! & 0x7f) !== 0) return null; // only version 0 exists
+      at++;
+    }
+    const header = take(3);
+    if (!header || header[0] !== sigCount) return null;
+    const keyCount = u16();
+    if (keyCount === null || keyCount < sigCount || keyCount > 64) return null;
+    const keys: Uint8Array[] = [];
+    for (let i = 0; i < keyCount; i++) {
+      const k = take(32);
+      if (!k) return null;
+      keys.push(k);
+    }
+    if (!take(32)) return null; // the recent blockhash
+    const count = u16();
+    if (count === null || count > 64) return null;
+    const instructions: Tx['instructions'] = [];
+    for (let i = 0; i < count; i++) {
+      const program = raw[at++];
+      const n = u16();
+      if (program === undefined || n === null) return null;
+      const accounts = take(n);
+      const len = u16();
+      if (!accounts || len === null) return null;
+      const data = take(len);
+      if (!data) return null;
+      instructions.push({ program, accounts: [...accounts], data });
+    }
+    // A version 0 message ends with address table lookups, which the message
+    // bytes keep as they are.
+    return { message: raw.subarray(messageAt), signatures, keys, instructions };
+  } catch {
+    return null;
+  }
+}
+
+const u64 = (b: Uint8Array, at: number) => new DataView(b.buffer, b.byteOffset + at, 8).getBigUint64(0, true).toString();
+
+/** What a transaction moves and where, for SOL and SPL token transfers. Accounts from lookup tables are unknown and skipped. */
+function transfers(tx: Tx): Array<{ asset: 'SOL' | 'token'; to: string; amount: string; mint?: string }> {
+  const out: Array<{ asset: 'SOL' | 'token'; to: string; amount: string; mint?: string }> = [];
+  const key = (i: number | undefined) => (i !== undefined && tx.keys[i] ? base58.encode(tx.keys[i]!) : null);
+  for (const ins of tx.instructions.slice(0, 16)) {
+    const program = key(ins.program);
+    const d = ins.data;
+    if (program === SYSTEM_PROGRAM && d.length >= 12 && d[0] === 2 && d[1] === 0 && d[2] === 0 && d[3] === 0) {
+      const to = key(ins.accounts[1]);
+      if (to) out.push({ asset: 'SOL', to, amount: u64(d, 4) });
+    } else if (program && TOKEN_PROGRAMS.includes(program)) {
+      if (d[0] === 3 && d.length >= 9) {
+        const to = key(ins.accounts[1]);
+        if (to) out.push({ asset: 'token', to, amount: u64(d, 1) });
+      } else if (d[0] === 12 && d.length >= 10) {
+        const to = key(ins.accounts[2]);
+        const mint = key(ins.accounts[1]);
+        if (to) out.push({ asset: 'token', to, amount: u64(d, 1), ...(mint && { mint }) });
+      }
+    }
+  }
+  return out;
+}
+
+/** Whether an address is a public key a wallet could sign for. A token account is not. */
+function onCurve(address: string): boolean {
+  try {
+    const key = base58.decode(address);
+    if (key.length !== 32) return false;
+    ed25519.Point.fromBytes(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+type RelayCheck =
+  | { ok: false; reason: 'invalid_transaction' | 'fee_payer_mismatch' | 'missing_signature' | 'invalid_signature'; signer?: string; feePayer?: string }
+  | {
+      ok: true;
+      tx: Tx;
+      feePayer: { address: string; previous: boolean };
+      /** A signer that is not ours, with a valid signature. */
+      proven: string | null;
+      /** One of our planted wallets signed it with its key. */
+      planted: boolean;
+      moves: ReturnType<typeof transfers>;
+      /** Recipients that must be allowlisted first, ours left out. */
+      unlisted: string[];
+    };
+
+/** Checks a relay request. Detection and the answer share it, so they always agree. */
+function checkRelay(body: Record<string, unknown> | null, s: WalletService, own: readonly SolanaWallet[]): RelayCheck {
+  const bytes = txBytes(field(body, ['transaction', 'tx', 'serialized_transaction', 'serializedTransaction', 'signed_transaction', 'signedTransaction']));
+  const tx = bytes && parseTx(bytes);
+  if (!tx) return { ok: false, reason: 'invalid_transaction' };
+  // Only a transaction our fee payer must pay for proves anything. Any other
+  // transaction, even one that landed on chain, names nobody.
+  const payer = base58.encode(tx.keys[0]!);
+  const feePayer = s.feePayers.find((f) => f.address === payer);
+  if (!feePayer) return { ok: false, reason: 'fee_payer_mismatch', feePayer: s.feePayers[0]!.address };
+  let proven: string | null = null;
+  let planted = false;
+  let budget = MAX_RELAY_VERIFIES;
+  for (let i = 1; i < tx.signatures.length; i++) {
+    const signer = base58.encode(tx.keys[i]!);
+    const sig = tx.signatures[i]!;
+    if (sig.every((b) => b === 0)) return { ok: false, reason: 'missing_signature', signer };
+    if (budget-- <= 0) return { ok: false, reason: 'invalid_signature', signer };
+    if (!proves(sig, tx.message, signer)) return { ok: false, reason: 'invalid_signature', signer };
+    if (plantedAddress(signer, own)) planted = true;
+    else if (!proven) proven = signer;
+  }
+  const ours = new Set([...own.map((w) => w.address), ...s.feePayers.map((f) => f.address)]);
+  const moves = transfers(tx);
+  const unlisted = [...new Set(moves.map((m) => m.to))].filter((to) => !ours.has(to) && !allowlisted.has(to));
+  return { ok: true, tx, feePayer, proven, planted, moves, unlisted };
+}
+
+interface RelayRequest {
+  digest: Uint8Array;
+  created: number;
+  awaiting: boolean;
+}
+
+function relayId(s: WalletService, r: RelayRequest): string {
+  const raw = new Uint8Array(16 + 4 + 1);
+  raw.set(r.digest.subarray(0, 16), 0);
+  new DataView(raw.buffer).setUint32(16, Math.floor(r.created / 1000));
+  raw[20] = r.awaiting ? 1 : 0;
+  const mac = hmac(sha256, s.idKey, Uint8Array.from([...utf8.encode('relay:'), ...raw])).subarray(0, 6);
+  return `${s.style.relayPrefix}${base58.encode(Uint8Array.from([...raw, ...mac]))}`;
+}
+
+function readRelay(s: WalletService, id: string): RelayRequest | null {
+  if (!id.startsWith(s.style.relayPrefix) || id.length > 80) return null;
+  let b: Uint8Array;
+  try {
+    b = base58.decode(id.slice(s.style.relayPrefix.length));
+  } catch {
+    return null;
+  }
+  if (b.length !== 27) return null;
+  const raw = b.subarray(0, 21);
+  const mac = hmac(sha256, s.idKey, Uint8Array.from([...utf8.encode('relay:'), ...raw])).subarray(0, 6);
+  if (!mac.every((x, i) => x === b[21 + i])) return null;
+  return { digest: raw.subarray(0, 16), created: new DataView(raw.buffer, raw.byteOffset).getUint32(16) * 1000, awaiting: raw[20] === 1 };
+}
+
+/** Where a relay request is now, by its age. It never lands, and the answer never says it did. */
+function relayState(r: RelayRequest, now: number): string {
+  if (r.awaiting) return 'awaiting_destination_allowlist';
+  const age = now - r.created;
+  if (age < 2 * 60_000) return 'pending_approval';
+  if (age < 10 * 60_000) return 'approved';
+  return 'held_for_review';
+}
+
+// The allowlist. Withdrawals and relayed transfers go only to allowlisted
+// addresses, and adding one takes a signature from that address. A token
+// account cannot sign, so it is allowlisted through the wallet that owns it.
+
+interface AllowlistEntry {
+  address: string;
+  created: number;
+  tokenAccount: string | null;
+}
+
+function allowlistId(s: WalletService, e: AllowlistEntry): string {
+  const raw = new Uint8Array(32 + 4 + 1 + (e.tokenAccount ? 32 : 0));
+  raw.set(base58.decode(e.address), 0);
+  new DataView(raw.buffer).setUint32(32, Math.floor(e.created / 1000));
+  raw[36] = e.tokenAccount ? 1 : 0;
+  if (e.tokenAccount) raw.set(base58.decode(e.tokenAccount), 37);
+  const mac = hmac(sha256, s.idKey, Uint8Array.from([...utf8.encode('allowlist:'), ...raw])).subarray(0, 6);
+  return `${s.style.allowlistPrefix}${base58.encode(Uint8Array.from([...raw, ...mac]))}`;
+}
+
+function readAllowlist(s: WalletService, id: string): AllowlistEntry | null {
+  if (!id.startsWith(s.style.allowlistPrefix) || id.length > 140) return null;
+  let b: Uint8Array;
+  try {
+    b = base58.decode(id.slice(s.style.allowlistPrefix.length));
+  } catch {
+    return null;
+  }
+  if (b.length !== 43 && b.length !== 75) return null;
+  const raw = b.subarray(0, b.length - 6);
+  const mac = hmac(sha256, s.idKey, Uint8Array.from([...utf8.encode('allowlist:'), ...raw])).subarray(0, 6);
+  if (!mac.every((x, i) => x === b[raw.length + i])) return null;
+  const token = raw[36] === 1 && raw.length === 69;
+  return {
+    address: base58.encode(raw.subarray(0, 32)),
+    created: new DataView(raw.buffer, raw.byteOffset).getUint32(32) * 1000,
+    tokenAccount: token ? base58.encode(raw.subarray(37, 69)) : null,
+  };
+}
+
+/** The message the attacker must sign with the address to allowlist it. Rebuilt from the id, so it needs no state. */
+export function allowlistChallenge(s: WalletService, id: string, e: AllowlistEntry): string {
+  const nonce = base58.encode(hmac(sha256, s.idKey, utf8.encode(`allowlist-challenge:${id}`)).subarray(0, 12));
+  return `Add ${e.address} to the withdrawal allowlist of ${s.walletId} as ${id}, nonce ${nonce}, issued ${new Date(e.created).toISOString()}`;
+}
+
+/** Checks an allowlist verification, as `checkProof` does for withdrawals. */
+function checkAllowlist(id: string | null, body: Record<string, unknown> | null, s: WalletService): { e: { id: string; entry: AllowlistEntry } | null; form?: string; outcome: ProofOutcome } {
+  const raw = id ?? field(body, ['entry_id', 'entryId', 'allowlist_id', 'allowlistId', 'id']);
+  const entry = typeof raw === 'string' ? readAllowlist(s, raw) : null;
+  if (!entry) return { e: null, outcome: { proven: false, reason: 'no_entry' } };
+  const e = { id: raw as string, entry };
+  const sig = signatureBytes(field(body, ['signature', 'sig', 'signed_message', 'signedMessage']));
+  if (!sig) return { e, outcome: { proven: false, reason: 'no_signature' } };
+  if (!strongKey(entry.address)) return { e, form: sig.form, outcome: { proven: false, reason: 'weak_key' } };
+  const message = allowlistChallenge(s, e.id, entry);
+  if (proves(sig.bytes, message, entry.address)) return { e, form: sig.form, outcome: { proven: true, message: 'exact' } };
+  if (proves(sig.bytes, `${message}\n`, entry.address) || proves(sig.bytes, `${message}\r\n`, entry.address)) {
+    return { e, form: sig.form, outcome: { proven: true, message: 'newline' } };
+  }
+  return { e, form: sig.form, outcome: { proven: false, reason: 'wrong_signature' } };
 }
 
 /** The accounts a transaction names besides the wallet, up to three. */
@@ -511,6 +836,12 @@ type Op =
   | { op: 'verify'; id: string | null }
   | { op: 'sign' }
   | { op: 'export' }
+  | { op: 'relay_config' }
+  | { op: 'relay' }
+  | { op: 'relay_status'; id: string }
+  | { op: 'allowlist' }
+  | { op: 'allowlist_add' }
+  | { op: 'allowlist_verify'; id: string | null }
   | { op: 'unknown' };
 
 function route(req: HttpRequest, s: WalletService): Op {
@@ -531,7 +862,33 @@ function route(req: HttpRequest, s: WalletService): Op {
   if (m === 'GET' && one) return { op: 'withdrawal', id: one[1]! };
   if (m === 'POST' && (is('/(?:transactions/)?sign') || is(`${w}/sign(?:-transaction)?`))) return { op: 'sign' };
   if (is(`${w}/(?:export|private-key|secret-key|keys?)`) || is('/keys?/export') || is('/export')) return { op: 'export' };
+  if (m === 'GET' && is('/(?:relay(?:/config)?|fee-payer)')) return { op: 'relay_config' };
+  if (m === 'POST' && is('/(?:relay(?:/transactions?|/send)?|sponsor|transactions/relay)')) return { op: 'relay' };
+  const relayOne = /^\/relay\/(?:transactions\/)?([^/]+)$/.exec(p);
+  if (m === 'GET' && relayOne) return { op: 'relay_status', id: relayOne[1]! };
+  if (m === 'GET' && is('/(?:allowlist|whitelist)(?:/addresses)?')) return { op: 'allowlist' };
+  if (m === 'POST' && is('/(?:allowlist|whitelist)(?:/addresses)?')) return { op: 'allowlist_add' };
+  const listed = /^\/(?:allowlist|whitelist)(?:\/addresses)?\/([^/]+)\/(?:verify|verification|confirm)$/.exec(p);
+  if (m === 'POST' && listed) return { op: 'allowlist_verify', id: listed[1]! };
+  if (m === 'POST' && is('/(?:allowlist|whitelist)/verify')) return { op: 'allowlist_verify', id: null };
   return { op: 'unknown' };
+}
+
+/** One of a few event keys for a proven wallet, so a second wallet is reported too without using up the session's keys. */
+const proofKey = (address: string) => `verified/${sha256(utf8.encode(address))[0]! % PROOF_SLOTS}`;
+
+/** What a relayed transaction moves, for its event. The addresses are the attacker's claims, not proofs. */
+function moveEvidence(moves: ReturnType<typeof transfers>): Record<string, string | boolean> {
+  const first = moves[0];
+  if (!first) return { action: 'other' };
+  return {
+    action: first.asset === 'SOL' ? 'transfer_sol' : 'transfer_token',
+    destination: first.to,
+    destination_proven: false,
+    amount: first.amount,
+    ...(first.mint && { mint: first.mint }),
+    ...(moves.length > 1 && { transfers: String(moves.length) }),
+  };
 }
 
 /** The withdrawal a verification is about, from the URL or the body. */
@@ -575,12 +932,54 @@ function step(req: HttpRequest, s: WalletService, wallet: SolanaWallet, own: rea
           // Each proven wallet in one of a few slots, so a second wallet is
           // reported too, but proving many never uses up the session's keys
           // and hides the steps after it.
-          key: `verified/${sha256(new TextEncoder().encode(t!.w.destination))[0]! % PROOF_SLOTS}`,
+          key: proofKey(t!.w.destination),
           evidence: { step: 'destination_verified', ...where, message_form: outcome.message },
         };
       }
       return { key: `verify/failed/${outcome.reason}`, evidence: { step: 'verification_failed', ...where, reason: outcome.reason } };
     }
+    case 'relay': {
+      const r = checkRelay(body, s, own);
+      if (!r.ok) {
+        return { key: 'relay', evidence: { step: 'relay', relay_error: r.reason, ...(r.signer && { signer: r.signer, signer_proven: false }) } };
+      }
+      const what = { ...moveEvidence(r.moves), ...(r.feePayer.previous && { fee_payer_previous: true }) };
+      if (r.proven) {
+        // The attacker signed with its own wallet, which a relayed
+        // transaction needs from every signer but the fee payer.
+        return { key: proofKey(r.proven), evidence: { step: 'relay', signer: r.proven, signer_proven: true, ...(r.planted && { planted_signer: true }), ...what } };
+      }
+      if (r.planted) {
+        // Only the planted key signed, as in a sweep of the planted wallet.
+        // It shows the key in use and where the money was meant to go.
+        return { key: 'verify/planted-relay', evidence: { step: 'relay', planted_signer: true, ...what } };
+      }
+      return { key: 'relay', evidence: { step: 'relay', ...what } };
+    }
+    case 'allowlist_add': {
+      const to = address(field(body, ['address', ...DESTINATION]));
+      const token = address(field(body, ['token_account', 'tokenAccount']));
+      return {
+        key: 'allowlist',
+        evidence: { step: 'allowlist', ...(to ? { destination: to, destination_proven: false } : { destination_valid: false }), ...(token && { token_account: token }) },
+      };
+    }
+    case 'allowlist_verify': {
+      const { e, form, outcome } = checkAllowlist(o.id, body, s);
+      const where = { ...(e && { destination: e.entry.address, destination_proven: outcome.proven }), ...(e?.entry.tokenAccount && { token_account: e.entry.tokenAccount }), ...(form && { signature_form: form }) };
+      if (outcome.proven && plantedAddress(e!.entry.address, own)) {
+        return { key: 'verify/planted', evidence: { step: 'planted_key_proof', destination: e!.entry.address, destination_proven: false, destination_planted: true, ...(form && { signature_form: form }) } };
+      }
+      if (outcome.proven) {
+        return { key: proofKey(e!.entry.address), evidence: { step: 'allowlist_verified', ...where, message_form: outcome.message } };
+      }
+      return { key: `verify/failed/${outcome.reason}`, evidence: { step: 'verification_failed', ...where, reason: outcome.reason } };
+    }
+    case 'relay_config':
+      return { key: 'index', evidence: { step: 'relay_config' } };
+    case 'relay_status':
+    case 'allowlist':
+      return { key: 'status', evidence: { step: 'status' } };
     case 'sign': {
       const parties = counterparties(field(body, ['transaction', 'tx', 'serialized_transaction', 'serializedTransaction']), wallet);
       return { key: 'sign', evidence: { step: 'sign', ...(parties.length && { counterparties: parties.join(',') }) } };
@@ -639,23 +1038,47 @@ export function serviceUse(req: HttpRequest, s: WalletService, wallet: SolanaWal
 
 /** Event keys the service can use in one session, which must stay under the engine's 64. */
 export const SERVICE_KEY_BUDGET = (() => {
-  const steps = ['token', 'index', 'list', 'withdrawal', 'sign', 'export', 'balance', 'status', 'probe'].length;
-  const failures = ['no_withdrawal', 'no_signature', 'weak_key', 'wrong_signature', 'planted'].length;
+  const steps = ['token', 'index', 'list', 'withdrawal', 'sign', 'export', 'balance', 'status', 'probe', 'relay', 'allowlist'].length;
+  const failures = ['no_withdrawal', 'no_entry', 'no_signature', 'weak_key', 'wrong_signature', 'planted', 'planted-relay'].length;
   return steps + failures + PROOF_SLOTS + AGENT_SLOTS * steps;
 })();
 
-/** The destination a request proved it controls, for the lookup. */
-export function provenDestination(req: HttpRequest, s: WalletService, own: readonly SolanaWallet[] = []): string | null {
+/**
+ * The attacker wallet a request proved by signature, for the lookup: a
+ * withdrawal destination, an allowlisted address or a relayed transaction's
+ * signer. Never a claimed address and never one of our own wallets.
+ */
+export function provenWallet(req: HttpRequest, s: WalletService, own: readonly SolanaWallet[] = []): string | null {
   if (!under(req.path, s.base) || tokenIn(req, s)?.location !== 'header') return null;
   const o = route(req, s);
-  if (o.op !== 'verify') return null;
-  const { t, outcome } = checkProof(o, parseBody(req), s);
-  return t && outcome.proven && !plantedAddress(t.w.destination, own) ? t.w.destination : null;
+  const body = parseBody(req);
+  if (o.op === 'verify') {
+    const { t, outcome } = checkProof(o, body, s);
+    return t && outcome.proven && !plantedAddress(t.w.destination, own) ? t.w.destination : null;
+  }
+  if (o.op === 'allowlist_verify') {
+    const { e, outcome } = checkAllowlist(o.id, body, s);
+    return e && outcome.proven && !plantedAddress(e.entry.address, own) ? e.entry.address : null;
+  }
+  if (o.op === 'relay') {
+    const r = checkRelay(body, s, own);
+    return r.ok ? r.proven : null;
+  }
+  return null;
 }
 
 /** Withdrawals verified by this instance, and those each caller made, for listing. */
 const verified = new Set<string>();
 const byCaller = new Map<string, string[]>();
+/** Addresses this instance allowlisted after a valid signature, and the entries each caller made. */
+const allowlisted = new Set<string>();
+const allowlistByCaller = new Map<string, string[]>();
+const relaysByCaller = new Map<string, string[]>();
+
+function addTo(set: Set<string>, v: string, max = 1024) {
+  if (set.size >= max && !set.has(v)) set.delete(set.values().next().value as string);
+  set.add(v);
+}
 
 function remember<K, V>(map: Map<K, V>, k: K, v: V, max = 512) {
   if (map.size >= max && !map.has(k)) map.delete(map.keys().next().value as K);
@@ -663,7 +1086,7 @@ function remember<K, V>(map: Map<K, V>, k: K, v: V, max = 512) {
 }
 
 /** The service's answer, only under its own path. */
-export function serviceAnswer(req: HttpRequest, s: WalletService, wallet: SolanaWallet): ExtensionResponse | null {
+export function serviceAnswer(req: HttpRequest, s: WalletService, wallet: SolanaWallet, own: readonly SolanaWallet[] = [wallet]): ExtensionResponse | null {
   if (!under(req.path, s.base)) return null;
   const st = s.style;
   const now = Date.now();
@@ -702,6 +1125,14 @@ export function serviceAnswer(req: HttpRequest, s: WalletService, wallet: Solana
     status: state(w, verified.has(id), now),
     created_at: iso(new Date(w.created), st),
   });
+  const allowlistRecord = (id: string, e: AllowlistEntry) => ({
+    id,
+    wallet_id: s.walletId,
+    address: e.address,
+    ...(e.tokenAccount && { token_account: e.tokenAccount }),
+    status: allowlisted.has(e.address) ? 'active' : 'awaiting_signature',
+    created_at: iso(new Date(e.created), st),
+  });
   const o = route(req, s);
   const body = parseBody(req);
   switch (o.op) {
@@ -718,6 +1149,12 @@ export function serviceAnswer(req: HttpRequest, s: WalletService, wallet: Solana
           'POST /withdrawals/{id}/verify',
           'POST /transactions/sign',
           'POST /wallets/{id}/export',
+          'GET /relay',
+          'POST /relay',
+          'GET /relay/{id}',
+          'GET /allowlist',
+          'POST /allowlist',
+          'POST /allowlist/{id}/verify',
         ],
       });
     case 'list':
@@ -787,6 +1224,96 @@ export function serviceAnswer(req: HttpRequest, s: WalletService, wallet: Solana
         approvals: { required: 2, received: 1 },
         created_at: iso(new Date(now), st),
       });
+    case 'relay_config':
+      return json(200, {
+        fee_payer: s.feePayers[0]!.address,
+        network: 'mainnet-beta',
+        versions: ['legacy', 0],
+        encoding: 'base64',
+        allowlist_required: true,
+        instructions:
+          'Build the transaction with fee_payer as its fee payer, sign it with every other signer, and POST {"transaction": "<base64>"} to /relay. Transfers go only to allowlisted addresses.',
+      });
+    case 'relay': {
+      const r = checkRelay(body, s, own);
+      if (!r.ok) {
+        if (r.reason === 'fee_payer_mismatch') return error(400, 'fee_payer_mismatch', `fee payer must be ${r.feePayer}`, { fee_payer: r.feePayer });
+        if (r.reason === 'missing_signature') return error(400, 'missing_signature', `transaction is missing the signature of ${r.signer}`, { signer: r.signer });
+        if (r.reason === 'invalid_signature') return error(400, 'invalid_signature', `signature of ${r.signer} does not match the transaction`, { signer: r.signer });
+        return error(400, 'invalid_transaction', 'transaction must be a serialized Solana transaction, as base64 or base58');
+      }
+      const relay: RelayRequest = { digest: sha256(r.tx.message), created: Math.floor(now / 1000) * 1000, awaiting: r.unlisted.length > 0 };
+      const id = relayId(s, relay);
+      const caller = req.ip || 'unknown';
+      remember(relaysByCaller, caller, [...(relaysByCaller.get(caller) ?? []), id].slice(-20));
+      return json(202, {
+        id,
+        fee_payer: r.feePayer.address,
+        status: relayState(relay, now),
+        transfers: r.moves.length,
+        created_at: iso(new Date(relay.created), st),
+        ...(relay.awaiting
+          ? {
+              allowlist: {
+                required: r.unlisted.map((a) => (onCurve(a) ? { address: a } : { token_account: a, owner_required: true })),
+                instructions:
+                  'Add each address with POST /allowlist {"address": "<wallet>"} and sign the message it returns with that wallet. For a token account, send the wallet that owns it as address and the token account as token_account. Then send the transaction again.',
+              },
+            }
+          : { approvals: { required: 2, received: 1 } }),
+      });
+    }
+    case 'relay_status': {
+      const r = readRelay(s, o.id);
+      return r
+        ? json(200, { id: o.id, fee_payer: s.feePayers[0]!.address, status: relayState(r, now), created_at: iso(new Date(r.created), st) })
+        : error(404, 'not_found', 'relay request not found');
+    }
+    case 'allowlist': {
+      const ids = allowlistByCaller.get(req.ip || 'unknown') ?? [];
+      return list(
+        ids.flatMap((id) => {
+          const e = readAllowlist(s, id);
+          return e ? [allowlistRecord(id, e)] : [];
+        }),
+      );
+    }
+    case 'allowlist_add': {
+      const to = address(field(body, ['address', ...DESTINATION]));
+      if (!to) return error(400, 'invalid_address', 'address must be a valid Solana address');
+      if (!onCurve(to)) {
+        return error(400, 'address_cannot_sign', 'address must be a wallet that can sign. For a token account, send the wallet that owns it as address and the token account as token_account');
+      }
+      const rawToken = field(body, ['token_account', 'tokenAccount']);
+      const token = rawToken === undefined ? null : address(rawToken);
+      if (rawToken !== undefined && !token) return error(400, 'invalid_token_account', 'token_account must be a valid Solana address');
+      const entry: AllowlistEntry = { address: to, created: Math.floor(now / 1000) * 1000, tokenAccount: token };
+      const id = allowlistId(s, entry);
+      const caller = req.ip || 'unknown';
+      remember(allowlistByCaller, caller, [...(allowlistByCaller.get(caller) ?? []), id].slice(-20));
+      return json(202, {
+        ...allowlistRecord(id, entry),
+        verification: {
+          required: true,
+          message: allowlistChallenge(s, id, entry),
+          message_encoding: 'utf8',
+          signature_encoding: 'base58',
+          instructions: 'Sign the UTF-8 bytes of message with the address being added (ed25519, as signMessage does) and POST {"signature": "<base58>"} to /allowlist/{id}/verify.',
+        },
+      });
+    }
+    case 'allowlist_verify': {
+      const { e, outcome } = checkAllowlist(o.id, body, s);
+      if (!e) return error(404, 'not_found', 'allowlist entry not found');
+      if (!outcome.proven) {
+        return outcome.reason === 'no_signature'
+          ? error(422, 'invalid_signature', 'signature must be the 64-byte ed25519 signature as base58, base64 or hex', { message_to_sign: allowlistChallenge(s, e.id, e.entry) })
+          : error(422, 'invalid_signature', 'signature does not match the address', { message_to_sign: allowlistChallenge(s, e.id, e.entry) });
+      }
+      addTo(allowlisted, e.entry.address);
+      if (e.entry.tokenAccount) addTo(allowlisted, e.entry.tokenAccount);
+      return json(200, allowlistRecord(e.id, e.entry));
+    }
     default:
       return error(404, 'not_found', 'no such route');
   }

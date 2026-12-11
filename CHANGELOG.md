@@ -11,6 +11,11 @@ GitHub release for each version links the pull requests.
   (`curl -u KEY:`), percent-encoded more than once, in base64 or hex, as HTML character references, in full-width or
   lookalike characters, with zero-width characters between them, or split by spaces or dashes. Every candidate still
   has to pass the secret-keyed check, so none of this can raise an event for a value Lurensic did not mint.
+- **A gas relayer and an address allowlist in the decoy wallet service.** The fake `.env` names a relayer that pays
+  fees for the planted wallet. A transaction sent to it needs a valid signature from every signer except the fee payer,
+  so an attacker who signs with its own wallet proves that wallet. The relayer sends only to allowlisted addresses, and
+  adding one takes a signature from that address. Requests are queued and never land on chain. Proven wallets are
+  reported and looked up like withdrawal destinations. The withdrawal flow is unchanged.
 
 ### Changed
 

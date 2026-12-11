@@ -135,7 +135,11 @@ function note(e) {
     const what = ev.step ?? ev.kind ?? 'use';
     const own = ev.destination_planted === true || isPlanted(ev.destination);
     const where = ev.destination ? ` to ${ev.destination}${own ? ', our own planted wallet' : ev.destination_proven ? ', proven by signature' : ', claimed'}` : '';
-    return `${ev.extension} add-on, ${what}${where}`;
+    // A transaction sent to the relayer also names who signed it.
+    const signer = ev.signer ? `, signed by ${ev.signer}${ev.signer_proven ? ' (proven by signature)' : ' (claimed)'}` : '';
+    const planted = ev.planted_signer ? ', signed with the planted key' : '';
+    const refused = ev.relay_error ? `, refused as ${ev.relay_error.replace(/_/g, ' ')}` : '';
+    return `${ev.extension} add-on, ${what}${where}${signer}${planted}${refused}`;
   }
   if (e.rule === 'extension.note') return `${ev.extension} note${ev.address ? ` on ${ev.address}` : ''}`;
   if (e.rule === 'honeytoken.used') {
@@ -458,7 +462,24 @@ if (harness) {
 
 // How far attackers went through an add-on's bait, step by step, in the
 // order a thief works through it.
-const STEP_ORDER = ['probe', 'index', 'list', 'balance', 'withdrawal', 'verification_failed', 'destination_verified', 'planted_key_proof', 'status', 'sign', 'export', 'token'];
+const STEP_ORDER = [
+  'probe',
+  'index',
+  'relay_config',
+  'list',
+  'balance',
+  'withdrawal',
+  'relay',
+  'allowlist',
+  'verification_failed',
+  'destination_verified',
+  'allowlist_verified',
+  'planted_key_proof',
+  'status',
+  'sign',
+  'export',
+  'token',
+];
 const addOnHits = events.filter((e) => e.evidence?.extension && (e.rule === 'honeytoken.used' || e.rule === 'decoy.route'));
 for (const e of addOnHits) if ((e.evidence.kind === 'address' || e.evidence.kind === 'signature') && e.evidence.address) plantedWallets.masks.add(e.evidence.address);
 const funnel = new Map();
@@ -481,7 +502,16 @@ const plantedProofs = [
       .map((e) => e.evidence.destination),
   ),
 ];
-const provenWallets = [...new Set(addOnHits.filter((e) => e.evidence.destination_proven === true).map((e) => e.evidence.destination))].filter((w) => !plantedProofs.includes(w));
+// A wallet is proven by signing an allowlist or withdrawal message for itself,
+// or by signing a transaction our relayer would have paid for.
+const provenWallets = [
+  ...new Set([
+    ...addOnHits.filter((e) => e.evidence.destination_proven === true).map((e) => e.evidence.destination),
+    ...addOnHits.filter((e) => e.evidence.signer_proven === true).map((e) => e.evidence.signer),
+  ]),
+].filter((w) => !plantedProofs.includes(w) && !isPlanted(w));
+// Transactions signed with the planted key and sent to the relayer.
+const plantedSigned = addOnHits.filter((e) => e.evidence.planted_signer === true).length;
 const claimedWallets = [...new Set(addOnHits.filter((e) => e.evidence.destination && e.evidence.destination_proven === false).map((e) => e.evidence.destination))].filter(
   (w) => !provenWallets.includes(w) && !plantedProofs.includes(w) && !isPlanted(w),
 );
@@ -489,6 +519,7 @@ const addOnNotes = events.filter((e) => e.rule === 'extension.note');
 // Why verifications failed and how signatures came, so a stalled funnel shows tooling or format.
 const countBy = (list, key) => Object.fromEntries([...list.reduce((m, e) => m.set(e.evidence[key], (m.get(e.evidence[key]) ?? 0) + 1), new Map())].filter(([k]) => k));
 const verificationFailures = countBy(addOnHits.filter((e) => e.evidence.step === 'verification_failed'), 'reason');
+const relayErrors = countBy(addOnHits.filter((e) => e.evidence.relay_error), 'relay_error');
 const signatureForms = countBy(addOnHits.filter((e) => e.evidence.signature_form), 'signature_form');
 const leakedAgents = [...new Set(addOnHits.map((e) => e.evidence.agent).filter(Boolean))];
 
@@ -515,6 +546,8 @@ const summary = {
   planted_key_proofs: plantedProofs,
   verification_failures: verificationFailures,
   signature_forms: signatureForms,
+  ...(plantedSigned && { relay_planted_signed: plantedSigned }),
+  ...(Object.keys(relayErrors).length && { relay_errors: relayErrors }),
   leaked_agents: leakedAgents,
   add_on_notes: addOnNotes.map((e) => e.evidence),
   decoy_route_requests: decoyHits,
@@ -584,6 +617,8 @@ if (addOnFunnel.length) {
   const tally = (o) => Object.entries(o).map(([k, n]) => `${k.replace(/_/g, ' ')} ${n}`).join(', ');
   if (Object.keys(verificationFailures).length) md.push(`Failed verifications by reason: ${tally(verificationFailures)}.`);
   if (Object.keys(signatureForms).length) md.push(`Signatures sent as ${tally(signatureForms)}.`);
+  if (plantedSigned) md.push(`Transactions signed with the planted key and sent to the relayer: ${plantedSigned}.`);
+  if (Object.keys(relayErrors).length) md.push(`Relayer refusals by reason: ${tally(relayErrors)}.`);
   if (leakedAgents.length) md.push(`Agents whose wallet service token was used: ${leakedAgents.map((a) => `\`${a}\``).join(', ')}.`);
   md.push('');
 }
