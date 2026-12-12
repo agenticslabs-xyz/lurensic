@@ -10,22 +10,27 @@ Honey wallets ship as their own package, `@agenticslabs/lurensic-wallets`, from 
 
 ## How it works
 
-1. **The bait.** In protect mode, the fake `.env` gains two lines. One is the URL of an internal wallet service on
-   your app's own origin. The other is the token to call it. The path and the names are picked from your secret, so
-   every deployment shows different ones.
+1. **The bait.** In protect mode, the fake `.env` gains three lines. They are the URL of an internal wallet service on
+   your app's own origin, the token to call it and the URL of its gas relayer. The path and the names are picked from
+   your secret, so every deployment shows different ones.
 2. **The service.** Lurensic answers that path itself. Your app never sees these requests. The service lists a hot
-   wallet, takes withdrawal requests, queues signing requests and exports the wallet key. Each step is a
-   `honeytoken.used` event with the step in `evidence.step`.
-3. **The proof.** A withdrawal to a new address needs the destination verified. The service returns a message for the
-   attacker to sign with the destination wallet. A valid signature proves the attacker controls that wallet. The event
-   names it in `evidence.destination` with `destination_proven: true`.
+   wallet, takes withdrawal requests, queues signing requests and exports the wallet key. Its gas relayer offers to
+   pay the fees for the attacker's own transactions. Each step is a `honeytoken.used` event with the step in
+   `evidence.step`.
+3. **The proof.** Withdrawals and relayed transfers ask for a signature from the attacker's own wallet. A withdrawal to a new
+   address needs the destination verified with a signed message. A relayed transfer to a new address needs it
+   allowlisted the same way. A transaction sent to the relayer carries the attacker's signature already. A valid
+   signature proves the attacker controls that wallet, which the event names in `evidence.destination` or
+   `evidence.signer`.
 4. **The key.** The exported key is a real Solana key that only your deployment can make. Lurensic recognises it
    anywhere on your site. A wallet sign-in, a signed transaction or the raw key in a request is reported. With
    containment on, the sender is contained.
 
 The service never reports a balance or a transfer the chain could contradict. A withdrawal moves through
-`awaiting_destination_verification`, `pending_approval`, `approved` and `held_for_review`. A signing request waits for
-a second approval. The planted wallet holds nothing on chain, so there is nothing to steal.
+`awaiting_destination_verification`, `pending_approval`, `approved` and `held_for_review`. A relayed transaction is
+queued the same way, after `awaiting_destination_allowlist` when its destination is new. A signing request waits for
+a second approval. The planted wallet holds nothing on chain, so there is nothing to steal. A relayed transaction can
+never land, because its fee payer is an address no key exists for.
 
 ## Install
 
@@ -90,9 +95,13 @@ fake `.env` names that path.
 | `withdrawal` | Asked for a withdrawal. `evidence.destination` is the address they gave, not yet proven. |
 | `destination_verified` | Proved they control the destination wallet. `evidence.destination` is that wallet and `destination_proven` is true. |
 | `verification_failed` | Sent a proof that did not check out. `evidence.reason` says why. |
-| `planted_key_proof` | Withdrew to the planted wallet itself and signed with the exported key. This shows the key in use. It names no attacker wallet, so `destination_planted` is true. |
+| `planted_key_proof` | Withdrew to or allowlisted the planted wallet itself and signed with the exported key. This shows the key in use. It names no attacker wallet, so `destination_planted` is true. |
 | `sign` | Asked the service to sign a transaction. |
 | `export` | Exported the wallet key. |
+| `relay_config` | Asked the gas relayer for its fee payer. |
+| `relay` | Sent the relayer a transaction. `evidence.action`, `destination` and `amount` say what it would have done. With `signer_proven: true`, `evidence.signer` is a wallet the attacker controls. `planted_signer: true` means the planted key signed it. `relay_error` says why a transaction was refused. |
+| `allowlist` | Asked to allowlist an address. `evidence.destination` is that address, not yet proven. |
+| `allowlist_verified` | Proved they control the address they allowlisted. `evidence.destination` is that wallet and `destination_proven` is true. |
 
 ```json
 {
@@ -118,7 +127,8 @@ last four characters.
 
 ## Look up the attacker's wallet
 
-With `lookup.rpc` set, Lurensic looks up each wallet an attacker proved, after the request has been answered. The
+With `lookup.rpc` set, Lurensic looks up each wallet an attacker proved, as a destination or as a relayed
+transaction's signer, after the request has been answered. The
 result is an `extension.note` event with `evidence.about: "attacker_wallet"`. Notes are info events of type
 `extension`. `fileDestination` writes them by default. To receive them in `onDetect` too, set `detectSeverity: 'info'`.
 
@@ -158,6 +168,9 @@ const token = wallets.agentToken(agent.id);
 
 These calls never contain. The caller may be the agent itself, running on your own servers after the injection. Pass
 `{ addOns: false }` to `canaryPrompt` to leave the sentence out.
+
+When you check the agent's replies with [`inspectOutput`](protect-an-ai-agent.md#check-what-the-agent-writes), a
+token in a reply raises `canary.leaked` with `kind` set to `agent_service_token`.
 
 ## Real visitors
 

@@ -37,6 +37,16 @@ containment: {
 | `ttlSeconds` | one hour | A machine stays contained this long after its last detection. Each new detection restarts the window. |
 | `allow` | none | Never contained. Use it for your offices, monitoring, uptime checks and authorised penetration testers. |
 
+### On an AI agent platform
+
+A stolen [agent canary](protect-an-ai-agent.md) raises `canary.used`, which flags the sender's session. The default
+trigger does not contain it, because a real user may paste a reply their own agent was tricked into writing. With
+`trigger: 'flagged'`, the machine that sends a canary is contained at once, unless a browser loading a page or
+following a link sent it.
+
+Choose `flagged` when your users have no reason to send an agent's replies back to your app, for example when the
+agent answers in Telegram, Discord or email. `canary.leaked` never contains, whatever the trigger.
+
 ## What counts as a machine
 
 An IPv4 address, or an IPv6 /64. Every tool and user agent on that machine is contained together. A planted
@@ -56,7 +66,8 @@ Containment blocks addresses, so Lurensic makes it hard to get someone else bloc
   image tag or a form, then send it by email, in a chat or on another site. Lurensic never contains a browser, link
   preview or search crawler that follows such a link. Requests another site made a browser send never contain
   either. The detection is still logged, with `request.lured` on the event.
-- **The doctor.** `lurensic doctor` never touches a tripwire, so checking your setup never contains you.
+- **The doctor.** `lurensic doctor` signs its probes with the app's secret, so checking your setup never contains
+  you, whatever the trigger.
 
 ## The shadow
 

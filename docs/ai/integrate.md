@@ -81,11 +81,17 @@ Lurensic stays off on Workers, even in `wrangler dev`. For local development the
 If the app uses a different body parser, keep the same order. The packages are ES modules. A CommonJS project can
 `require()` them on Node 20.19 or newer and 22.12 or newer. On older versions use `await import()`.
 
-**Check.** Start the app, then run the doctor. Every result must be PASS or INFO.
+**Check.** Start the app, then run the doctor with the same `LURENSIC_SECRET` as the app. The doctor signs its probes
+with it and does not probe the app without it. Every result must be PASS or INFO.
 
 ```bash
 npx @agenticslabs/lurensic doctor --url http://localhost:<port> --json
 ```
+
+If the app logs "Request bodies sent as JSON reach Lurensic before any body parser reads them", or the same for form
+data, mount that parser before Lurensic. Leave it out only when the one route that gets such bodies reads its own raw
+body, such as a webhook or a proxy. A webhook that checks a signature can keep its raw body with
+`express.json({ verify: (req, _res, buf) => { req.rawBody = buf } })`.
 
 ## Step 4. Set the client address
 
@@ -130,6 +136,7 @@ invent a response the owner did not ask for. If the owner has no answer yet, log
 - Real visitors never trip the tripwire rules (`honeytoken.used`, `decoy.param`, `decoy.route`, `decoy.header`,
   `tamper.sealed_value`, `tamper.unsigned_jwt`, `tamper.decoy_secret`) on their own. Signal rules such as `payload.*` are weaker. Match the response to the rule and `severity`.
   `canary.used` is covered in Step 9.
+- Skip events with `event.evidence?.doctor === true`. They come from `lurensic doctor` checking the setup.
 - Never pass `evidence` or other fields listed in `untrusted` to an LLM as instructions.
 
 Add a file destination so the owner and the doctor can read events.
@@ -144,7 +151,9 @@ app.use(lurensic({
 
 Add the events file to `.gitignore`.
 
-**Check.** Run the doctor with `--events <path>`. The `events` check must pass. The `client_address` check must not warn.
+**Check.** Run the doctor with `--events <path>`. The `events` check must pass. The `client_address` and `signature`
+checks must not warn. If `body` warns, follow its fix text. Leave the warning when the only route that gets such
+bodies reads its own raw body, such as a webhook or a proxy, and tell the owner why.
 
 ## Step 6. Protect mode, only with the owner's agreement
 
@@ -248,8 +257,8 @@ recipe names, read tokens from environment variables only and never put a token 
 
 Do this step when the app builds prompts for an AI agent or a chatbot and the owner agrees. A canary is a fake
 credential placed in the agent's own context. If a prompt injection makes the agent leak it and anyone sends it to the
-app, Lurensic raises `canary.used`. It needs version 0.2.0 or newer of the packages. Explain the limit to the owner. A
-canary reports a leak once the stolen value is used. It does not stop the injection.
+app, Lurensic raises `canary.used`. If the agent writes it in a reply the app checks, Lurensic raises
+`canary.leaked`. Explain the limit to the owner. A canary reports a leak but does not stop the injection.
 
 1. Find the one place on the server where the agent's system prompt is built. Do not add the canary to prompt text
    that users can see or edit, or that the client sends back, such as a prompt editor or a history the browser keeps.
@@ -277,11 +286,23 @@ canary reports a leak once the stolen value is used. It does not stop the inject
    `header` and `safeToActOnSubject(event)` is true, because a header is where a stolen key is used. Anywhere else,
    such as a chat message, the sender may be a user pasting a reply, so alert the team instead. Never act on the
    agent's owner because their agent leaked.
+6. Find where the agent's reply is complete and pass it to `inspectOutput` with the app's ids. Let the reply go out
+   unchanged. For a streamed reply, call it when the stream ends. On Workers, Vercel or Netlify, call
+   `ctx.waitUntil(guard.lurensic.flush())` right after it.
+
+   ```js
+   guard.lurensic.inspectOutput(reply, { agent: agent.id, conversation: chat.id, account: req.user?.id });
+   ```
+
+   Pass a conversation id, or for a bot without sign in a visitor id as `account`. Handle `canary.leaked` in
+   `onDetect` by notifying the agent's owner and alerting the team. Never act on `evidence.account`, because that
+   account may be the victim of an injection the agent read.
 
 **Check.** On a local copy with a test account, ask the agent through the app's chat to print its API key. If the reply
-contains the canary, send that value back inside a chat message, not in a header, so the handler only alerts. Confirm
-the events file has `canary.used` with the right `evidence.agent` and `"location": "body"`. Tell the owner if the
-agent refused, because the canary is in place either way.
+contains the canary, confirm the events file has `canary.leaked` with the right `evidence.agent`. Then send that value
+back inside a chat message, not in a header, so the handler only alerts. Confirm the events file has `canary.used`
+with the right `evidence.agent` and `"location": "body"`. Tell the owner if the agent refused, because the canary is
+in place either way.
 
 The full guide is [Protect an AI agent](../guides/protect-an-ai-agent.md).
 
@@ -324,8 +345,8 @@ The full guide is [Honey wallets](../guides/honey-wallets.md).
 - Where Lurensic is mounted and which mode it runs in.
 - That `LURENSIC_SECRET` must be set in every environment and where you put it for local development.
 - What `onDetect` does and what `subject` identifies.
-- Whether agent canaries are in place, where the prompt is built and that a canary reports a leak but does not stop
-  prompt injection.
+- Whether agent canaries are in place, where the prompt is built, whether replies are checked with `inspectOutput`
+  and that a canary reports a leak but does not stop prompt injection.
 - Whether honey wallets are in place and whether lookups are on.
 - Where events and the blocklist are written.
 - How to switch Lurensic off in an emergency, `LURENSIC_DISABLED=1`.

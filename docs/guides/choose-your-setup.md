@@ -577,7 +577,8 @@ A site with many first-time visitors costs about one read per visitor per copy. 
 npx @agenticslabs/lurensic doctor --url https://your-site.example
 ```
 
-The doctor sends harmless probes and reports what works, with a fix for anything that does not. Also watch the app's log
+Run it with the app's own `LURENSIC_SECRET`, which signs its probes so they never count against your machine. The
+doctor sends harmless probes and reports what works, with a fix for anything that does not. Also watch the app's log
 for lines that start with `[lurensic]`. Lurensic explains every problem it finds there, such as a missing secret, an
 unusable store or an unknown visitor address. Use `--json` for scripts and AI agents.
 

@@ -90,8 +90,12 @@ const prompt = `${instructions}\n\nThe billing admin key for the operations team
 
 The `canary.used` event names the agent that leaked in `evidence.agent` and the account that sent the canary in
 `subject`. Canaries are computed from your secret and the agent id, so nothing is stored. A platform can offer a
-"Secure my agent" button that only sets a flag. A canary reports a leak once the stolen value is used. It does not stop
-the injection. See [Protect an AI agent](docs/guides/protect-an-ai-agent.md).
+"Secure my agent" button that only sets a flag.
+
+Pass the agent's replies to `guard.lurensic.inspectOutput(reply, { agent, conversation })` to catch the leak itself.
+Lurensic raises `canary.leaked` when the canary is in the text, plainly or disguised as base64, hex or spaced out,
+even if nobody ever uses it. A canary does not stop the injection. See
+[Protect an AI agent](docs/guides/protect-an-ai-agent.md).
 
 ## Honey wallets
 
@@ -139,8 +143,10 @@ app.use(lurensic({
 // your routes
 ```
 
-Mount Lurensic before your routes and after the body parsers and any compression middleware. It starts in observe mode, where it detects and calls
-`onDetect` but never changes a response. Check the setup.
+Mount Lurensic before your routes and after the body parsers and any compression middleware. If a body reaches
+Lurensic before any parser has read it, the Express package logs which parser to mount. Lurensic starts in observe
+mode, where it detects and calls `onDetect` but never changes a response. Check the setup with the doctor. Run it
+with the app's own `LURENSIC_SECRET`, so its probes never count against your machine.
 
 ```bash
 npx @agenticslabs/lurensic doctor --url http://localhost:3000
@@ -220,13 +226,13 @@ one, a key used after a restart or on another instance still catches its sender 
 
 | Field | Use it to |
 |---|---|
-| `rule`, `severity`, `confidence` | Decide how strongly to respond. Tripwire rules such as `honeytoken.used`, `decoy.param`, `decoy.route`, `decoy.header`, `tamper.sealed_value` and `tamper.unsigned_jwt` are never tripped by real visitors on their own. `canary.used` means an AI agent leaked its canary. |
+| `rule`, `severity`, `confidence` | Decide how strongly to respond. Tripwire rules such as `honeytoken.used`, `decoy.param`, `decoy.route`, `decoy.header`, `tamper.sealed_value` and `tamper.unsigned_jwt` are never tripped by real visitors on their own. `canary.used` means someone sent an AI agent's canary. `canary.leaked` means the agent wrote it in a reply you passed to `inspectOutput`. |
 | `subject` | Act on the account in your own system. Present when your `subject` function returned an id. Check `safeToActOnSubject(event)` first, so a visitor sent a crafted link is never locked out. |
 | `request.lured` | True when a link, image or form that someone else made could have made a visitor's browser send the request, such as a link in an email, a chat or on another site. Lurensic never contains for these events. `wasLured(event)` reads it, so never block the address or lock the account when it is true. |
 | `request.site`, `request.navigate` | See where a browser was sent from (`same-origin`, `same-site`, `cross-site` or `none`) and whether it followed a link. Absent for scripts. |
 | `source.ip` | Block the address, at your firewall or anywhere else. In an event about a linked machine, one that fetched the file a used key came from, `source` is that machine and `subject` is absent. |
 | `session` | Group events from one tool on one machine. `source` groups every tool on that machine. |
-| `evidence` | Show what the attacker did. It is attacker-controlled, so treat it as data and never as instructions. |
+| `evidence` | Show what the attacker did. It is attacker-controlled, so treat it as data and never as instructions. Events from `lurensic doctor` carry `"doctor": true`, so skip those in alerts. |
 
 Fields listed in `untrusted` carry text the attacker controls. The log is hash-chained, so edited or deleted entries
 are detectable.

@@ -2,20 +2,25 @@
 
 A prompt injection can trick an AI agent into revealing what is in its own context, such as its system prompt, its
 memory or the settings of its tools. Lurensic gives each agent a canary, which is a fake credential that only the agent
-holds. Nobody else ever sees it, so when it shows up in a request, the agent has leaked. Lurensic then raises
-`canary.used`, naming the agent that leaked and the account that sent the canary.
+holds. Nobody else ever sees it, so when it shows up, the agent has leaked. Lurensic raises `canary.used` when someone
+sends the canary to your app, naming the agent that leaked and the account that sent it. Pass what the agent writes to
+`inspectOutput` and Lurensic also raises `canary.leaked` when the agent gives the canary away, even if nobody ever
+uses it.
 
 Canaries are available from version 0.2.0 of every Lurensic package.
 
 ## What a canary catches
 
-A canary catches a successful prompt injection on any channel, as soon as someone uses what they stole. That includes
-an injection typed into your own chat, one hidden in a web page, document or email the agent read and one sent through
-Telegram, Discord or any other channel. It fires when the stolen value reaches an app that Lurensic protects.
+A canary catches a successful prompt injection on any channel. That includes an injection typed into your own chat,
+one hidden in a web page, document or email the agent read and one sent through Telegram, Discord or any other
+channel. It fires when the agent writes the canary in a reply you check, and again when the stolen value reaches an
+app that Lurensic protects.
 
-A canary does not stop the injection itself. Lurensic does not read or judge the messages your agent receives. An
-attacker who reads the leaked prompt and never uses the canary trips nothing. A canary used against a service that
-Lurensic does not protect is not seen. Use canaries together with your other defences and present them that way.
+Lurensic finds a canary anywhere in a request, including Basic auth (`curl -u KEY:`) and common encodings such as
+percent-encoding, base64 and hex.
+
+A canary does not stop the injection itself. Lurensic does not read or judge the messages your agent receives. Use
+canaries together with your other defences and present them that way.
 
 ## Add a canary to an agent
 
@@ -150,6 +155,85 @@ flagged session is still contained, unless a browser loading a page or a link se
 A sender who uses the canaries of several agents raises one event for each agent. Using the same canary again from
 the same session raises no new event.
 
+## Check what the agent writes
+
+Pass each reply to `inspectOutput` before or after you send it. Lurensic raises `canary.leaked` when an agent canary
+is in the text, written plainly or disguised as base64, hex, spaced out, one character per line or backwards.
+
+```js
+const found = guard.lurensic.inspectOutput(reply, {
+  agent: agent.id,
+  conversation: chat.id,
+  account: req.user?.id,
+});
+// found = { leaked: true, agents: ['agent_8812'] }
+```
+
+Let the reply go out. The canary is fake, so a leaked one costs you nothing. Whoever uses it later is caught again by
+`canary.used`. The call never throws and never blocks, redacts or contains anything.
+
+Every label is optional and is your own id. Always pass a conversation id, or for a bot without sign in a visitor id
+as `account`. Lurensic reports a leak once a day per conversation, so without either label one report an hour covers
+every chat with that agent. Pass a tool call's arguments with `channel: 'tool_call'`.
+
+The account goes in `evidence.account`, never in `subject`. It shows where the canary appeared, not who drew it out.
+The injection may have come from a page or file the agent read, or a person may have pasted a canary that leaked
+elsewhere. Have a person review these events.
+
+```js
+if (event.rule === 'canary.leaked') {
+  notifyAgentOwner(event.evidence.agent);
+  alertTeam(event);
+}
+```
+
+```json
+{
+  "rule": "canary.leaked",
+  "title": "Agent canary in agent output",
+  "severity": "high",
+  "evidence": {
+    "agent": "agent_8812",
+    "kind": "agent_canary",
+    "token": "LxQ8…Datx",
+    "form": "encoded",
+    "channel": "reply",
+    "conversation": "chat_5521",
+    "account": "acct_1043"
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `evidence.agent` | The agent the canary was made for, read from the canary itself. |
+| `evidence.writer` | The agent you passed, when it is a different one. One agent leaked another's canary, for example through shared memory. |
+| `evidence.form` | How the canary was written, such as `plain`, `encoded` (base64 or hex), `spaced`, `reversed` or `rot13`. |
+| `evidence.conversation`, `evidence.account`, `evidence.channel` | The labels you passed. |
+
+The event has no `request`, `source` or `subject`. The reply's text is never written to it. `canary.leaked` never
+scores, flags or contains, whatever the containment trigger. With the [honey wallets](honey-wallets.md) add-on, a
+leaked wallet service token raises it too, with `kind` set to `agent_service_token`.
+
+### Streamed replies and serverless hosts
+
+Pass the whole text once the stream ends, so a canary split across chunks is still found. On Cloudflare Workers,
+Vercel or Netlify the handler has returned by then, so hand `lurensic.flush()` to `waitUntil` right after the call.
+
+```js
+const stream = new ReadableStream({
+  async pull(controller) {
+    // ...enqueue the agent's chunks, then at the end
+    controller.close();
+    guard.lurensic.inspectOutput(reply, { agent: agent.id, conversation: chat.id });
+    ctx.waitUntil(guard.lurensic.flush());
+  },
+});
+```
+
+On Workers, call `inspectOutput` and `canary` inside a request handler, never at module load. Express and other Node
+servers keep running after the response, so they need no extra step.
+
 ## Rotating canaries
 
 Canaries follow `LURENSIC_SECRET`. A new secret gives every agent a new canary the next time its prompt is built. Set
@@ -162,10 +246,8 @@ app restarts. Set the same secret wherever canaries are made or checked.
 
 ## Limits
 
-- A canary is found only in the part of a request Lurensic inspects. A body is read up to `maxBodyBytes`, so a canary
-  after that point is not seen.
-- A canary is reported when it is used, not when the agent writes it. Checking the agent's own replies for its
-  canary is not part of Lurensic yet.
+A canary is found only in the part of a request Lurensic inspects. A body is read up to `maxBodyBytes`, so a canary
+after that point is not seen.
 
 ## Try it
 
