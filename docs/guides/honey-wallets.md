@@ -103,6 +103,9 @@ fake `.env` names that path.
 | `allowlist` | Asked to allowlist an address. `evidence.destination` is that address, not yet proven. |
 | `allowlist_verified` | Proved they control the address they allowlisted. `evidence.destination` is that wallet and `destination_proven` is true. |
 
+When the destination is the relayer's own fee payer, `destination_fee_payer` is true. The attacker copied that address
+from the relayer, so it names no attacker wallet.
+
 ```json
 {
   "rule": "honeytoken.used",

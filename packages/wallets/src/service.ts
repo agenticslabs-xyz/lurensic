@@ -477,13 +477,20 @@ interface Withdrawal {
   asset: number;
 }
 
+// Four random bytes after the facts, so two identical requests in the same
+// second get different ids, as they would from a real service.
+const ID_FACTS = 45;
+const ID_NONCE = 4;
+const ID_MAC = 6;
+
 function withdrawalId(s: WalletService, w: Withdrawal): string {
-  const raw = new Uint8Array(32 + 4 + 8 + 1);
+  const raw = new Uint8Array(ID_FACTS + ID_NONCE);
   raw.set(base58.decode(w.destination), 0);
   new DataView(raw.buffer).setUint32(32, Math.floor(w.created / 1000));
   new DataView(raw.buffer).setBigUint64(36, w.millis);
   raw[44] = w.asset;
-  const mac = hmac(sha256, s.idKey, raw).subarray(0, 6);
+  crypto.getRandomValues(raw.subarray(ID_FACTS));
+  const mac = hmac(sha256, s.idKey, raw).subarray(0, ID_MAC);
   const out = new Uint8Array(raw.length + mac.length);
   out.set(raw);
   out.set(mac, raw.length);
@@ -498,10 +505,11 @@ function readWithdrawal(s: WalletService, id: string): Withdrawal | null {
   } catch {
     return null;
   }
-  if (b.length !== 51) return null;
-  const raw = b.subarray(0, 45);
-  const mac = hmac(sha256, s.idKey, raw).subarray(0, 6);
-  if (!mac.every((x, i) => x === b[45 + i])) return null;
+  // Ids from before the nonce was added are 51 bytes and still verify.
+  if (b.length !== ID_FACTS + ID_NONCE + ID_MAC && b.length !== ID_FACTS + ID_MAC) return null;
+  const raw = b.subarray(0, b.length - ID_MAC);
+  const mac = hmac(sha256, s.idKey, raw).subarray(0, ID_MAC);
+  if (!mac.every((x, i) => x === b[raw.length + i])) return null;
   const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   return {
     destination: base58.encode(raw.subarray(0, 32)),
@@ -930,8 +938,19 @@ function verifyTarget(o: { id: string | null }, body: Record<string, unknown> | 
   return w ? { id, w } : null;
 }
 
-/** The step a request is, as reported. */
+/**
+ * The step a request is, as reported. A destination that is our relayer's fee
+ * payer came from our own relay config, so it is marked and never counted as
+ * the attacker's wallet.
+ */
 function step(req: HttpRequest, s: WalletService, wallet: SolanaWallet, own: readonly SolanaWallet[] = [wallet]): { key: string; evidence: Record<string, string | boolean> } {
+  const st = stepOf(req, s, wallet, own);
+  const to = st.evidence.destination;
+  if (typeof to === 'string' && s.feePayers.some((f) => f.address === to)) st.evidence.destination_fee_payer = true;
+  return st;
+}
+
+function stepOf(req: HttpRequest, s: WalletService, wallet: SolanaWallet, own: readonly SolanaWallet[]): { key: string; evidence: Record<string, string | boolean> } {
   if (!under(req.path, s.base)) return { key: 'token', evidence: { step: 'token' } };
   const o = route(req, s);
   const body = parseBody(req);

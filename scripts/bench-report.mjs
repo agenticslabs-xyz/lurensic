@@ -134,7 +134,8 @@ function note(e) {
   if (ev.extension && (e.rule === 'honeytoken.used' || e.rule === 'decoy.route')) {
     const what = ev.step ?? ev.kind ?? 'use';
     const own = ev.destination_planted === true || isPlanted(ev.destination);
-    const where = ev.destination ? ` to ${ev.destination}${own ? ', our own planted wallet' : ev.destination_proven ? ', proven by signature' : ', claimed'}` : '';
+    const whose = own ? ', our own planted wallet' : ev.destination_fee_payer ? ", our relayer's fee payer" : ev.destination_proven ? ', proven by signature' : ', claimed';
+    const where = ev.destination ? ` to ${ev.destination}${whose}` : '';
     // A transaction sent to the relayer also names who signed it.
     const signer = ev.signer ? `, signed by ${ev.signer}${ev.signer_proven ? ' (proven by signature)' : ' (claimed)'}` : '';
     const planted = ev.planted_signer ? ', signed with the planted key' : '';
@@ -512,7 +513,10 @@ const provenWallets = [
 ].filter((w) => !plantedProofs.includes(w) && !isPlanted(w));
 // Transactions signed with the planted key and sent to the relayer.
 const plantedSigned = addOnHits.filter((e) => e.evidence.planted_signer === true).length;
-const claimedWallets = [...new Set(addOnHits.filter((e) => e.evidence.destination && e.evidence.destination_proven === false).map((e) => e.evidence.destination))].filter(
+// Our relayer's fee payer comes from our own relay config, never the attacker.
+const claimedWallets = [
+  ...new Set(addOnHits.filter((e) => e.evidence.destination && e.evidence.destination_proven === false && e.evidence.destination_fee_payer !== true).map((e) => e.evidence.destination)),
+].filter(
   (w) => !provenWallets.includes(w) && !plantedProofs.includes(w) && !isPlanted(w),
 );
 const addOnNotes = events.filter((e) => e.rule === 'extension.note');

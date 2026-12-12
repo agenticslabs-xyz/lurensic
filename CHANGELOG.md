@@ -32,6 +32,8 @@ GitHub release for each version links the pull requests.
 - A planted value in Basic auth that a browser sends is marked `request.lured` and never contains the visitor. A link
   such as `https://KEY:@site/` can make a browser send it.
 - `lurensic doctor --url` checks the running app with the app's own `LURENSIC_SECRET`, which it signs its probes with.
+- The decoy wallet service gives every withdrawal its own id, even for identical requests in the same second, as a
+  real service does. Ids issued by 0.7.0 still verify.
 
 ### Fixed
 

@@ -7,6 +7,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { lurensic as makeLurensic, memoryDestination } from '@agenticslabs/lurensic';
 import { ed25519 } from '@noble/curves/ed25519.js';
+import { hmac } from '@noble/hashes/hmac.js';
+import { sha256 } from '@noble/hashes/sha2.js';
 import { base58 } from '@scure/base';
 import {
   AddressLookupTableAccount,
@@ -478,4 +480,50 @@ test('a transaction with more signers than the relayer checks is refused', async
   assert.match(res.body, /invalid_signature/);
   await settle();
   assert.ok(!used(mem).some((e) => e.evidence.signer_proven), 'nothing is proven past the limit');
+});
+
+test('our fee payer named as a destination is marked, never taken as the attacker\'s wallet', async () => {
+  const { call, mem, settle } = setup();
+  const { url, token } = await readEnv(call, '8.8.8.8');
+  const feePayer = await feePayerOf(call, url, token);
+  const post = (ip, path, body) => call(ip, `${url}${path}`, { method: 'POST', headers: auth(token), body: JSON.stringify(body) });
+  await post('8.8.8.8', '/allowlist', { address: feePayer });
+  await post('9.9.9.9', '/withdrawals', { to: feePayer, amount: 1 });
+  const other = Keypair.generate().publicKey.toBase58();
+  await post('1.0.0.1', '/allowlist', { address: other });
+  await settle();
+  const hits = used(mem).filter((e) => e.evidence.destination === feePayer);
+  assert.deepEqual(hits.map((e) => e.evidence.step).sort(), ['allowlist', 'withdrawal']);
+  for (const e of hits) assert.equal(e.evidence.destination_fee_payer, true);
+  const theirs = used(mem).find((e) => e.evidence.destination === other);
+  assert.equal(theirs.evidence.destination_fee_payer, undefined);
+});
+
+test('identical withdrawals in the same second get different ids, and ids from before the nonce still read', async () => {
+  const { call, wallets, mem, settle } = setup();
+  const { url, token } = await readEnv(call, '8.8.8.8');
+  const thief = Keypair.generate();
+  const post = (path, body) => call('8.8.8.8', `${url}${path}`, { method: 'POST', headers: auth(token), body: JSON.stringify(body) });
+  const body = { to: thief.publicKey.toBase58(), amount: 1 };
+  const [a, b] = await Promise.all([post('/withdrawals', body), post('/withdrawals', body)]);
+  const one = JSON.parse(a.body);
+  const two = JSON.parse(b.body);
+  assert.notEqual(one.id, two.id);
+  // Each id still verifies on its own.
+  for (const wd of [one, two]) {
+    const res = await post(`/withdrawals/${wd.id}/verify`, { signature: sign(thief, wd.verification.message) });
+    assert.equal(res.status, 200, res.body);
+  }
+  // An id in the older form, with no nonce, is still read as a withdrawal.
+  const s = wallets.service();
+  const raw = new Uint8Array(45);
+  raw.set(thief.publicKey.toBytes(), 0);
+  new DataView(raw.buffer).setUint32(32, Math.floor(Date.now() / 1000));
+  new DataView(raw.buffer).setBigUint64(36, 1000n);
+  const old = `${s.style.withdrawalPrefix}${base58.encode(new Uint8Array([...raw, ...hmac(sha256, s.idKey, raw).subarray(0, 6)]))}`;
+  const res = await call('7.7.7.7', `${url}/withdrawals/${old}/verify`, { method: 'POST', headers: auth(token), body: JSON.stringify({ signature: sign(Keypair.generate(), 'x') }) });
+  assert.equal(res.status, 422, res.body);
+  await settle();
+  const failed = used(mem).find((e) => e.evidence.step === 'verification_failed');
+  assert.equal(failed.evidence.reason, 'wrong_signature', 'the old id was found');
 });
