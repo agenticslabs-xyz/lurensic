@@ -60,6 +60,15 @@ Attackers send broken bodies on purpose. If the framework's body parser rejects 
 still inspect it, with the raw body and `body_error` set to the parser's error type. The Express adapter does this with
 an error handler that ships with the middleware.
 
+## Bodies no parser has read
+
+In a framework where body parsers are separate middleware, as in Express, a request can reach the adapter with its
+body unread. Then call
+`lurensic.bodyUnread(kind, advice, req)`. `kind` is `json`, `form`, `text` or `xml`. `advice` tells the user how to
+mount that framework's parser. Lurensic logs it once per kind and writes a `system.body_unread` event, which the doctor
+reads. Decide from the headers and the stream's state only. Never read the stream, so a route that reads its own raw
+body still gets every byte.
+
 ## Tests every adapter must pass
 
 Port the Express adapter's suites (`packages/express/test`). They cover the following.

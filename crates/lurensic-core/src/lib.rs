@@ -22,6 +22,7 @@ mod decoys;
 mod engine;
 mod event;
 mod forged;
+mod forms;
 mod mimic;
 pub mod net;
 mod normalize;
@@ -41,8 +42,8 @@ pub use config::{
 };
 pub use contain::Entry as ContainedMachine;
 pub use engine::{
-    Action, Engine, ExtHit, ExtReply, FetchRecord, Inspection, Note, Report, ReportOutcome,
-    Request, ResponseOutcome, StoredEntry, VerifyOutcome,
+    Action, Engine, ExtHit, ExtReply, FetchRecord, Inspection, Note, Output, OutputFind,
+    OutputOutcome, Report, ReportOutcome, Request, ResponseOutcome, StoredEntry, VerifyOutcome,
 };
 pub use event::verify_chain;
 pub use session::State;

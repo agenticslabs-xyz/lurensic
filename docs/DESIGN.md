@@ -145,6 +145,12 @@ structure. The server can still unmask and verify them. Verification is stateles
 token keeps working as a tripwire across restarts and across instances that share a secret. Tokens from other
 deployments never verify.
 
+A stolen key is not always sent as written. The engine also reads each value in the forms a key commonly arrives in,
+such as Basic auth, percent-encoding up to three times, base64, hex, HTML character references, full-width or
+lookalike characters, zero-width characters and groups split by spaces or dashes. Every candidate must still verify,
+so these readings add no false positives. A planted key in Basic auth sent by a browser counts as lured, because a
+link such as `https://KEY:@site/` makes a browser send it.
+
 The code is public, so a token must not be recognisable by its shape either. Base62 of a fixed-size payload would
 leave its first character limited to a few values, so the payload is the low bytes of a larger number whose high part,
 `pad`, is drawn uniformly with a keystream from the MAC. Every character is then uniformly random over all 62 symbols,
@@ -196,8 +202,18 @@ keystream is built from as many HMAC blocks as the header needs, so no byte of t
 character uniform as for honeytokens. A canary is never issued to a session, so the same secret and id always give the
 same canary and the host stores nothing. `canaryPrompt` picks its sentence and default label from the secret, but every
 sentence it can write is in this code, so the guide tells hosts to write their own. It is found wherever honeytokens
-are and raises `canary.used` with the agent id, where it was found and a masked copy. That rule flags the session but
-is not a containment trigger, because the sender may be a user quoting a reply the agent was tricked into writing.
+are, in the same forms. It raises `canary.used` with the agent id, where it was found and a masked copy. That rule
+flags the session but is not a containment trigger, because the sender may be a user quoting a reply the agent was
+tricked into writing.
+
+**Agent output** (`inspectOutput`). The host passes what an agent wrote, such as a reply or a tool call's arguments.
+The engine reads it for agent canaries in the request forms and in a few more an attacker can ask the agent for, such
+as reversed text, rot13 and one character per line. A canary found raises `canary.leaked` with the agent read from
+the canary, the form it was written in and the host's labels. The text itself is never logged. The event has no
+session, source or subject and never scores, flags or contains, because the conversation's account may be the victim
+of an injection the agent read. One event is written per agent and conversation a day. Output events have their own
+per-minute budget, so request traffic cannot crowd them out. An add-on can look for its own agent bait in the same
+call through its `inspectOutput` hook.
 
 **Sealed values** (`seal` and `verify`). A sealed value has the form `value.base64url(HMAC(secret, "seal", value))`,
 43 characters after the dot. That is the shape HMAC-SHA256 signing libraries produce, such as `cookie-signature`,
@@ -375,6 +391,7 @@ byte-set prefilter lets ordinary values skip nearly the whole pattern table.
 |---|---|---|---|
 | `honeytoken.used` | critical | 100 and 20, instant | T1552.001, T1078 |
 | `canary.used` | critical | 100 and 20, instant | T1552, T1078 |
+| `canary.leaked` | high | none, report only | T1552 |
 | `decoy.param` | critical | 100 and 20, instant | T1190 |
 | `tamper.sealed_value` | critical | 100 and 20, instant | T1190 |
 | `tamper.unsigned_jwt` | critical | 100 and 20, instant | T1606 |
@@ -397,6 +414,7 @@ byte-set prefilter lets ordinary values skip nearly the whole pattern table.
 | `client.automation`, `client.ai_agent` | info | 5 and 0, 0 and 0 | |
 | `session.flagged` | high | state transition | |
 | `containment.started` | high | lifecycle, see section 6.1 | |
+| `system.body_unread` | info | none, report only | |
 
 `client.forged_forwarding` fires when a client address header such as `X-Forwarded-For` holds something no proxy
 writes, such as markup, a hostname, a CIDR range or an encoded line break. Private and loopback addresses do not fire
@@ -407,8 +425,16 @@ a broken body are found as well. `request.absolute_target` fires when the reques
 handles the request exactly like one for the path alone, as the server's router does.
 
 Info level rules add to the score but never produce a standalone event. They appear in the `session.flagged` summary.
-The one info event is `extension.note`, of type `extension`, which an add-on writes for something it learned that is
-not a detection.
+A few info events stand alone. An add-on writes `extension.note`, of type `extension`, for something it learned that is
+not a detection. The Express adapter writes `system.body_unread` once per kind of body (JSON, form, plain text or XML)
+that reached Lurensic before any parser read it, with a log line naming the parser to mount. It only reads the
+request's headers and stream state, so a webhook that reads its own raw body still gets every byte.
+
+**Doctor probes.** `lurensic doctor` signs each probe with an `x-lurensic-doctor` header, an HMAC under the secret
+over the method, path, query and time. The engine accepts it within ten minutes under the current or previous secret
+and keeps no state for it. A signed probe's `bait.path` and `decoy.spec` hits score nothing. They are logged on every
+run with `"doctor": true`. Its 401, 403 and 404 answers are not counted. It never extends a containment. Every
+other rule still scores and every tripwire still contains.
 
 ## 6. Deception (protect mode)
 
@@ -536,7 +562,7 @@ An add-on plants bait of its own and reports its use through the engine, so its 
 contained and logged like Lurensic's own. Add-ons are separate packages. The engine and the runtime hold no code for
 any one add-on. `@agenticslabs/lurensic-wallets` is the first.
 
-An add-on is an object passed in the `extensions` option, with up to five hooks.
+An add-on is an object passed in the `extensions` option, with up to six hooks.
 
 | Hook | Runs | Use |
 |---|---|---|
@@ -544,6 +570,7 @@ An add-on is an object passed in the `extensions` option, with up to five hooks.
 | `inspect(req)` | On every request, inside the engine's own inspection | Returns a detection when the request uses the add-on's bait. Because it runs inside inspection, the request that trips the wire already gets the contained answer. |
 | `respond(req)` | In protect mode, for requests the add-on owns | Answers one of the add-on's own routes. The answer goes through the engine, so it carries the app's headers and timing and also reaches a contained machine. |
 | `agentPrompt(agent, ctx)` | When `canaryPrompt` builds a sentence | Returns a sentence that holds the add-on's bait for one AI agent. |
+| `inspectOutput(text)` | When the host calls `inspectOutput` | Returns up to four of the add-on's agent tokens found in what an agent wrote, with the agent read from each token. The engine raises them as `canary.leaked`. |
 | `ctx.report`, `ctx.note` | Any time | Reports a use that came without a request, or logs a fact that is not a detection as an `extension.note` info event. |
 
 `ctx.derive(label)` gives the add-on a value derived from the deployment secret, and the value under the previous
@@ -552,7 +579,7 @@ secret during a rotation. Add-ons store nothing, so every instance of the app pl
 The engine keeps an add-on inside these bounds.
 
 - **Rules.** An add-on reports only `honeytoken.used`, `decoy.route` or `decoy.param`, each with its normal severity
-  and score.
+  and score. What its `inspectOutput` hook finds is raised only as `canary.leaked`.
 - **Evidence.** At most 16 keys. Strings are cut to 256 characters and sanitised. `evidence.extension` names the
   add-on. Evidence is listed in `untrusted` like all evidence.
 - **Planted values.** Values the add-on lists in `conceal` are masked wherever they appear in the event.
@@ -575,6 +602,14 @@ The wallets add-on plants a Solana wallet derived from the secret and, by defaul
 for it. A call under that path without the token is `decoy.route`. A call with the token is `honeytoken.used`, one
 event per step. The steps are reading the service, asking for a withdrawal, proving the destination wallet, asking for
 a signature and exporting the key.
+
+The fake `.env` also names the service's gas relayer. `GET` on it gives a fee payer, a point derived from the secret
+that no key exists for and that is never a planted wallet. `POST` takes a legacy or version 0 transaction with that
+fee payer. Every other signature must be valid, so each signer is a wallet the attacker controls (`signer_proven`) or
+the planted wallet (`planted_signer`). A transaction with another fee payer proves nothing, since it may have landed
+already. The transaction can never land, because it lacks the fee payer's signature. The answer is always queued. A
+transfer to an address that is not allowlisted waits for the allowlist, which takes a signature from that address
+over a message with a nonce. Relay and allowlist ids are MACs, so every instance answers them.
 
 A withdrawal to a new address returns a challenge to sign with the destination wallet. A valid ed25519 signature,
 checked strictly with small-order keys rejected, proves the attacker controls that wallet. The event names it with
@@ -615,7 +650,7 @@ Hosts write them verbatim.
 - **Hash chain.** Each event's `hash` is `SHA-256(prev_hash ‖ "\n" ‖ body)`, where `body` is the line without its final `hash` field. Each instance starts from the all-zero genesis hash at `seq 0`. `lurensic verify-log` checks one or more interleaved instance chains.
 - **Sanitisation.** C0 and C1 control characters and bidi overrides are replaced, fields are truncated, query values with sensitive names (`password`, `token`, `key`, `session` and similar) are redacted, cookie values are never logged and honeytokens are masked (for example `q7Xe…L0dK`).
 - **Untrusted marking.** The `untrusted` field lists the fields that hold attacker-controlled text. Anything that reads these events, such as SIEM rules, chat-ops or AI triage assistants, must treat them as data. Attackers can and will put prompt injection into user agents and paths.
-- **Rate limiting.** Each instance emits at most 600 events per minute by default, with a separate budget for critical events so that a flood of other events cannot hide them. Suppressed counts are reported in `system.events_suppressed`. Each rule produces at most one event per session, except `canary.used`, which produces one for each agent whose canary the session sends. Repeats only add to the score.
+- **Rate limiting.** Each instance emits at most 600 events per minute by default, with a separate budget for critical events so that a flood of other events cannot hide them. Suppressed counts are reported in `system.events_suppressed`. Each rule produces at most one event per session, except `canary.used`, which produces one for each agent whose canary the session sends. Repeats only add to the score. `canary.leaked` has a budget of its own and is written once per agent and conversation a day.
 
 ### Destinations
 

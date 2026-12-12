@@ -12,7 +12,8 @@ const HELP = `Lurensic command line tool. Deception-based defence against AI-dri
 Commands
   lurensic secret              Print a new random deployment secret for LURENSIC_SECRET
   lurensic doctor [options]    Check that Lurensic is installed and working
-      --url <url>            Also probe the running app, for example http://localhost:3000
+      --url <url>            Also probe the running app, for example http://localhost:3000.
+                             Needs the app's LURENSIC_SECRET, which signs the probes
       --events <file>        Also read the event log written by fileDestination
       --blocklist <file>     Also check a JSON blocklist written by blocklistFile
       --json                 Print the results as JSON, for scripts and AI agents

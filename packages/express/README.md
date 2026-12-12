@@ -28,6 +28,11 @@ app.use(lurensic({
 `onDetect` runs off the request path for each detection at `low` severity and above. Events also go to stdout as
 JSON lines. `subject` runs again when the response finishes, so ids your routes set are included too.
 
+Mount Lurensic after the body parsers. If a JSON or form body reaches it before any parser has read it, Lurensic logs
+a warning that names the parser to mount. A webhook that checks a signature can keep its raw body with
+`express.json({ verify: (req, _res, buf) => { req.rawBody = buf } })`. Check the setup with
+`npx @agenticslabs/lurensic doctor --url http://localhost:3000`, run with the app's own `LURENSIC_SECRET`.
+
 - **Observe mode by default.** Responses stay byte-identical until you enable `mode: 'protect'`.
 - **Fails open.** Misconfiguration or internal errors let requests through untouched. Set `LURENSIC_DISABLED=1` to switch Lurensic off.
 - **Sealed IDs.** `req.lurensic.seal(id)` and `req.lurensic.verify(sealed)` turn IDOR attempts into alerts.

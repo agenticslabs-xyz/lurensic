@@ -2,9 +2,10 @@
 
 use crate::config::{Config, ConfigError, ContainAction, IpLogging, Mode, Trigger};
 use crate::contain::{Contained, Entry, ResponseMeta, Shadow};
-use crate::crypto::{hex, Keys};
+use crate::crypto::{ct_eq, hex, Keys};
 use crate::decoys::{self, Decoys};
 use crate::event::{Draft, EventCtx, EventLog, ReqSummary, SessionInfo, Source};
+use crate::forms;
 use crate::mimic;
 use crate::net::{self, Cidr};
 use crate::normalize::{self, is_sensitive, sanitize, Loc, Param};
@@ -104,6 +105,31 @@ pub struct ExtReply {
     pub app_401: bool,
 }
 
+/// The header `lurensic doctor` signs its probes with, see
+/// `Engine::doctor_header`.
+pub const DOCTOR_HEADER: &str = "x-lurensic-doctor";
+/// How far the doctor's clock may be from the app's.
+const DOCTOR_SKEW_MS: u64 = 10 * 60 * 1000;
+const DOCTOR_MAC_HEX: usize = 32;
+
+fn doctor_mac(keys: &Keys, method: &str, path: &str, query: &str, ts: &str) -> String {
+    let method = method.to_ascii_uppercase();
+    let mac = keys.mac(
+        "doctor/probe",
+        &[
+            method.as_bytes(),
+            path.as_bytes(),
+            query.as_bytes(),
+            ts.as_bytes(),
+        ],
+    );
+    hex(&mac[..DOCTOR_MAC_HEX / 2])
+}
+
+/// The kinds of request body an adapter can report as unread, see
+/// `Engine::body_unread`.
+pub const BODY_KINDS: &[&str] = &["json", "form", "text", "xml"];
+
 /// Something an add-on learned that is not a detection, such as what a
 /// public lookup found about an address an attacker named, see `Engine::note`.
 #[derive(Debug, Default, Deserialize)]
@@ -114,6 +140,84 @@ pub struct Note {
     /// The request it concerns, for the event's source.
     pub request: Option<Request>,
     pub now_ms: u64,
+}
+
+/// What an AI agent wrote, which the host passes in to look for agent
+/// canaries, see `Engine::inspect_output`. Every label is the host's own.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Output {
+    pub text: String,
+    /// The agent that wrote the text.
+    pub agent: Option<String>,
+    /// The host's id for the chat or thread.
+    pub conversation: Option<String>,
+    /// The account the conversation belongs to. It may be the victim of an
+    /// injection the agent read, so it is evidence and never the subject.
+    pub account: Option<String>,
+    /// Where the text was going, `reply` unless the host says otherwise.
+    pub channel: Option<String>,
+    /// Agent tokens that add-ons found in the text themselves.
+    pub found: Vec<OutputFind>,
+    pub now_ms: u64,
+}
+
+/// An add-on's agent token found in agent output.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OutputFind {
+    pub extension: String,
+    /// The agent the token was made for, read from the signed token.
+    pub agent: String,
+    pub value: String,
+    pub previous: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OutputOutcome {
+    /// Something was found, whether or not an event was written for it.
+    pub leaked: bool,
+    /// The agents whose canaries or tokens were found.
+    pub agents: Vec<String>,
+    pub events: Vec<String>,
+}
+
+/// The most findings one call reports, canaries and add-on tokens each.
+const OUTPUT_FINDINGS: usize = 8;
+const OUTPUT_ADDON_FINDS: usize = 4;
+const HOUR_MS: u64 = 60 * 60 * 1000;
+
+/// Leaks in agent output already reported, so a canary repeated in one
+/// conversation raises one event. It holds keyed hashes, at most
+/// `LEAKS_MAX`, and drops the oldest first.
+#[derive(Default)]
+struct Leaks {
+    until: std::collections::HashMap<String, u64>,
+    order: std::collections::VecDeque<String>,
+}
+
+const LEAKS_MAX: usize = 4096;
+
+impl Leaks {
+    fn seen(&self, key: &str, now: u64) -> bool {
+        self.until.get(key).is_some_and(|&t| now < t)
+    }
+
+    fn mark(&mut self, key: String, until: u64) {
+        if self.until.insert(key.clone(), until).is_none() {
+            self.order.push_back(key);
+        }
+        while self.order.len() > LEAKS_MAX {
+            if let Some(old) = self.order.pop_front() {
+                self.until.remove(&old);
+            }
+        }
+    }
+}
+
+/// A host label for an event, or none when it is empty.
+fn label(v: Option<&str>, max: usize) -> Option<String> {
+    v.map(|s| sanitize(s.trim(), max)).filter(|s| !s.is_empty())
 }
 
 /// A use of an add-on's bait, found by the add-on.
@@ -532,6 +636,9 @@ struct Hit {
     /// An add-on found it without proof, such as a wallet's public address.
     /// It is reported, but it never scores, flags or contains.
     unproven: bool,
+    /// A signed `lurensic doctor` probe raised it. It never scores, and it
+    /// is logged on every run, so the log always shows the latest one.
+    doctor: bool,
 }
 
 /// The text after the first `prefix` in `s`.
@@ -573,6 +680,17 @@ fn lurable(req: &Request, hit: &Hit) -> bool {
         // Rules without a location are about the URL or the whole request,
         // such as a decoy route, a bait path or a sealed value the app checked.
         "query" | "path" | "" => req.browser_driven(),
+        // A link such as `https://KEY:@site/` makes a browser send the key as
+        // Basic auth once the site asks for it, and keep sending it with the
+        // page's images and frames. So a header hit beside a Basic credential
+        // is as lurable as the URL.
+        "header"
+            if req
+                .header("authorization")
+                .is_some_and(|v| forms::basic(v).is_some()) =>
+        {
+            req.browser_driven()
+        }
         _ => req.forgeable(),
     }
 }
@@ -604,6 +722,7 @@ impl Hits {
                 evidence,
                 lured: false,
                 unproven: false,
+                doctor: false,
             });
         }
     }
@@ -621,6 +740,7 @@ impl Hits {
                 evidence,
                 lured: false,
                 unproven: false,
+                doctor: false,
             });
         }
     }
@@ -633,12 +753,48 @@ fn ev(pairs: &[(&str, Value)]) -> Map<String, Value> {
         .collect()
 }
 
-/// Replace each secret in `text` with its masked form.
+/// A token found in a request, where it was found, and whether the previous
+/// secret minted it.
+type TokenHit = (tokens::Found, &'static str, bool);
+
+/// A copy of a secret shorter than this is not masked when the log cut it
+/// short. It is too little of the secret to use.
+const SCRUB_MIN: usize = 16;
+
+/// The most texts a canary sent in other forms is masked by, per request.
+/// The log holds at most 32 query values, a path of 512 characters and a few
+/// other fields, so this covers every copy it can hold while a body of
+/// thousands of copies costs no more.
+const MAX_SOURCES: usize = 64;
+
+/// Replaces every copy of each secret with its masked form. The log cuts long
+/// values from the end, so a copy is also found by the secret's first
+/// `SCRUB_MIN` characters, and as much of the secret as follows is masked.
 fn scrub(text: &mut String, secrets: &[(String, String)]) {
     for (secret, masked) in secrets {
-        if text.contains(secret.as_str()) {
-            *text = text.replace(secret.as_str(), masked);
+        let lead = secret
+            .char_indices()
+            .nth(SCRUB_MIN)
+            .map_or(secret.as_str(), |(i, _)| &secret[..i]);
+        if lead.is_empty() || !text.contains(lead) {
+            continue;
         }
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(lead) {
+            out.push_str(&rest[..at]);
+            let tail = &rest[at..];
+            let shared = tail
+                .char_indices()
+                .zip(secret.chars())
+                .take_while(|((_, a), b)| a == b)
+                .last()
+                .map_or(0, |((i, c), _)| i + c.len_utf8());
+            out.push_str(masked);
+            rest = &tail[shared..];
+        }
+        out.push_str(rest);
+        *text = out;
     }
 }
 
@@ -786,6 +942,8 @@ pub struct Engine {
     profile: mimic::HeaderProfile,
     /// Lines add-ons put in the fake `.env`, see `extend`.
     ext_env: Vec<(String, String)>,
+    /// Leaks in agent output already reported, see `inspect_output`.
+    leaks: Leaks,
 }
 
 /// The part of a user agent that identifies a session. Scanners such as
@@ -968,6 +1126,7 @@ impl Engine {
                 latency: mimic::Latency::default(),
                 profile: mimic::HeaderProfile::default(),
                 ext_env: Vec::new(),
+                leaks: Leaks::default(),
             },
             out,
         ))
@@ -1202,33 +1361,72 @@ impl Engine {
         req: &Request,
         params: &[Param],
     ) -> Vec<(tokens::Found, &'static str, bool)> {
+        self.tokens_with_sources(req, params).0
+    }
+
+    /// The tokens in the request, and for each canary sent in another form
+    /// (see `forms`), the text it was read from with the canary's masked
+    /// form, so the log can mask that text too. A source is kept for every
+    /// place a canary is read from, as the log holds the path raw and the
+    /// query decoded once.
+    fn tokens_with_sources(
+        &self,
+        req: &Request,
+        params: &[Param],
+    ) -> (Vec<TokenHit>, Vec<(String, String)>) {
         let mut found: Vec<(tokens::Found, &'static str, bool)> = Vec::new();
+        let mut sources: Vec<(String, String)> = Vec::new();
         let old = self.previous.as_ref().map(|p| &p.keys);
-        let mut scan = |text: &str, location: &'static str| {
+        let mut check = |text: &str, source: Option<&str>, location: &'static str| {
             for (keys, previous) in
                 std::iter::once((&self.keys, false)).chain(old.map(|k| (k, true)))
             {
                 let mut here = Vec::new();
                 tokens::scan(keys, text, &mut here);
                 for f in here {
+                    if let (Some(s), Some(_)) = (source, &f.agent) {
+                        let s = forms::head(s, forms::MAX_SPAN).to_string();
+                        if sources.len() < MAX_SOURCES && !sources.iter().any(|(t, _)| *t == s) {
+                            sources.push((s, f.masked.clone()));
+                        }
+                    }
                     if !found.iter().any(|(g, _, _)| *g == f) {
                         found.push((f, location, previous));
                     }
                 }
             }
         };
+        let mut scan = |text: &str, source: Option<&str>, location: &'static str| {
+            check(text, source, location);
+            let mut read = |source: &str, reading: &str| check(reading, Some(source), location);
+            if location == "path" {
+                forms::each_in_path(text, &mut read);
+            } else {
+                forms::each(text, &mut read);
+            }
+        };
+        // The raw query and path first. Padding past the parameter caps hides
+        // nothing there, and the log holds the path raw, so its sources are
+        // kept before a body full of copies could use up `MAX_SOURCES`. A
+        // token in either is reported at the same location as its parameter.
+        scan(&req.query, None, "query");
+        scan(&req.path, None, "path");
         for p in params {
-            scan(&p.value, p.loc.as_str());
+            scan(&p.value, None, p.loc.as_str());
         }
         for h in ["authorization", "proxy-authorization"] {
             if let Some(v) = req.header(h) {
-                scan(v, "header");
+                scan(v, None, "header");
+                // `curl -u KEY:` sends a key as Basic auth, in base64.
+                if let Some((creds, source)) = forms::basic(v) {
+                    scan(&creds, Some(source), "header");
+                }
             }
         }
-        // The raw text as well, so padding past the parameter caps hides nothing.
-        scan(&req.query, "query");
-        scan(&req.body, "body");
-        found
+        // The body's values are already read in every form as parameters, so
+        // the raw body is only scanned as it is.
+        check(&req.body, None, "body");
+        (found, sources)
     }
 
     /// A cookie or token signed with the session secret planted in the fake
@@ -1560,7 +1758,7 @@ impl Engine {
             }
         }
 
-        let found = self.tokens_in(req, &params);
+        let (found, sources) = self.tokens_with_sources(req, &params);
         // The machines tied to this request by a planted value it carries,
         // each with the rule that ties it.
         let mut linked: Vec<(Fetch, &'static RuleDef)> = Vec::new();
@@ -1695,7 +1893,9 @@ impl Engine {
         let mut ctx = self.ctx(req);
         // A full agent canary is never written to the log. Every copy in this
         // request's events, such as in the path, query or another rule's
-        // evidence, is replaced by its masked form.
+        // evidence, is replaced by its masked form. So is the text a canary
+        // sent in another form was read from, as the log writes it and as
+        // the query is logged, decoded once.
         let mut canaries: Vec<(String, String)> = found
             .iter()
             .filter_map(|(f, _, previous)| {
@@ -1707,6 +1907,14 @@ impl Engine {
                 Some((tokens::mint_canary(keys, agent)?, f.masked.clone()))
             })
             .collect();
+        for (source, masked) in &sources {
+            for text in [source.clone(), normalize::pct_decode(source, true)] {
+                let logged = sanitize(&text, forms::MAX_SPAN);
+                if !canaries.iter().any(|(s, _)| *s == logged) {
+                    canaries.push((logged, masked.clone()));
+                }
+            }
+        }
         canaries.extend(concealed);
         if !canaries.is_empty() {
             scrub(&mut ctx.request.path, &canaries);
@@ -1742,6 +1950,20 @@ impl Engine {
                 }
             }
         }
+        // `lurensic doctor` signs its probes. Its own two rules, a bait path
+        // and the decoy description, are still logged, marked as the doctor's,
+        // but never score, so running it any number of times never flags or
+        // contains its machine. Every other rule on the request scores as
+        // usual, and a tripwire still contains.
+        if self.doctor_probe(req) {
+            for h in hits.0.iter_mut() {
+                if matches!(h.rule.id, "bait.path" | "decoy.spec") {
+                    h.unproven = true;
+                    h.doctor = true;
+                    h.evidence.insert("doctor".into(), Value::Bool(true));
+                }
+            }
+        }
         for h in hits.0.iter_mut() {
             if h.key.as_ref().is_some_and(|k| unproven.contains(k)) {
                 h.lured = true;
@@ -1750,6 +1972,8 @@ impl Engine {
         }
         let mut events = Vec::new();
         let rules: Vec<&'static str> = hits.0.iter().map(|h| h.rule.id).collect();
+        // The doctor's own hits never keep a contained machine contained.
+        let renewing = hits.0.iter().find(|h| !h.doctor).map(|h| h.rule.id);
         let containing = hits
             .0
             .iter()
@@ -1823,9 +2047,9 @@ impl Engine {
         }
         let contained = self.contained_now(req, &source, now);
         // A contained machine that keeps attacking stays contained. Its window
-        // starts again with every detection it raises.
+        // starts again with every detection it raises, except the doctor's.
         if contained {
-            if let Some(rule) = rules.first() {
+            if let Some(rule) = renewing {
                 let ttl = self.cfg.containment.ttl_secs * 1000;
                 self.contained.contain(&source, "", false, rule, now, ttl);
             }
@@ -2199,7 +2423,7 @@ impl Engine {
                     s.add(if first { h.rule.first } else { h.rule.repeat });
                     instant |= h.rule.instant_flag;
                 }
-                if new && h.rule.severity > Severity::Info {
+                if (new || h.doctor) && h.rule.severity > Severity::Info {
                     drafts.push((h.rule, h.evidence, h.lured));
                 }
             }
@@ -2381,9 +2605,13 @@ impl Engine {
             self.cfg.auth_failure_threshold as usize,
         );
         let mut hits = Hits::default();
+        // The doctor's probes go to paths the app may not have, or behind its
+        // login, so their 401, 403 and 404 answers are not counted.
+        let doctor = self.doctor_probe(req);
         {
             let s = self.sessions.get_mut(&sid, &source, now);
             let queue = match req.status {
+                _ if doctor => None,
                 404 => Some((&mut s.not_found, enum_t, &rules::BEHAVIOR_ENUM)),
                 401 | 403 => Some((&mut s.auth_fail, auth_t, &rules::BEHAVIOR_AUTH)),
                 _ => None,
@@ -2688,6 +2916,221 @@ impl Engine {
         events
     }
 
+    /// The value `lurensic doctor` puts in its `x-lurensic-doctor` header for
+    /// one request. It is keyed with the deployment secret and covers the
+    /// method, path, query and time, so a copy is good for that one probe for
+    /// a few minutes and for nothing else.
+    pub fn doctor_header(&self, method: &str, path: &str, query: &str, now_ms: u64) -> String {
+        let ts = now_ms.to_string();
+        format!(
+            "v1.{ts}.{}",
+            doctor_mac(&self.keys, method, path, query, &ts)
+        )
+    }
+
+    /// A request `lurensic doctor` signed with this deployment's secret, or
+    /// the previous one, within a few minutes of now either way. Anything
+    /// else, a malformed header included, is an ordinary request.
+    fn doctor_probe(&self, req: &Request) -> bool {
+        let Some(value) = req.header(DOCTOR_HEADER) else {
+            return false;
+        };
+        let Some((ts, mac)) = value
+            .strip_prefix("v1.")
+            .and_then(|rest| rest.split_once('.'))
+        else {
+            return false;
+        };
+        let shaped = (1..=16).contains(&ts.len())
+            && ts.bytes().all(|b| b.is_ascii_digit())
+            && mac.len() == DOCTOR_MAC_HEX
+            && mac.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let Some(at) = shaped.then(|| ts.parse::<u64>().ok()).flatten() else {
+            return false;
+        };
+        if at.abs_diff(req.now_ms) > DOCTOR_SKEW_MS {
+            return false;
+        }
+        std::iter::once(&self.keys)
+            .chain(self.previous.as_ref().map(|p| &p.keys))
+            .any(|keys| {
+                let want = doctor_mac(keys, &req.method, &req.path, &req.query, ts);
+                ct_eq(want.as_bytes(), mac.as_bytes())
+            })
+    }
+
+    /// Logs that the host's adapter saw a body of this kind that no body
+    /// parser had read. Only the fixed kinds are accepted, and the event has
+    /// no request, session or subject, so nothing the client sent reaches it.
+    /// When `request` is a signed `lurensic doctor` probe the event is marked
+    /// `doctor`, and the doctor judges the setup by those alone. With
+    /// `only_doctor`, any other request writes nothing, which is how the host
+    /// reports each kind once while still logging every doctor probe.
+    /// Returns the events and whether it was the doctor's, or `None` when
+    /// nothing was written.
+    pub fn body_unread(
+        &mut self,
+        kind: &str,
+        request: Option<&Request>,
+        only_doctor: bool,
+        now_ms: u64,
+    ) -> Option<(Vec<String>, bool)> {
+        let kind = BODY_KINDS.iter().find(|k| **k == kind)?;
+        let doctor = request.is_some_and(|r| self.doctor_probe(r));
+        if only_doctor && !doctor {
+            return None;
+        }
+        let mut evidence = Map::new();
+        evidence.insert("body".into(), Value::from(*kind));
+        if doctor {
+            evidence.insert("doctor".into(), Value::Bool(true));
+        }
+        let mut events = Vec::new();
+        let written = self.log.push(
+            &mut events,
+            now_ms,
+            Draft {
+                rule: &rules::SYSTEM_BODY_UNREAD,
+                session: None,
+                ctx: None,
+                evidence,
+            },
+        );
+        written.then_some((events, doctor))
+    }
+
+    /// Looks for agent canaries in what an AI agent wrote, in plain text and
+    /// in the forms of `forms::each_output`, and reports each with
+    /// `canary.leaked`. It only reports. The event has no session, scores
+    /// nothing, flags nothing and contains no one, and the account it names
+    /// is evidence, never the subject. One event per agent and conversation
+    /// a day, or per agent and account, or per agent an hour with neither.
+    pub fn inspect_output(&mut self, o: Output) -> OutputOutcome {
+        let now = o.now_ms;
+        let text = forms::head(&o.text, forms::MAX_OUTPUT);
+        // (kind, agent, masked token, form, previous secret, add-on)
+        type Leak = (
+            &'static str,
+            String,
+            String,
+            &'static str,
+            bool,
+            Option<String>,
+        );
+        let mut leaks: Vec<Leak> = Vec::new();
+        {
+            let old = self.previous.as_ref().map(|p| &p.keys);
+            let keys = &self.keys;
+            let mut found: Vec<(tokens::Found, &'static str, bool)> = Vec::new();
+            let mut check = |text: &str, form: &'static str| {
+                if found.len() >= OUTPUT_FINDINGS {
+                    return;
+                }
+                for (keys, previous) in std::iter::once((keys, false)).chain(old.map(|k| (k, true)))
+                {
+                    let mut here = Vec::new();
+                    tokens::scan_canaries(keys, text, &mut here);
+                    for f in here {
+                        if f.agent.is_some() && !found.iter().any(|(g, _, _)| *g == f) {
+                            found.push((f, form, previous));
+                        }
+                    }
+                }
+            };
+            check(text, "plain");
+            forms::each_output(text, &mut |form, reading| check(reading, form));
+            for (f, form, previous) in found.into_iter().take(OUTPUT_FINDINGS) {
+                let agent = f.agent.unwrap_or_default();
+                leaks.push(("agent_canary", agent, f.masked, form, previous, None));
+            }
+        }
+        for f in o.found.iter().take(OUTPUT_ADDON_FINDS) {
+            // Add-on tokens are ASCII. Anything else is not one.
+            if f.agent.is_empty() || f.value.len() < 9 || f.value.len() > 256 || !f.value.is_ascii()
+            {
+                continue;
+            }
+            leaks.push((
+                "agent_service_token",
+                f.agent.clone(),
+                tokens::mask(&f.value),
+                "plain",
+                f.previous,
+                label(Some(&f.extension), 64),
+            ));
+        }
+        let mut agents: Vec<String> = Vec::new();
+        for (_, agent, ..) in &leaks {
+            let a = sanitize(agent, 128);
+            if !agents.contains(&a) {
+                agents.push(a);
+            }
+        }
+        let writer = label(o.agent.as_deref(), 128);
+        let conversation = label(o.conversation.as_deref(), 128);
+        let account = label(o.account.as_deref(), 128);
+        let channel = label(o.channel.as_deref(), 32).unwrap_or_else(|| "reply".into());
+        let (scope, ttl) = match (&conversation, &account) {
+            (Some(c), _) => (format!("conversation\0{c}"), 24 * HOUR_MS),
+            (None, Some(a)) => (format!("account\0{a}"), 24 * HOUR_MS),
+            (None, None) => (String::new(), HOUR_MS),
+        };
+        let mut events = Vec::new();
+        for (kind, agent, token, form, previous, extension) in leaks {
+            let agent = sanitize(&agent, 128);
+            let key = crate::crypto::sha256_hex(&[
+                kind.as_bytes(),
+                b"\0",
+                agent.as_bytes(),
+                b"\0",
+                scope.as_bytes(),
+            ]);
+            if self.leaks.seen(&key, now) {
+                continue;
+            }
+            let mut evidence = Map::new();
+            evidence.insert("agent".into(), agent.clone().into());
+            evidence.insert("kind".into(), kind.into());
+            evidence.insert("token".into(), token.into());
+            evidence.insert("form".into(), form.into());
+            evidence.insert("channel".into(), channel.clone().into());
+            if let Some(c) = &conversation {
+                evidence.insert("conversation".into(), c.clone().into());
+            }
+            if let Some(a) = &account {
+                evidence.insert("account".into(), a.clone().into());
+            }
+            if let Some(w) = writer.as_ref().filter(|w| **w != agent) {
+                evidence.insert("writer".into(), w.clone().into());
+            }
+            if let Some(e) = extension {
+                evidence.insert("extension".into(), e.into());
+            }
+            if previous {
+                evidence.insert("previous_secret".into(), true.into());
+            }
+            let written = self.log.push(
+                &mut events,
+                now,
+                Draft {
+                    rule: &rules::CANARY_LEAKED,
+                    session: None,
+                    ctx: None,
+                    evidence,
+                },
+            );
+            // A leak dropped by the event budget is tried again next time.
+            if written {
+                self.leaks.mark(key, now + ttl);
+            }
+        }
+        OutputOutcome {
+            leaked: !agents.is_empty(),
+            agents,
+            events,
+        }
+    }
+
     /// How events name a machine that fetched a planted file, for a
     /// detection that has no request of its own.
     fn fetch_ctx(&self, fetch: &Fetch) -> EventCtx {
@@ -2737,6 +3180,7 @@ impl Engine {
             ]),
             lured: false,
             unproven: false,
+            doctor: false,
         };
         let mut hits = vec![hit];
         mark_lured(req, &mut hits);

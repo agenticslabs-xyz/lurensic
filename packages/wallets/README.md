@@ -28,14 +28,18 @@ The add-on works with every Lurensic package, `@agenticslabs/lurensic-express`, 
 - **Decoy wallet service.** The fake `.env` names an internal wallet service on your app's own origin and a token for
   it. Lurensic answers the service itself. Listing wallets, withdrawals, signing requests and key exports are each
   reported as `honeytoken.used`.
-- **Attacker wallets, proven.** A withdrawal to a new address must be verified with a signature from the destination
-  wallet. The event names that wallet with `destination_proven: true`. Set `lookup: { rpc }` to log what the chain
-  shows about it, such as who funded it.
+- **Gas relayer and address allowlist.** The service offers to pay fees for the attacker's own transactions. A
+  transfer to a new address waits until that address is allowlisted with a signed message. A relayed transaction can
+  never land, because its fee payer is an address no key exists for.
+- **Attacker wallets, proven.** A withdrawal or allowlist entry for a new address must be verified with a signature
+  from that wallet. A relayed transaction carries the attacker's signature. The event names that wallet with
+  `destination_proven: true` or `signer_proven: true`. Set `lookup: { rpc }` to log what the chain shows about it,
+  such as who funded it.
 - **A key only an attacker holds.** The exported key is a real Solana key that only your deployment can make. A
   wallet sign-in, a signed transaction or the raw key sent to your app is reported. With containment on, the sender
   is contained.
 - **AI agents.** With agent canaries, `canaryPrompt` also names the service and a token made for that agent, so a
-  stolen prompt that is put to use names the agent that leaked.
+  stolen prompt that is put to use names the agent that leaked. `inspectOutput` reports the token in an agent's reply.
 - **Safe for real visitors.** Real visitors never hold the token or the key. A crafted link that carries them is
   reported and never contains the visitor.
 - **No storage and no funds.** The wallets and tokens come from `LURENSIC_SECRET`, so every instance of your app

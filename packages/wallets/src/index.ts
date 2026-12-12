@@ -11,9 +11,9 @@ import { ed25519 } from '@noble/curves/ed25519.js';
 import { hexToBytes } from '@noble/hashes/utils.js';
 import { base58, base64 } from '@scure/base';
 import { WalletLookup, type LookupOptions } from './lookup.js';
-import { agentSentence, agentToken, provenDestination, serviceAnswer, serviceEnv, serviceUse, walletService, type ServiceOptions, type WalletService } from './service.js';
+import { agentSentence, agentToken, agentTokensIn, provenWallet, serviceAnswer, serviceEnv, serviceUse, walletService, type ServiceOptions, type WalletService } from './service.js';
 
-export { AGENT_ID_MAX, SERVICE_KEY_BUDGET, challenge, walletService, type ServiceOptions, type WalletService } from './service.js';
+export { AGENT_ID_MAX, SERVICE_KEY_BUDGET, allowlistChallenge, challenge, walletService, type ServiceOptions, type WalletService } from './service.js';
 export { WalletLookup, type LookupEvidence, type LookupOptions } from './lookup.js';
 
 export type Chain = 'solana';
@@ -373,6 +373,10 @@ export function honeyWallets(options: HoneyWalletsOptions = {}): LurensicExtensi
       if (!text) context?.warn(`An agent id must be 1 to 48 bytes. No sentence was added.`);
       return text ?? '';
     },
+    /** An agent's wallet service token in what an agent wrote, for `inspectOutput`. */
+    inspectOutput(text) {
+      return service ? agentTokensIn(service, text) : [];
+    },
     setup(ctx) {
       context = ctx;
       if (!chains.includes('solana')) return { env: [] };
@@ -392,8 +396,9 @@ export function honeyWallets(options: HoneyWalletsOptions = {}): LurensicExtensi
       if (!wallets.length) return null;
       const found = (service && serviceUse(req, service, wallets[0]!, wallets)) || findUse(req, wallets);
       // A wallet the attacker proved is theirs: look it up after the request.
-      if (lookup && context && service && found?.evidence?.step === 'destination_verified') {
-        const address = provenDestination(req, service, wallets);
+      const ev = found?.evidence;
+      if (lookup && context && service && (ev?.destination_proven === true || ev?.signer_proven === true)) {
+        const address = provenWallet(req, service, wallets);
         const ctx = context;
         if (address && lookup.admit(address)) {
           ctx.track(
@@ -407,7 +412,7 @@ export function honeyWallets(options: HoneyWalletsOptions = {}): LurensicExtensi
       return found;
     },
     respond(req) {
-      return service && wallets.length ? serviceAnswer(req, service, wallets[0]!) : null;
+      return service && wallets.length ? serviceAnswer(req, service, wallets[0]!, wallets) : null;
     },
   };
 }

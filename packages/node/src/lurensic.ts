@@ -47,6 +47,7 @@ const FETCH_WRITES_PER_DAY = 500;
 import type {
   Bait,
   CanaryOptions,
+  BodyKind,
   CanaryPromptOptions,
   ContainedMachine,
   Enforcer,
@@ -56,6 +57,8 @@ import type {
   LurensicExtension,
   LurensicOptions,
   LurensicStats,
+  OutputContext,
+  OutputFinding,
   Mode,
   ResponseFacts,
   ResponseSample,
@@ -64,6 +67,17 @@ import type {
 
 /** The longest agent id a canary can carry, in UTF-8 bytes. It matches the engine. */
 const CANARY_ID_MAX = 48;
+/** Agent output sent to the core, in UTF-16 units. The core reads at most 512 KB of it. */
+const OUTPUT_MAX_CHARS = 512 * 1024;
+/** The kinds of body the core accepts as unread, and how the warning names them. */
+const BODY_KINDS: readonly BodyKind[] = ['json', 'form', 'text', 'xml'];
+const BODY_LABEL: Record<BodyKind, string> = { json: 'JSON', form: 'form data', text: 'plain text', xml: 'XML' };
+
+/** Text with every lone surrogate replaced by U+FFFD, as JSON for the core must be. */
+function wellFormed(s: string): string {
+  const own = (s as { toWellFormed?: () => string }).toWellFormed;
+  return typeof own === 'function' ? own.call(s) : s.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+}
 
 /**
  * Wordings for `canaryPrompt`. The secret picks one per deployment. Each one
@@ -367,6 +381,8 @@ export class Lurensic {
   private deploymentId: string | null = null;
   private readonly pipeline: Pipeline;
   private readonly warn: (m: string) => void;
+  /** Information for the host's log. A custom logger without `info` stays quiet. */
+  private readonly inform: (m: string) => void;
   private readonly coreConfig: Record<string, unknown> | null = null;
   private readonly instanceId: string;
   private faults = 0;
@@ -407,6 +423,14 @@ export class Lurensic {
     this.warn = (m) => {
       try {
         logger.warn(m);
+      } catch {
+        /* never throw from logging */
+      }
+    };
+    const infoLog = options.logger ? options.logger.info?.bind(options.logger) : console.info;
+    this.inform = (m) => {
+      try {
+        infoLog?.(m);
       } catch {
         /* never throw from logging */
       }
@@ -1124,6 +1148,71 @@ export class Lurensic {
     return parts.join(' ');
   }
 
+  /**
+   * Looks for agent canaries in what an AI agent wrote, such as its reply or
+   * a tool call's arguments, and raises `canary.leaked` for each one it finds.
+   * That reports a canary an injection drew out even if nobody ever uses it.
+   * It reads the canary in plain text and in the usual disguises, such as
+   * base64, hex, spaced out, one character per line or written backwards.
+   * Add-ons with agent bait, such as honey wallets, look for theirs too.
+   *
+   * It only reports. Lurensic never blocks, redacts or contains for it, and
+   * letting the reply go out costs nothing, because the canary is fake and
+   * whoever uses it later is caught again by `canary.used`. The account you
+   * pass goes in `evidence.account`, never in `subject`, since an injection
+   * hidden in a page or file the agent read makes that account the victim.
+   *
+   * Pass the whole text, after a streamed reply ends. On Workers, Vercel or
+   * Netlify, hand `flush()` to `waitUntil` after the call so the event is
+   * delivered. It never throws, and returns `{ leaked: false, agents: [] }`
+   * when Lurensic is disabled.
+   */
+  inspectOutput(text: string, context: OutputContext = {}): OutputFinding {
+    const none: OutputFinding = { leaked: false, agents: [] };
+    if (typeof text !== 'string' || text.length === 0) return none;
+    const core = this.live();
+    if (!core) return none;
+    // The core reads at most 512 KB. A reply cut by the host, or here, can end
+    // in half a surrogate pair, which the core cannot read, so it becomes U+FFFD.
+    const cut = wellFormed(text.length > OUTPUT_MAX_CHARS ? text.slice(0, OUTPUT_MAX_CHARS) : text);
+    const label = (v: unknown, max: number) => (v === undefined || v === null || v === '' ? null : wellFormed(String(v).slice(0, max)));
+    try {
+      const r = core.call<{ leaked: boolean; agents: string[]; events: string[] }>('inspect_output', {
+        text: cut,
+        agent: label(context.agent, 256),
+        conversation: label(context.conversation, 256),
+        account: label(context.account, 256),
+        channel: label(context.channel, 64),
+        found: this.extOutput(cut),
+        now_ms: Date.now(),
+      });
+      if (r.events.length) this.pipeline.push(r.events);
+      return { leaked: r.leaked, agents: r.agents };
+    } catch (err) {
+      this.fault(err);
+      return none;
+    }
+  }
+
+  /** The add-ons' agent bait in agent output. An add-on that fails adds nothing. */
+  private extOutput(text: string): Array<{ extension: string; agent: string; value: string; previous: boolean }> {
+    const out: Array<{ extension: string; agent: string; value: string; previous: boolean }> = [];
+    for (const ext of this.extensions) {
+      if (!ext.inspectOutput) continue;
+      try {
+        const found = ext.inspectOutput(text);
+        if (!Array.isArray(found)) continue;
+        for (const f of found.slice(0, 4)) {
+          if (!f || typeof f.agent !== 'string' || typeof f.value !== 'string') continue;
+          out.push({ extension: ext.name.slice(0, 32), agent: f.agent, value: f.value, previous: f.previous === true });
+        }
+      } catch (err) {
+        this.extWarn(ext, `Its check of agent output failed and was skipped. ${(err as Error)?.message ?? err}`);
+      }
+    }
+    return out.slice(0, 4);
+  }
+
   /** The add-ons' sentences for an agent's prompt. An add-on that fails adds nothing. */
   private extAgentPrompts(agent: string): string[] {
     const site = typeof this.coreConfig?.site === 'string' ? this.coreConfig.site.trim() : '';
@@ -1165,6 +1254,61 @@ export class Lurensic {
   }
 
   private ownFieldsCache: string[] | undefined;
+  private readonly unreadReported = new Set<BodyKind>();
+
+  /**
+   * For `lurensic doctor`. The `x-lurensic-doctor` header for one request,
+   * keyed with this deployment's secret and good for that method, path and
+   * query for a few minutes. A probe that carries it logs a bait path or the
+   * decoy description without scoring, so the doctor never gets its own
+   * machine flagged or contained. Returns null when Lurensic is off.
+   */
+  doctorHeader(method: string, path: string, query = ''): string | null {
+    const core = this.live();
+    if (!core) return null;
+    try {
+      return core.call<{ value: string }>('doctor_header', { method, path, query, now_ms: Date.now() }).value;
+    } catch (err) {
+      this.fault(err);
+      return null;
+    }
+  }
+
+  /**
+   * For adapters. A body of this kind reached Lurensic before any body parser
+   * read it, so Lurensic could not inspect it. For each kind, logs one line
+   * ending in `advice`, a warning for JSON and forms and information for plain
+   * text and XML, and writes one `system.body_unread` event that names only
+   * the kind. A signed `lurensic doctor` probe in `req` writes its own event
+   * every time, marked as the doctor's, which is how the doctor tells a missing
+   * parser from a route that reads its own body.
+   */
+  bodyUnread(kind: BodyKind, advice: string, req?: HttpRequest): void {
+    if (!BODY_KINDS.includes(kind)) return;
+    const probe = req?.headers.some(([name]) => name.toLowerCase() === 'x-lurensic-doctor') ?? false;
+    const reported = this.unreadReported.has(kind);
+    if (reported && !probe) return;
+    const core = this.live();
+    if (!core) return;
+    try {
+      const r = core.call<{ written: boolean; doctor: boolean; events: string[] }>('body_unread', {
+        kind,
+        request: probe && req ? this.wire(req) : null,
+        only_doctor: reported,
+        now_ms: Date.now(),
+      });
+      if (!r.written) return;
+      if (r.events.length) this.pipeline.push(r.events);
+      // The doctor reports its own probes.
+      if (r.doctor) return;
+      this.unreadReported.add(kind);
+      const line = `[lurensic] Request bodies sent as ${BODY_LABEL[kind]} reach Lurensic before any body parser reads them, so Lurensic cannot inspect them. ${advice}`;
+      if (kind === 'json' || kind === 'form') this.warn(line);
+      else this.inform(line);
+    } catch (err) {
+      this.fault(err);
+    }
+  }
 
   /**
    * The field names Lurensic adds to JSON responses and forms. The adapters

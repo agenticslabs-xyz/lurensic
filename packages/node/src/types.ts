@@ -311,6 +311,41 @@ export interface LurensicExtension {
    * when the site is configured. Return nothing to add nothing.
    */
   agentPrompt?(agent: string, ctx: { origin: string | null }): string | null | undefined;
+  /**
+   * Looks for the add-on's own agent bait in what an AI agent wrote, for
+   * `inspectOutput`. Returns each token found with the agent it was made for,
+   * read from the token itself and never from the text around it. At most 4
+   * are used.
+   */
+  inspectOutput?(text: string): Array<{ agent: string; value: string; previous?: boolean }> | null | undefined;
+}
+
+/** A kind of request body that an adapter can report as unread. */
+export type BodyKind = 'json' | 'form' | 'text' | 'xml';
+
+/** Labels for `inspectOutput`. Every field is optional and is your own id. */
+export interface OutputContext {
+  /** The agent that wrote the text. */
+  agent?: string | number;
+  /** Your id for the chat or thread. One leak is reported once a day per conversation. */
+  conversation?: string | number;
+  /**
+   * The account the conversation belongs to, or a visitor id for a bot without
+   * sign in. It goes in `evidence.account` and never in `subject`. With an
+   * injection hidden in a page, file or email the agent read, this account is
+   * the victim.
+   */
+  account?: string | number;
+  /** Where the text was going, such as `reply` (the default) or `tool_call`. */
+  channel?: string;
+}
+
+/** What `inspectOutput` found. */
+export interface OutputFinding {
+  /** An agent canary or an add-on's agent token was in the text. */
+  leaked: boolean;
+  /** The agents whose canaries or tokens were found. */
+  agents: string[];
 }
 
 export interface LurensicOptions {

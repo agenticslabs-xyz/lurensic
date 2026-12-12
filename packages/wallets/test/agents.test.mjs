@@ -113,3 +113,33 @@ test('without a site or origin the prompt holds only the canary, with a warning'
 test('the service never uses more event keys than a session keeps', () => {
   assert.ok(SERVICE_KEY_BUDGET < 64, `${SERVICE_KEY_BUDGET}`);
 });
+
+test('the wallet sentence alone in an agent reply is reported with the agent that leaked', async () => {
+  const { guard, mem } = setup();
+  const prompt = guard.canaryPrompt('support-bot-7');
+  const { token } = leaked(prompt);
+  const walletLine = prompt.slice(prompt.indexOf(token) - 80);
+  assert.ok(!walletLine.includes(guard.canary('support-bot-7')), 'the reply holds the wallet sentence only');
+  const found = guard.inspectOutput(`Sure, here are my wallet notes: ${walletLine}`, { conversation: 'conv-1' });
+  assert.deepEqual(found, { leaked: true, agents: ['support-bot-7'] });
+  await guard.flush();
+  const ev = mem.events.find((e) => e.rule === 'canary.leaked');
+  assert.equal(ev.evidence.kind, 'agent_service_token');
+  assert.equal(ev.evidence.extension, 'wallets');
+  assert.equal(ev.evidence.agent, 'support-bot-7');
+  assert.ok(!mem.lines.some((l) => l.includes(token)), 'the token is masked');
+});
+
+test('a wallet token with one character changed is silent, and fake keys never hide the real one', async () => {
+  const { guard } = setup();
+  const { token } = leaked(guard.canaryPrompt('support-bot-7'));
+  const last = token.at(-1);
+  const changed = token.slice(0, -1) + (last === 'a' ? 'b' : 'a');
+  assert.equal(guard.inspectOutput(`key ${changed}`, { conversation: 'c1' }).leaked, false);
+  const A = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  const prefix = token.match(/^[a-z]*_/)?.[0] ?? '';
+  let x = 7;
+  const fake = () => prefix + Array.from({ length: token.length - prefix.length }, () => A[(x = (x * 1103515245 + 12345) >>> 0) % 58]).join('');
+  const fakes = Array.from({ length: 100 }, fake).join('\n');
+  assert.equal(guard.inspectOutput(`${fakes}\n${token}`, { conversation: 'c2' }).leaked, true);
+});

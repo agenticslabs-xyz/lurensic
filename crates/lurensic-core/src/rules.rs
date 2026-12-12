@@ -86,6 +86,22 @@ rule!(
     true,
     ["T1552", "T1078"]
 );
+// An agent canary in what an agent wrote, which the host passes in. It comes
+// with no request and no sender. The conversation's account may be the victim
+// of an injection the agent read, so it never scores, flags or contains, and
+// the account is never the event's subject.
+rule!(
+    CANARY_LEAKED,
+    "canary.leaked",
+    "Agent canary in agent output",
+    "detection",
+    High,
+    High,
+    0,
+    0,
+    false,
+    ["T1552"]
+);
 rule!(
     DECOY_PARAM,
     "decoy.param",
@@ -479,6 +495,21 @@ rule!(
     SYSTEM_STARTED,
     "system.started",
     "Lurensic engine started",
+    "system",
+    Info,
+    High,
+    0,
+    0,
+    false,
+    []
+);
+// The host's adapter saw a request body that no body parser had read, so
+// Lurensic could not inspect it. A setup warning with no request, session or
+// subject, raised at most once for each kind of body.
+rule!(
+    SYSTEM_BODY_UNREAD,
+    "system.body_unread",
+    "Request body not read",
     "system",
     Info,
     High,

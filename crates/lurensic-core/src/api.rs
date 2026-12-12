@@ -90,6 +90,28 @@ struct DeriveArgs {
 }
 
 #[derive(Deserialize)]
+struct DoctorHeaderArgs {
+    method: String,
+    path: String,
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    now_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct BodyUnreadArgs {
+    kind: String,
+    /// The request, only to tell a signed doctor probe.
+    #[serde(default)]
+    request: Option<crate::engine::Request>,
+    #[serde(default)]
+    only_doctor: bool,
+    #[serde(default)]
+    now_ms: u64,
+}
+
+#[derive(Deserialize)]
 struct ExtendArgs {
     #[serde(default)]
     env: Vec<(String, String)>,
@@ -226,6 +248,23 @@ impl Runtime {
             "report" => {
                 let a: crate::engine::Report = parse(env.args)?;
                 json!(engine.report(a).map_err(|m| err("invalid_args", m))?)
+            }
+            "doctor_header" => {
+                let a: DoctorHeaderArgs = parse(env.args)?;
+                json!({"value": engine.doctor_header(&a.method, &a.path, &a.query, a.now_ms)})
+            }
+            "body_unread" => {
+                let a: BodyUnreadArgs = parse(env.args)?;
+                match engine.body_unread(&a.kind, a.request.as_ref(), a.only_doctor, a.now_ms) {
+                    Some((events, doctor)) => {
+                        json!({"written": true, "doctor": doctor, "events": events})
+                    }
+                    None => json!({"written": false, "doctor": false, "events": []}),
+                }
+            }
+            "inspect_output" => {
+                let a: crate::engine::Output = parse(env.args)?;
+                json!(engine.inspect_output(a))
             }
             "release" => {
                 let a: ReleaseArgs = parse(env.args)?;

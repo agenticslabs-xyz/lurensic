@@ -42,9 +42,11 @@ app.get('/', (req, res) => res.send('...'));
 **Order matters.** Lurensic must come after the body parsers, so it can read request bodies. It must come before your
 routes and static file middleware, so it sees every request first. Mount compression, such as `compression()`, before
 Lurensic, so Lurensic's own answers are compressed like the app's. `lurensic()` returns the middleware and an error
-handler as a pair, so requests that a body parser rejects are inspected too.
+handler as a pair, so requests that a body parser rejects are inspected too. If a JSON or form body reaches Lurensic
+before any parser has read it, Lurensic logs a warning that names the parser to mount.
 
-In observe mode Lurensic never changes a response. It writes events as JSON lines to stdout. Run the doctor.
+In observe mode Lurensic never changes a response. It writes events as JSON lines to stdout. Run the doctor with the
+same `LURENSIC_SECRET` as the app. It signs its probes with the secret, so they never count against your machine.
 
 ```bash
 npx @agenticslabs/lurensic doctor --url http://localhost:3000
