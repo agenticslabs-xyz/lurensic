@@ -61,7 +61,7 @@ onDetect: (event) => {
 When Lurensic starts it logs one line, such as the following.
 
 ```
-[lurensic] Lurensic 0.7.0 (build f4cf99f44aba) started in protect mode. Visitor addresses use the render preset, because RENDER=true. Containment is on and answers with block. Add-ons: wallets.
+[lurensic] Lurensic 0.8.0 (build f4cf99f44aba) started in protect mode. Visitor addresses use the render preset, because RENDER=true. Containment is on and answers with block. Add-ons: wallets.
 ```
 
 The line ends with the add-ons that started. An add-on that failed to start is left out of it and has its own

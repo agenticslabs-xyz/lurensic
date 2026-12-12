@@ -1,6 +1,6 @@
 {
   "name": "@agenticslabs/lurensic-wallets",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Honey wallets for Lurensic. A decoy wallet service and planted Solana keys that only an attacker would use. Every step toward the key is reported, and a wallet the attacker proves they control is logged.",
   "license": "Apache-2.0",
   "author": "Agentics Labs (https://agenticslabs.xyz)",

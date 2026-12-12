@@ -3,7 +3,7 @@
 Every Lurensic package shares one version. This file lists the changes that matter to people who use Lurensic. The
 GitHub release for each version links the pull requests.
 
-## 0.8.0 (unreleased)
+## 0.8.0 (2026-12-13)
 
 ### Added
 
